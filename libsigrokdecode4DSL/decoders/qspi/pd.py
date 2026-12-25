@@ -90,6 +90,7 @@ class Decoder(srd.Decoder):
 
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
+        self.out_python = self.register(srd.OUTPUT_PYTHON)
         self.bw = (self.options['wordsize'] + 7) // 8
 
     def metadata(self, key, value):
@@ -105,6 +106,10 @@ class Decoder(srd.Decoder):
 
         # Dataword annotations.
         self.put(ss, es, self.out_ann, [0, ['%02X' % self.data]])
+
+        # The lines are used in both directions, and nothing tells which one it is.
+        # So decoders for SPI devices get each word as both, MOSI and MISO.
+        self.put(ss, es, self.out_python, ['DATA', self.data, self.data])
 
     def reset_decoder_state(self):
         self.data = 0
@@ -174,6 +179,8 @@ class Decoder(srd.Decoder):
         if self.have_cs and (first or (self.matched & (0b1 << self.have_cs))):
             # Send all CS# pin value changes.
             oldcs = None if first else 1 - cs
+            self.put(self.samplenum, self.samplenum, self.out_python,
+                ['CS-CHANGE', oldcs, cs])
 
             # Reset decoder state when CS# changes (and the CS# pin is used).
             self.reset_decoder_state()
@@ -197,6 +204,8 @@ class Decoder(srd.Decoder):
         self.have_io1 = self.has_channel(2)
         self.have_io3 = self.has_channel(3) & self.has_channel(4)
         self.have_cs = self.has_channel(5)
+        if not self.have_cs:
+            self.put(0, 0, self.out_python, ['CS-CHANGE', None, None])
 
         # We want all CLK changes. We want all CS changes if CS is used.
         # Map 'have_cs' from boolean to an integer index. This simplifies

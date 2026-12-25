@@ -556,11 +556,11 @@
 {"name": "qi/2", "decoders": "qi", "signal": "qi_2.bin", "samples": 18400, "rate": 100000, "channels": ["qi=0"], "result": "338 lines, ccd941a2d111"},
 {"name": "qi/3", "decoders": "qi", "signal": "qi_3.bin", "samples": 25350, "rate": 100000, "channels": ["qi=0"], "result": "490 lines, 5f6f7d5d33a6"},
 {"name": "qi/4", "decoders": "qi", "signal": "qi_4.bin", "samples": 27700, "rate": 100000, "channels": ["qi=0"], "result": "479 lines, 443dfd61676c"},
-{"name": "qspi/1", "decoders": "qspi", "signal": "qspi_1.bin", "samples": 130, "rate": 10000000, "channels": ["clk=0", "io0=1", "io1=2", "io2=3", "io3=4", "cs=5"], "options": ["0:bitorder=slsb-first"], "result": "3 lines, 55974553c8b3"},
-{"name": "qspi/2", "decoders": "qspi", "signal": "qspi_2.bin", "samples": 190, "rate": 10000000, "channels": ["clk=0", "io0=1", "io1=2", "cs=5"], "result": "3 lines, e91dc71a063c"},
-{"name": "qspi/3", "decoders": "qspi", "signal": "qspi_3.bin", "samples": 310, "rate": 10000000, "channels": ["clk=0", "io0=1"], "result": "3 lines, 6d29be7aca2d"},
-{"name": "qspi/4", "decoders": "qspi", "signal": "qspi_4.bin", "samples": 3000, "rate": 1000000, "channels": ["clk=0", "io0=1", "io1=2", "io2=3", "io3=4", "cs=5"], "result": "3 lines, 9c6ef951c4a9"},
-{"name": "qspi/5", "decoders": "qspi", "signal": "qspi_5.bin", "samples": 3000, "rate": 1000000, "channels": ["clk=0", "io0=1", "io1=2", "io2=3", "io3=4", "cs=5"], "options": ["0:cpol=i1", "0:cs_polarity=sactive-high"], "result": "101 lines, c95fdf13d398"},
+{"name": "qspi/1", "decoders": "qspi", "signal": "qspi_1.bin", "samples": 130, "rate": 10000000, "channels": ["clk=0", "io0=1", "io1=2", "io2=3", "io3=4", "cs=5"], "options": ["0:bitorder=slsb-first"], "result": "9 lines, bf26f45a5dd5"},
+{"name": "qspi/2", "decoders": "qspi", "signal": "qspi_2.bin", "samples": 190, "rate": 10000000, "channels": ["clk=0", "io0=1", "io1=2", "cs=5"], "result": "9 lines, d162a19388fb"},
+{"name": "qspi/3", "decoders": "qspi", "signal": "qspi_3.bin", "samples": 310, "rate": 10000000, "channels": ["clk=0", "io0=1"], "result": "7 lines, f86ba0c67a25"},
+{"name": "qspi/4", "decoders": "qspi", "signal": "qspi_4.bin", "samples": 3000, "rate": 1000000, "channels": ["clk=0", "io0=1", "io1=2", "io2=3", "io3=4", "cs=5"], "result": "44 lines, cd97c3c22558"},
+{"name": "qspi/5", "decoders": "qspi", "signal": "qspi_5.bin", "samples": 3000, "rate": 1000000, "channels": ["clk=0", "io0=1", "io1=2", "io2=3", "io3=4", "cs=5"], "options": ["0:cpol=i1", "0:cs_polarity=sactive-high"], "result": "232 lines, 136a0563c627"},
 {"name": "rc_encode/1", "decoders": "rc_encode", "signal": "rc_encode_1.bin", "samples": 7880, "rate": 100000, "channels": ["data=0"], "options": ["0:remote=smaplin_l95ar"], "result": "54 lines, 8d99662e298f"},
 {"name": "rc_encode/2", "decoders": "rc_encode", "signal": "rc_encode_2.bin", "samples": 20000, "rate": 100000, "channels": ["data=0"], "options": ["0:remote=smaplin_l95ar"], "result": "155 lines, 6147cdb0d112"},
 {"name": "rc_encode/3", "decoders": "rc_encode", "signal": "rc_encode_3.bin", "samples": 60000, "rate": 1000000, "channels": ["data=0"], "result": "9150 lines, 3adb2c952c81"},
@@ -689,5 +689,8 @@
 {"name": "ook/fixed_ook_1_1", "decoders": "ook", "signal": "fixed_ook_1_1.bin", "samples": 4700, "rate": 100000, "channels": ["data=0"], "options": ["0:preamble=s1010", "0:preamlen=s0"], "result": "15 lines, 1e9bffc9e125"},
 {"name": "ook/fixed_ook_0_0", "decoders": "ook", "signal": "fixed_ook_0_0.bin", "samples": 4500, "rate": 100000, "channels": ["data=0"], "options": ["0:preamble=s1010", "0:preamlen=s0"], "result": "13 lines, 150a3a08989c"},
 {"name": "ook/fixed_ook_0_1", "decoders": "ook", "signal": "fixed_ook_0_1.bin", "samples": 4500, "rate": 100000, "channels": ["data=0"], "options": ["0:preamble=s1010", "0:preamlen=s0"], "result": "14 lines, 52413a83f097"},
-{"name": "1-spi/fixed_spi_long_frame", "decoders": "1-spi", "signal": "fixed_spi_long_frame.bin", "samples": 8050, "rate": 1000000, "channels": ["clk=0", "mosi=1", "cs=2"], "options": ["0:frame=syes"], "result": "1105 lines, 2609bcd9ddf7"}
+{"name": "1-spi/fixed_spi_long_frame", "decoders": "1-spi", "signal": "fixed_spi_long_frame.bin", "samples": 8050, "rate": 1000000, "channels": ["clk=0", "mosi=1", "cs=2"], "options": ["0:frame=syes"], "result": "1105 lines, 2609bcd9ddf7"},
+{"name": "qspi+spiflash/fixed_qpi_read", "decoders": "qspi,spiflash", "signal": "fixed_qpi_read.bin", "samples": 205, "rate": 1000000, "channels": ["clk=0", "io0=1", "io1=2", "io2=3", "io3=4", "cs=5"], "options": ["1:chip=swinbond_w25q80dv"], "result": "26 lines, 412108d34d24"},
+{"name": "parallel/fixed_start_value_no", "decoders": "parallel", "signal": "fixed_start_value_no.bin", "samples": 50, "rate": 1000000, "channels": ["d0=0", "d1=1", "d2=2", "d3=3", "d4=4", "d5=5", "d6=6", "d7=7"], "options": ["0:wordsize=i2", "0:start_value=sno"], "result": "14 lines, 746bf9b09554"},
+{"name": "parallel/fixed_start_value_yes", "decoders": "parallel", "signal": "fixed_start_value_yes.bin", "samples": 50, "rate": 1000000, "channels": ["d0=0", "d1=1", "d2=2", "d3=3", "d4=4", "d5=5", "d6=6", "d7=7"], "options": ["0:wordsize=i2", "0:start_value=syes"], "result": "14 lines, 0cdadb086cc4"}
 ]

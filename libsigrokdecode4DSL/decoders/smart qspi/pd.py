@@ -187,7 +187,8 @@ class Decoder(srd.Decoder):
     desc = 'Full-duplex, synchronous, serial bus.compatible with Dual SPI and Quad SPI interfaces.'
     license = 'gplv2+'
     inputs = ['logic']
-    outputs = ['spi']
+    # What it passes on is not in the format of the SPI decoders.
+    outputs = []
     tags = ['Embedded/industrial']
     channels = (
         {'id': 'clk', 'type': 0, 'name': 'CLK', 'desc': 'Clock', 'idn':'dec_qspi_chan_clk'},

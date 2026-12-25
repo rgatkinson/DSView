@@ -189,6 +189,11 @@ void DsoSignal::set_vDialActive(bool active)
 
 bool DsoSignal::go_vDialPre(bool manul)
 {  
+    // The samples of a single capture have one scale. The mouse can't turn the dial meanwhile
+    // either, see Header::mousePressEvent().
+    if (session->is_instant() && session->is_running_status())
+        return false;
+
     if (_autoV && manul)
         autoV_end(); 
 
@@ -224,6 +229,11 @@ bool DsoSignal::go_vDialPre(bool manul)
 
 bool DsoSignal::go_vDialNext(bool manul)
 {
+    // The samples of a single capture have one scale. The mouse can't turn the dial meanwhile
+    // either, see Header::mousePressEvent().
+    if (session->is_instant() && session->is_running_status())
+        return false;
+
     if (_autoV && manul)
         autoV_end(); 
 

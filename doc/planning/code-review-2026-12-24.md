@@ -7,9 +7,9 @@ Every finding of a review of all C, C++ and Python sources and build files at co
 | | Total | Fixed | Partly fixed | Open |
 |---|---|---|---|---|
 | New in this branch | 11 | 11 | 0 | 0 |
-| Older bugs | 604 | 598 | 2 | 4 |
+| Older bugs | 604 | 601 | 1 | 2 |
 | Nits | 48 | 47 | 0 | 1 |
-| **All** | **663** | **656** | **2** | **5** |
+| **All** | **663** | **659** | **1** | **3** |
 
 ## How to read this
 
@@ -27,18 +27,19 @@ Every finding of a review of all C, C++ and Python sources and build files at co
 
 ## State of the fixes
 
-- Every finding has been worked on. For the seven that are open or only partly fixed, the
-  status line says what is missing, mostly a try with a real device or a decision about the
-  product.
-- 130 more bugs turned up on the way. They are listed under "Found while fixing"; 120 of them
+- Every finding has been worked on. For the four that are open or only partly fixed, the status
+  line says what is missing, mostly a try with a real device.
+- 130 more bugs turned up on the way. They are listed under "Found while fixing"; 121 of them
   are fixed.
-- The first part of the work is commit `75dadc07`: 653 findings and 90 of the other bugs. The
-  second part, of 2026-12-25, came after it: 3 more findings and 30 more of the other bugs, among
-  them the two that the new tests had shown.
-- In the second part, 16 tests of the program and 15 decoder signals were added for these bugs.
-  All 130 tests of the program pass in Release and Debug, and with AddressSanitizer, which finds
-  nothing. All 691 decoder signals pass in Release and Debug. It also builds on Debian 12 with
-  Qt 6.4; Qt 5 was not tried again.
+- The work is in three parts, all of 2026-12-24 and 2026-12-25:
+  1. Commit `75dadc07`: 653 findings and 90 of the other bugs, and the tests.
+  2. Commit `c21ef236`: 3 more findings and 30 more of the other bugs, among them the two that
+     the new tests had shown.
+  3. After that, what needed a decision about the product: R127, R381, R610 and N94.
+- The parts 2 and 3 brought 19 tests of the program and 18 decoder signals. All 133 tests and
+  694 signals pass in Release and Debug, and AddressSanitizer finds no memory errors with the
+  tests of the program. The CMake build works on Debian 12 with Qt 6.4; Qt 5 was not tried again
+  after part 1.
 - `DSView.sln` builds in Release and Debug, and the 37 unit tests (18 before) pass in both. The
   CMake build on Debian 12 has no errors with Qt 5.15 and with Qt 6.4, and gives fewer kinds of
   warnings than before.
@@ -54,8 +55,8 @@ Every finding of a review of all C, C++ and Python sources and build files at co
   result. With the old program, those of the memory and of the ranges fail at once.
 - The test programs are in the repository since 2026-12-25: `DSView/tests` for the program, and
   `libsigrokdecode4DSL/tests` for the decoders. Each has a `ReadMe.md`.
-- Moving them there showed a gap in one fix, which is closed too. If a device was unplugged while
-  File > Open asked whether to save, the data could be gone although the answer was Yes.
+- Moving them there showed a gap in one fix, which is closed too. If a device was unplugged
+  while File > Open asked whether to save, the data could be gone although the answer was Yes.
 - They also showed two other bugs, which are fixed too: a change of the display closed the
   question whether to save, and that counted as No; and the columns of stacked decoders in the
   decode list could change their order from one start to the next.
@@ -2370,16 +2371,16 @@ Every finding of a review of all C, C++ and Python sources and build files at co
     durations are rebuilt also when the dialog is closed with Alt+F4. The new mode itself
     stays.
 
-- **R127** `DSView/pv/dock/protocoldock.cpp:987` (**partly fixed**)
+- **R127** `DSView/pv/dock/protocoldock.cpp:987` (**fixed**)
   'JTAG / STM32' and 'JTAG / EJTAG' fail on ordinary four-wire JTAG: the dock always stacks
   them on cJTAG, by name the first with a 'jtag' output.
   - *Fix:* prefer the decoder with that id, and let users choose the base (TPIU and QSPI can
     never be one).
   - *Example:* IDCODE scan → 'IR: UNKNOWN'
-  - *Status:* 'JTAG / STM32' and 'JTAG / EJTAG' are now put on the JTAG decoder: the decoder
-    that has the name of the wanted protocol comes first. Users still can't choose the base, so
-    ARM TPIU, QSPI and Smart QSPI can't be one. That needs a new control in the dialog, which
-    is a decision about the product.
+  - *Status:* If a decoder can be put on more than one, the program asks which, with the usual
+    one chosen. JTAG decoders are put on the JTAG decoder by default. The QSPI decoder now
+    passes its words on, so SPI decoders can use it if all is sent on four lines. Smart QSPI
+    passes on nothing that they understand, and is not offered.
 
 - **R130** `DSView/pv/toolbars/samplingbar.cpp:504` (**fixed**)
   On ARM64 the duration list in stream and RLE mode is wrong, as `sw_depth` is never set.
@@ -4074,13 +4075,13 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
 
 ### i2cfilter
 
-- **R381** `i2cfilter/pd.py:33` (open)
+- **R381** `i2cfilter/pd.py:33` (**fixed**)
   The I2C filter and demux have no effect: DSView stacks nothing on them.
   - *Fix:* hide them, or let users insert them.
   - *Example:* 'I2C filter' → unfiltered rows
-  - *Status:* This needs a decision about the program: hide the I2C filter and the I2C demux,
-    or let the user put them into a stack. Files that name them must still open. The filter
-    itself works now.
+  - *Status:* The I2C filter can be the base of another decoder: the program asks which way to
+    take, see R127. The demux is no longer in the list, as nothing could choose one of its
+    outputs. Files that have it still open.
 
 - **R607** `i2cfilter/pd.py:71` (**fixed**)
   With a direction set the I2C filter breaks repeated-start transfers.
@@ -4713,14 +4714,12 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
 
 ### parallel
 
-- **R610** `parallel/pd.py:257` (not certain, open)
+- **R610** `parallel/pd.py:257` (not certain, **fixed**)
   Without a clock the parallel decoder shows the initial value as an item but not in the words.
   - *Fix:* treat both alike.
   - *Example:* wordsize 2, 11 22 33 44 55 → 3322, 5544
-  - *Status:* Left as it is. Without a clock line each change counts as a clock edge, as the
-    decoder's description says, so the words begin at the first change. Whether the value at
-    the start belongs to the first word is for the user to decide; it would shift every word of
-    a bus that idles first.
+  - *Status:* A new option counts the value at the start as part of the first word. It is off
+    by default, as each change counts as a clock edge without a clock line.
 
 ### pjon
 
@@ -6587,11 +6586,11 @@ those at the time.
   The last points of a data acquisition trace are up to 2 pixels off in a wide view, because
   their positions are added up in a float.
 
-- **N94** `DSView/pv/sigsession.cpp:1325` (open)
+- **N94** `DSView/pv/sigsession.cpp:1325` (**fixed**)
   If the volts/div dial is turned while a single capture runs, the later samples have another
   scale, and their voltages are wrong.
-  - *Status:* One value for each capture can not cure this. The dial could be locked meanwhile,
-    which is a decision about the product.
+  - *Status:* The keys and the mouse wheel no longer turn the dial then. A click did not do so
+    before.
 
 - **N95** `DSView/pv/data/logicsnapshot.cpp:1329` (**fixed**)
   For a pattern with an edge and a level, 'Previous' tests the level one sample before the

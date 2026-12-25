@@ -12,6 +12,10 @@
         "text": "数据结尾"
     },
     {
+        "id": "dec_parallel_opt_start_value",
+        "text": "没有时钟时，起始值计入数据字"
+    },
+    {
         "id": "dec_pjdl_chan_data",
         "text": "单线数据"
     },

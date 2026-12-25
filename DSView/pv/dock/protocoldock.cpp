@@ -25,6 +25,8 @@
 #include "../data/decodermodel.h"
 #include "../data/decoderstack.h"
 #include "../dialogs/protocollist.h"
+#include "../dialogs/dsdialog.h"
+#include "../ui/dscombobox.h"
 #include "../dialogs/protocolexp.h" 
 #include "../view/view.h"
 
@@ -318,26 +320,31 @@ void ProtocolDock::on_add_protocol()
     {
         pro_id = ""; //reset base protocol
 
-        int base_dex = get_output_protocol_by_id(input_id);
-        sub_decoders.push_front(new data::decode::Decoder(dec));
+        std::vector<std::vector<int>> bases;
+        find_base_protocols(input_id, std::vector<int>(1, dex), bases);
 
-        while (base_dex != -1)
+        if (bases.size() > 0)
         {
-            srd_decoder *base_dec = (srd_decoder *)(_decoderInfoList[base_dex]->_data_handle);
-            pro_id = QString(base_dec->id); //change base protocol           
+            int base = 0;
 
-            assert(base_dec->inputs);
-
-            input_id = parse_protocol_id((char *)base_dec->inputs->data);
-
-            if (input_id == "logic")
+            if (bases.size() > 1)
             {
-                break;
+                base = select_base_protocol(QString(dec->name), bases);
+                if (base == -1)
+                    return; // The user pressed Cancel.
             }
 
-            sub_decoders.push_front(new data::decode::Decoder(base_dec));
-            pro_id = ""; //reset base protocol
-            base_dex = get_output_protocol_by_id(input_id);
+            sub_decoders.push_front(new data::decode::Decoder(dec));
+
+            // All but the last one, which reads the samples.
+            for (size_t i = 0; i + 1 < bases[base].size(); i++)
+            {
+                sub_decoders.push_front(new data::decode::Decoder(
+                    (srd_decoder *)(_decoderInfoList[bases[base][i]]->_data_handle)));
+            }
+
+            srd_decoder *base_dec = (srd_decoder *)(_decoderInfoList[bases[base].back()]->_data_handle);
+            pro_id = QString(base_dec->id); //change base protocol
         }
     }
 
@@ -1048,6 +1055,84 @@ bool ProtocolDock::protocol_sort_callback(const DecoderInfoItem *o1, const Decod
       return -1;
   }
 
+  // Finds all ways to get from the samples to this input. Each is a list of decoders, from the one
+  // that has the output down to the one that reads the samples. The usual way comes first.
+  void ProtocolDock::find_base_protocols(QString input_id, std::vector<int> used, std::vector<std::vector<int>> &bases)
+  {
+      const int usual_dex = get_output_protocol_by_id(input_id);
+      std::vector<int> candidates;
+
+      if (usual_dex == -1)
+          return;
+      candidates.push_back(usual_dex);
+
+      for (int dex = 0; dex < (int)_decoderInfoList.size(); dex++)
+      {
+          srd_decoder *dec = (srd_decoder *)(_decoderInfoList[dex]->_data_handle);
+
+          // The simple decoders, whose id begins with "0:", are left out here as well.
+          if (dex != usual_dex && dec->outputs && !QString(dec->id).startsWith("0:")
+                  && parse_protocol_id((char*)dec->outputs->data) == input_id)
+              candidates.push_back(dex);
+      }
+
+      for (int dex : candidates)
+      {
+          // One that has the same input and output, such as a filter, is enough once.
+          if (std::find(used.begin(), used.end(), dex) != used.end())
+              continue;
+
+          srd_decoder *dec = (srd_decoder *)(_decoderInfoList[dex]->_data_handle);
+          assert(dec->inputs);
+          const QString base_input = parse_protocol_id((char *)dec->inputs->data);
+
+          if (base_input == "logic")
+          {
+              bases.push_back(std::vector<int>(1, dex));
+              continue;
+          }
+
+          std::vector<int> now_used = used;
+          now_used.push_back(dex);
+
+          std::vector<std::vector<int>> below;
+          find_base_protocols(base_input, now_used, below);
+
+          for (auto &way : below)
+          {
+              way.insert(way.begin(), dex);
+              bases.push_back(way);
+          }
+      }
+  }
+
+  // Lets the user choose one of them. Returns -1 after Cancel.
+  int ProtocolDock::select_base_protocol(QString name, const std::vector<std::vector<int>> &bases)
+  {
+      dialogs::DSDialog dlg(this, false, true);
+      dlg.setTitle(L_S(STR_PAGE_DLG, S_ID(IDS_DLG_BASE_DECODER), "Base Decoder"));
+      dlg.setMinimumWidth(300);
+
+      QLabel *label = new QLabel(name + ": " + L_S(STR_PAGE_DLG, S_ID(IDS_DLG_BASE_DECODER_SELECT),
+                                 "get the data from"), &dlg);
+      DsComboBox *combo = new DsComboBox(&dlg);
+
+      for (auto &way : bases)
+      {
+          QStringList names;
+          for (int dex : way)
+              names.push_front(QString(((srd_decoder *)(_decoderInfoList[dex]->_data_handle))->name));
+          combo->addItem(names.join(" + "));
+      }
+
+      dlg.layout()->addWidget(label);
+      dlg.layout()->addWidget(combo);
+
+      if (dlg.exec() != QDialog::Accepted)
+          return -1;
+      return combo->currentIndex();
+  }
+
   void ProtocolDock::BeginEditKeyword()
   {
       show_protocol_select();
@@ -1060,6 +1145,12 @@ bool ProtocolDock::protocol_sort_callback(const DecoderInfoItem *o1, const Decod
       for (auto info : _decoderInfoList)
       {
           srd_decoder *dec = (srd_decoder *)(info->_data_handle);
+
+          // It has one output for each address, and there is no way to choose one. Files that
+          // have it can still be opened.
+          if (QString(dec->id) == "i2cdemux")
+              continue;
+
           panel->AddDataItem(QString(dec->id), QString(dec->name), info);
       }
 

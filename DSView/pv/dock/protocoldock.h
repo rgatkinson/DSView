@@ -95,6 +95,8 @@ private:
     void find_search_index(const QModelIndex &index);
     static QString parse_protocol_id(const char *id);
     int get_output_protocol_by_id(QString id);
+    void find_base_protocols(QString input_id, std::vector<int> used, std::vector<std::vector<int>> &bases);
+    int select_base_protocol(QString name, const std::vector<std::vector<int>> &bases);
 
     static int decoder_name_cmp(const void *a, const void *b);
     void resize_table_view(data::DecoderModel *decoder_model);

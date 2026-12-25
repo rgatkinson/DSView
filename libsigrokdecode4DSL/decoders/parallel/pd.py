@@ -84,6 +84,8 @@ class Decoder(srd.Decoder):
             'default': 0, 'idn':'dec_parallel_opt_wordsize'},
         {'id': 'endianness', 'desc': 'Data endianness',
             'default': 'little', 'values': ('little', 'big'), 'idn':'dec_parallel_opt_endianness'},
+        {'id': 'start_value', 'desc': 'Without a clock, count the value at the start as part of a word',
+            'default': 'no', 'values': ('yes', 'no'), 'idn':'dec_parallel_opt_start_value'},
     )
     annotations = (
         ('items', 'Items'),
@@ -136,6 +138,8 @@ class Decoder(srd.Decoder):
             if not self.have_clock:
                 self.put_py(self.prv_dex, cur_dex, ['ITEM', self.saved_item])
                 self.put_ann(self.prv_dex, cur_dex, [0, [self.fmt_item.format(self.saved_item)]])
+                if self.options['start_value'] == 'yes':
+                    self.handel_word(self.saved_item, self.prv_dex)
              
             self.first = False
             self.saved_item = item

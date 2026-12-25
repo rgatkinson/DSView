@@ -507,3 +507,79 @@ TEST(decoder_without_data, NORMAL, "the message that a channel has no data is th
     waitFor(100);
     say("%s", text(last));
 }
+
+//======== the base of a decoder
+
+// Adds a decoder as a user does. Chooses that base, if the program asks, or presses Cancel for -1.
+static void addFromList(const char *id, int choice)
+{
+    auto asked = std::make_shared<QStringList>();
+
+    QTimer look;
+    QObject::connect(&look, &QTimer::timeout, [=] {
+        QWidget *dialog = QApplication::activeModalWidget();
+        if (!dialog || dynamic_cast<pv::dialogs::DSMessageBox *>(dialog))
+            return;
+        const auto buttons = dialog->findChildren<QDialogButtonBox *>();
+        const auto lists = dialog->findChildren<QComboBox *>();
+        if (buttons.isEmpty())
+            return;
+        if (dynamic_cast<pv::dialogs::DecoderOptionsDlg *>(dialog)) {
+            for (auto *list : lists) { // the channels
+                if (list->currentText() == "-" && list->count() > 1)
+                    list->setCurrentIndex(1);
+            }
+        } else {
+            for (int i = 0; i < lists[0]->count(); i++)
+                *asked << lists[0]->itemText(i);
+            if (choice >= 0)
+                lists[0]->setCurrentIndex(choice);
+        }
+        buttons[0]->button(choice < 0 ? QDialogButtonBox::Cancel : QDialogButtonBox::Ok)->click();
+    });
+    look.start(20);
+
+    const size_t before = session->get_decode_signals().size();
+    panel()->_selected_protocol_id = id;
+    QMetaObject::invokeMethod(panel(), "on_add_protocol", Qt::DirectConnection);
+
+    QStringList stack;
+    if (session->get_decode_signals().size() > before) {
+        for (auto *decoder : session->get_decode_signals().back()->decoder()->stack())
+            stack << decoder->decoder()->id;
+    }
+    say("%s: the bases are %s; added: %s", id, text(asked->isEmpty() ? "not asked for" : asked->join(", ")),
+        text(stack.isEmpty() ? "none" : stack.join(", ")));
+}
+
+TEST(base_decoder, NORMAL, "if there are several decoders that another one can be put on, the program asks for one")
+{
+    openFile(makeLogicFile());
+    addFromList("1:uart", 0);
+    addFromList("eeprom24xx", 0);
+    addFromList("eeprom24xx", 1);
+    addFromList("eeprom24xx", -1);
+    addFromList("i2cfilter", 0);
+    addFromList("arm_itm", 1);
+    addFromList("spiflash", 1);
+    addFromList("jtag_stm32", 0);
+    addFromList("usb_request", 0);
+    say("messages: %s", text(takeBoxes()));
+    waitUntilDecoded();
+}
+
+TEST(decoder_choice, NORMAL, "the list of decoders has the filter for I2C, but not the demultiplexer, which can't be used")
+{
+    QMetaObject::invokeMethod(panel(), "show_protocol_select", Qt::DirectConnection);
+    for (auto *list : panel()->findChildren<SearchComboBox *>()) {
+        int filter = 0, demux = 0;
+        for (auto *item : list->_items) {
+            filter += item->_id == "i2cfilter";
+            demux += item->_id == "i2cdemux";
+        }
+        say("more than 100: %s, filter %d, demultiplexer %d", yesNo(list->_items.size() > 100), filter, demux);
+        list->close();
+    }
+    addDecoder("i2cdemux", 0); // as from a file
+    say("from a file: %s", session->get_decode_signals().back()->decoder()->stack().front()->decoder()->id);
+}

@@ -790,5 +790,13 @@
     {
         "id": "IDS_FFT_MODE_LINEARRSM",
         "text": "线性 RMS"
+    },
+    {
+        "id": "IDS_DLG_BASE_DECODER",
+        "text": "基础解码器"
+    },
+    {
+        "id": "IDS_DLG_BASE_DECODER_SELECT",
+        "text": "数据来源"
     }
 ]

@@ -251,6 +251,46 @@ TEST(keys_scope, NORMAL, "the keys that choose a channel of the oscilloscope and
     say("0 held for 1.5 s: the channel was chosen, or not any more, %d time", switched);
 }
 
+TEST(keys_scope_single, NORMAL, "volts/div can't be changed while a single capture of the oscilloscope runs")
+{
+    auto *signal = [] { session->switch_work_mode(DSO); waitFor(500); return (pv::view::DsoSignal *)session->get_signals()[0]; }();
+    auto turn = [&](const char *when) {
+        const u64 before = signal->_vDial->get_value();
+        press(VK_UP);
+        waitFor(250);
+        const bool byKey = signal->_vDial->get_value() != before;
+        const QPoint dial = signal->get_rect(pv::view::DsoSignal::DSO_VDIAL, signal->get_y(), view->_header->width()).center().toPoint();
+        const u64 between = signal->_vDial->get_value();
+        signal->mouse_wheel(view->_header->width(), dial, 120);
+        const bool byWheel = signal->_vDial->get_value() != between;
+        say("%s: a key changes it: %s, the wheel: %s", when, yesNo(byKey), yesNo(byWheel));
+        while (signal->_vDial->get_value() > before && signal->go_vDialPre(true))
+            ;
+        while (signal->_vDial->get_value() < before && signal->go_vDialNext(true))
+            ;
+    };
+
+    hold({});
+    press('0');
+    waitFor(250);
+    turn("stopped");
+    session->start_capture(false);
+    waitFor(300);
+    turn("Run");
+    session->stop_capture();
+    waitUntilIdle();
+    waitFor(200);
+    window->_sampling_bar->_sample_count.setCurrentIndex(0); // the slowest, so that it takes long enough
+    waitFor(100);
+    session->start_capture(true);
+    waitFor(300);
+    check(session->is_working() && session->is_instant(), "a single capture runs");
+    turn("Single");
+    check(session->is_working(), "it still runs");
+    session->stop_capture();
+    waitUntilIdle();
+}
+
 //======== the window's place and size
 
 // In the units of the program. On some screens these are more than one pixel.

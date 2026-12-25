@@ -398,6 +398,24 @@ the program has ended
 One or more required channels have not been specified!
 the program has ended
 
+== base_decoder
+1:uart: the bases are not asked for; added: 1:uart
+eeprom24xx: the bases are 1:I²C, 1:I²C + I²C filter; added: 1:i2c, eeprom24xx
+eeprom24xx: the bases are 1:I²C, 1:I²C + I²C filter; added: 1:i2c, i2cfilter, eeprom24xx
+eeprom24xx: the bases are 1:I²C, 1:I²C + I²C filter; added: none
+i2cfilter: the bases are not asked for; added: 1:i2c, i2cfilter
+arm_itm: the bases are 1:UART, 1:UART + ARM TPIU; added: 1:uart, arm_tpiu, arm_itm
+spiflash: the bases are 1:SPI, QSPI; added: qspi, spiflash
+jtag_stm32: the bases are JTAG, cJTAG, cJTAG OScan1; added: jtag, jtag_stm32
+usb_request: the bases are not asked for; added: usb_signalling, usb_packet, usb_request
+messages: none
+the program has ended
+
+== decoder_choice
+more than 100: yes, filter 1, demultiplexer 0
+from a file: i2cdemux
+the program has ended
+
 == trigger_from_file
 3: the list shows "4", stored again it is 3; the driver has 3 stages, inversions 0 and 0, logic 0
 15: the list shows "16", stored again it is 15; the driver has 15 stages, inversions 0 and 0, logic 0
@@ -1271,6 +1289,14 @@ Up: 500 mV/div, 2000 mV/div (chosen)
 0 on the number pad: 500 mV/div (chosen), 2000 mV/div
 ok: Down held for 1.5 s turns the dial to its end
 0 held for 1.5 s: the channel was chosen, or not any more, 1 time
+the program has ended
+
+== keys_scope_single
+stopped: a key changes it: yes, the wheel: yes
+Run: a key changes it: yes, the wheel: yes
+ok: a single capture runs
+Single: a key changes it: no, the wheel: no
+ok: it still runs
 the program has ended
 
 == window_first_start
