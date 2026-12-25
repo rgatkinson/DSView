@@ -135,8 +135,6 @@ DecodeTrace::DecodeTrace(pv::SigSession *session,
 
 DecodeTrace::~DecodeTrace()
 {   
-    _cur_row_headings.clear(); 
-  
     DESTROY_OBJECT(_decoder_stack);
 }
 
@@ -184,32 +182,6 @@ void DecodeTrace::paint_back(QPainter &p, int left, int right, QColor fore, QCol
     };
     p.drawPolygon(start_points, countof(start_points));
     p.drawPolygon(end_points, countof(end_points));
-
-    // --draw headings
-    const int row_height = _view->get_signalHeight();
-    for (size_t i = 0; i < _cur_row_headings.size(); i++)
-    {
-        const int y = i * row_height + get_y() - _totalHeight * 0.5;
-
-        p.setPen(QPen(Qt::NoPen));
-        p.setBrush(QApplication::palette().brush(QPalette::WindowText));
-
-        const QRect r(left + ArrowSize * 2, y,
-            right - left, row_height / 2);
-        const QString h(_cur_row_headings[i]);
-        const int f = Qt::AlignLeft | Qt::AlignVCenter |
-            Qt::TextDontClip;
-        const QPointF points[] = {
-            QPointF(left, r.center().y() - ArrowSize),
-            QPointF(left + ArrowSize, r.center().y()),
-            QPointF(left, r.center().y() + ArrowSize)
-        };
-        p.drawPolygon(points, countof(points));
-
-        // Draw the text
-        p.setPen(fore);
-        p.drawText(r, f, h);
-    }
 }
 
 void DecodeTrace::paint_mid(QPainter &p, int left, int right, QColor fore, QColor back)
@@ -227,8 +199,6 @@ void DecodeTrace::paint_mid(QPainter &p, int left, int right, QColor fore, QColo
     assert(scale > 0);
 
     double samplerate = _decoder_stack->samplerate();
-
-    _cur_row_headings.clear();
 
     // Show sample rate as 1Hz when it is unknown
     if (samplerate == 0.0)
@@ -253,62 +223,73 @@ void DecodeTrace::paint_mid(QPainter &p, int left, int right, QColor fore, QColo
 
     const int annotation_height = _view->get_signalHeight();
 
-    // Iterate through the rows
+    // The rows to draw, each with its heading. A decoder that is not shown has one, a NULL.
     assert(_view);
-    int y =  get_y() - (_totalHeight - annotation_height)*0.5;
-
     assert(_decoder_stack);
+
+    const std::map<const Row, bool> rows = _decoder_stack->get_rows_gshow();
+    std::vector<std::pair<QString, const Row*> > shown_rows;
 
     for(auto dec :_decoder_stack->stack()) {
         if (dec->shown()) {
-            const std::map<const pv::data::decode::Row, bool> rows = _decoder_stack->get_rows_gshow();
-            for (std::map<const pv::data::decode::Row, bool>::const_iterator i = rows.begin();
+            for (std::map<const Row, bool>::const_iterator i = rows.begin();
                 i != rows.end(); i++) {
                 if ((*i).first.decoder() == dec->decoder() &&
-                    _decoder_stack->has_annotations((*i).first)) {
-                    if ((*i).second) {
-                        const Row &row = (*i).first;
-
-                        const uint64_t min_annotation =
-                                _decoder_stack->get_min_annotation(row);
-                        const double min_annWidth = min_annotation / samples_per_pixel;
-
-                        const uint64_t max_annotation =
-                                _decoder_stack->get_max_annotation(row);
-                        const double max_annWidth = max_annotation / samples_per_pixel;
-                        
-                        if ((max_annWidth > 100) ||
-                            (max_annWidth > 10 && (min_annWidth > 1 || samples_per_pixel < 50)) ||
-                            (max_annWidth == 0 && samples_per_pixel < 10)) {
-                            std::vector<Annotation*> annotations;
-                            _decoder_stack->get_annotation_subset(annotations, row,
-                                start_sample, end_sample);
-
-                            if (!annotations.empty()) {
-                                double last_x = -1;
-
-                                for(Annotation *a : annotations){
-                                    draw_annotation(*a, p, get_text_colour(),
-                                        annotation_height, left, right,
-                                        samples_per_pixel, pixels_offset, y,
-                                        0, min_annWidth, fore, back, last_x);
-                                }
-                            }
-                        }
-                        else {
-                            draw_nodetail(p, annotation_height, left, right, y, 0, fore, back);
-                        }
-
-                        y += annotation_height;
-                        _cur_row_headings.push_back(row.title());
-                    }
+                    _decoder_stack->has_annotations((*i).first) &&
+                    (*i).second) {
+                    shown_rows.push_back(std::make_pair((*i).first.title(), &(*i).first));
                 }
             }
         } else {
-            draw_unshown_row(p, y, annotation_height, left, right, L_S(STR_PAGE_DLG, S_ID(IDS_DLG_UNSHOWN), "Unshown"), fore, back);
-            y += annotation_height;
-            _cur_row_headings.push_back(dec->decoder()->name);
+            shown_rows.push_back(std::make_pair(QString(dec->decoder()->name), (const Row*)NULL));
         }
+    }
+
+    // All the headings first, so that they are beneath the annotations.
+    for (size_t i = 0; i < shown_rows.size(); i++) {
+        draw_heading(p, shown_rows[i].first, i, left, right, fore);
+    }
+
+    int y =  get_y() - (_totalHeight - annotation_height)*0.5;
+
+    for (auto &shown_row : shown_rows) {
+        if (shown_row.second != NULL) {
+            const Row &row = *shown_row.second;
+
+            const uint64_t min_annotation =
+                    _decoder_stack->get_min_annotation(row);
+            const double min_annWidth = min_annotation / samples_per_pixel;
+
+            const uint64_t max_annotation =
+                    _decoder_stack->get_max_annotation(row);
+            const double max_annWidth = max_annotation / samples_per_pixel;
+            
+            if ((max_annWidth > 100) ||
+                (max_annWidth > 10 && (min_annWidth > 1 || samples_per_pixel < 50)) ||
+                (max_annWidth == 0 && samples_per_pixel < 10)) {
+                std::vector<Annotation*> annotations;
+                _decoder_stack->get_annotation_subset(annotations, row,
+                    start_sample, end_sample);
+
+                if (!annotations.empty()) {
+                    double last_x = -1;
+
+                    for(Annotation *a : annotations){
+                        draw_annotation(*a, p, get_text_colour(),
+                            annotation_height, left, right,
+                            samples_per_pixel, pixels_offset, y,
+                            0, min_annWidth, fore, back, last_x);
+                    }
+                }
+            }
+            else {
+                draw_nodetail(p, annotation_height, left, right, y, 0, fore, back);
+            }
+        } else {
+            draw_unshown_row(p, y, annotation_height, left, right, L_S(STR_PAGE_DLG, S_ID(IDS_DLG_UNSHOWN), "Unshown"), fore, back);
+        }
+
+        y += annotation_height;
     }
 }
 
@@ -323,6 +304,31 @@ void DecodeTrace::paint_fore(QPainter &p, int left, int right, QColor fore, QCol
     (void)back;
 }
  
+void DecodeTrace::draw_heading(QPainter &p, const QString &heading, int index,
+    int left, int right, QColor fore)
+{
+    const int row_height = _view->get_signalHeight();
+    const int y = index * row_height + get_y() - _totalHeight * 0.5;
+
+    p.setPen(QPen(Qt::NoPen));
+    p.setBrush(QApplication::palette().brush(QPalette::WindowText));
+
+    const QRect r(left + ArrowSize * 2, y,
+        right - left, row_height / 2);
+    const int f = Qt::AlignLeft | Qt::AlignVCenter |
+        Qt::TextDontClip;
+    const QPointF points[] = {
+        QPointF(left, r.center().y() - ArrowSize),
+        QPointF(left + ArrowSize, r.center().y()),
+        QPointF(left, r.center().y() + ArrowSize)
+    };
+    p.drawPolygon(points, countof(points));
+
+    // Draw the text
+    p.setPen(fore);
+    p.drawText(r, f, heading);
+}
+
 void DecodeTrace::draw_annotation(const pv::data::decode::Annotation &a,
     QPainter &p, QColor text_color, int h, int left, int right,
     double samples_per_pixel, double pixels_offset, int y,

@@ -409,14 +409,102 @@ static const char* get_pattern_name(uint8_t device_mode, int index)
     return NULL;
 }
 
+/**
+ * Read the header of a logic pattern file, and the samplerate in it.
+ * Returns NULL if the file can't be read, or if its samplerate is of no use.
+ */
+static GKeyFile *read_pattern_header(const char *path, uint64_t *samplerate)
+{
+    GKeyFile *kf;
+    unzFile archive;
+    char szFilePath[15];
+    unz_file_info64 fileInfo;
+    char *metafile;
+
+    archive = unzOpen64(path);
+    if (NULL == archive)
+    {
+        sr_err("%s: Load file error:\"%s\"", __func__, path);
+        return NULL;
+    }
+    if (unzLocateFile(archive, "header", 0) != UNZ_OK)
+    {
+        unzClose(archive);
+        sr_err("%s: unzLocateFile error.", __func__);
+        return NULL;
+    }
+    if (unzGetCurrentFileInfo64(archive, &fileInfo, szFilePath,
+                                sizeof(szFilePath), NULL, 0, NULL, 0) != UNZ_OK)
+    {
+        unzClose(archive);
+        sr_err("%s: unzGetCurrentFileInfo64 error.", __func__);
+        return NULL;
+    }
+    if (unzOpenCurrentFile(archive) != UNZ_OK)
+    {
+        sr_err("%s: Cant't open zip inner file.", __func__);
+        unzClose(archive);
+        return NULL;
+    }
+
+    if (!(metafile = g_try_malloc0(fileInfo.uncompressed_size)))
+    {
+        sr_err("%s: metafile malloc failed", __func__);
+        unzClose(archive);
+        return NULL;
+    }
+
+    unzReadCurrentFile(archive, metafile, fileInfo.uncompressed_size);
+    unzCloseCurrentFile(archive);
+    unzClose(archive);
+
+    kf = g_key_file_new();
+    if (!g_key_file_load_from_data(kf, metafile, fileInfo.uncompressed_size, 0, NULL))
+    {
+        sr_err("Failed to parse metadata.");
+        g_key_file_free(kf);
+        kf = NULL;
+    }
+    else if (sr_read_header_samplerate(kf, path, samplerate) != SR_OK)
+    {
+        g_key_file_free(kf);
+        kf = NULL;
+    }
+    g_free(metafile);
+
+    return kf;
+}
+
+/**
+ * Whether a logic pattern file can be used.
+ */
+static gboolean is_pattern_usable(const char *dir_path, const char *filename)
+{
+    char *path;
+    GKeyFile *kf;
+    uint64_t samplerate;
+
+    path = g_build_filename(dir_path, filename, NULL);
+    kf = read_pattern_header(path, &samplerate);
+    if (kf == NULL)
+    {
+        sr_err("The pattern is left out, its file can't be used:\"%s\"", path);
+    }
+    else
+    {
+        g_key_file_free(kf);
+    }
+    g_free(path);
+
+    return kf != NULL;
+}
+
 static int get_pattern_mode_from_file(const char *sub_dir, struct demo_mode_pattern* info, int max_count)
 {
     const gchar * filename = NULL;
     char dir_path_buf[500];
-    int str_len;
     char *dir_path = dir_path_buf;
     const char *file_path = NULL;
-    char  short_name[50];
     int i;
     int num;
 
@@ -452,10 +540,12 @@ static int get_pattern_mode_from_file(const char *sub_dir, struct demo_mode_patt
 
             if(strstr(file_path,".demo") != NULL)
             {       
-                str_len = strlen(file_path) - 5;
-                strncpy(short_name,file_path, sizeof(short_name)-1);
-                short_name[str_len] = 0;
-                info->patterns[num++] = g_strdup(short_name);
+                // The other modes have fixed samplerates, whatever their files say.
+                if (info == &demo_pattern_array[LOGIC] && !is_pattern_usable(dir_path, filename)){
+                    continue;
+                }
+
+                info->patterns[num++] = g_strndup(file_path, strlen(file_path) - 5);
 
                 if (num >= max_count){
                     break;
@@ -497,24 +587,16 @@ static void scan_dsl_file(struct sr_dev_inst *sdi)
 static int reset_dsl_path(struct sr_dev_inst *sdi, uint8_t pattern_mode)
 { 
     struct demo_mode_pattern *info = NULL;
-    char file_path[500];
 
     safe_free(sdi->path);
-
-    strcpy(file_path, DS_USR_PATH);
-    strcat(file_path,"/demo/");
 
     if (pattern_mode != PATTERN_RANDOM)
     {
         info = &demo_pattern_array[sdi->mode];
         assert(pattern_mode < info->count);
 
-        strcat(file_path, demo_mode_names[sdi->mode]);
-        strcat(file_path, "/");
-        strcat(file_path, info->patterns[pattern_mode]);
-        strcat(file_path,".demo");
-
-        sdi->path = g_strdup(file_path);
+        sdi->path = g_strconcat(DS_USR_PATH, "/demo/", demo_mode_names[sdi->mode], "/",
+                                info->patterns[pattern_mode], ".demo", NULL);
     }
     else{
         sdi->path = g_strdup("");
@@ -2528,14 +2610,11 @@ static int close_archive(struct session_vdev *vdev)
 static int load_virtual_device_session(struct sr_dev_inst *sdi)
 {
     GKeyFile *kf;
-    unzFile archive = NULL;
-    char szFilePath[15];
-    unz_file_info64 fileInfo;
 
     struct sr_channel *probe;
     int i, j;
     uint64_t tmp_u64;
-    char **sections, **keys, *metafile, *val;
+    char **sections, **keys, *val;
     int channel_type = SR_CHANNEL_LOGIC;
     struct session_vdev * vdev = sdi->priv;
 
@@ -2547,56 +2626,23 @@ static int load_virtual_device_session(struct sr_dev_inst *sdi)
     switch (sdi->mode)
     {
     case LOGIC:
+        kf = NULL;
         if(vdev->sample_generator != PATTERN_RANDOM)
         {
-            archive = unzOpen64(sdi->path);
-            if (NULL == archive)
+            kf = read_pattern_header(sdi->path, &tmp_u64);
+            if (kf == NULL)
             {
-                sr_err("%s: Load file error:\"%s\"", __func__, sdi->path);
-                return SR_ERR;
+                // It could be used when the patterns were listed, but has changed since.
+                sr_err("Can't use \"%s\", the random pattern takes its place.", sdi->path);
+                vdev->sample_generator = PATTERN_RANDOM;
+                reset_dsl_path(sdi, PATTERN_RANDOM);
             }
-            if (unzLocateFile(archive, "header", 0) != UNZ_OK)
-            {
-                unzClose(archive);
-                sr_err("%s: unzLocateFile error.", __func__);
-                return SR_ERR;
-            }
-            if (unzGetCurrentFileInfo64(archive, &fileInfo, szFilePath,
-                                        sizeof(szFilePath), NULL, 0, NULL, 0) != UNZ_OK)
-            {
-                unzClose(archive);
-                sr_err("%s: unzGetCurrentFileInfo64 error.", __func__);
-                return SR_ERR;
-            }
-            if (unzOpenCurrentFile(archive) != UNZ_OK)
-            {
-                sr_err("%s: Cant't open zip inner file.", __func__);
-                unzClose(archive);
-                return SR_ERR;
-            }
+        }
 
-            if (!(metafile = g_try_malloc0(fileInfo.uncompressed_size)))
-            {
-                sr_err("%s: metafile malloc failed", __func__);
-                return SR_ERR_MALLOC;
-            }
-
-            unzReadCurrentFile(archive, metafile, fileInfo.uncompressed_size);
-            unzCloseCurrentFile(archive);
-
-            if (unzClose(archive) != UNZ_OK)
-            {
-                sr_err("%s: Close zip archive error.", __func__);
-                return SR_ERR;
-            }
-            archive = NULL;
-
-            kf = g_key_file_new();
-            if (!g_key_file_load_from_data(kf, metafile, fileInfo.uncompressed_size, 0, NULL))
-            {
-                sr_err("Failed to parse metadata.");
-                return SR_ERR;
-            }
+        if(kf != NULL)
+        {
+            vdev->samplerate = tmp_u64;
+            samplerates_file[0] = vdev->samplerate;
 
             sections = g_key_file_get_groups(kf, NULL);
 
@@ -2610,13 +2656,7 @@ static int load_virtual_device_session(struct sr_dev_inst *sdi)
                     {
                         val = g_key_file_get_string(kf, sections[i], keys[j], NULL);
 
-                        if (!strcmp(keys[j], "samplerate"))
-                        {
-                            sr_parse_sizestring(val, &tmp_u64);
-                            vdev->samplerate = tmp_u64;
-                            samplerates_file[0] = vdev->samplerate;
-                        }
-                        else if (!strcmp(keys[j], "total samples"))
+                        if (!strcmp(keys[j], "total samples"))
                         {
                             tmp_u64 = strtoull(val, NULL, 10);
                             vdev->total_samples = tmp_u64;
@@ -2653,7 +2693,6 @@ static int load_virtual_device_session(struct sr_dev_inst *sdi)
             }
             g_strfreev(sections);
             g_key_file_free(kf);
-            safe_free(metafile);
         }
         else
         {

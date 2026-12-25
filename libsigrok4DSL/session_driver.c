@@ -1471,11 +1471,7 @@ static int dev_acquisition_start(struct sr_dev_inst *sdi, void *cb_data)
     return SR_OK;
 }
 
-/**
- * Get the samplerate from the header of a session file.
- * It is an error if there is none, if it can't be read, or if it is zero.
- */
-static int read_samplerate(GKeyFile *kf, const char *filename, uint64_t *samplerate)
+SR_PRIV int sr_read_header_samplerate(GKeyFile *kf, const char *filename, uint64_t *samplerate)
 {
     char **sections, *val;
     int i, ret;
@@ -1585,7 +1581,7 @@ SR_PRIV int sr_new_virtual_device(const char *filename, struct sr_dev_inst **out
     }
 
     // Refuse the file now, before it is a device that replaces the current one.
-    if (read_samplerate(kf, filename, &samplerate) != SR_OK)
+    if (sr_read_header_samplerate(kf, filename, &samplerate) != SR_OK)
     {
         g_key_file_free(kf);
         g_free(metafile);
@@ -1710,7 +1706,7 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
     }
 
     // The file may have changed since sr_new_virtual_device() read it.
-    if (read_samplerate(kf, sdi->path, &tmp_u64) != SR_OK)
+    if (sr_read_header_samplerate(kf, sdi->path, &tmp_u64) != SR_OK)
     {
         g_key_file_free(kf);
         g_free(metafile);

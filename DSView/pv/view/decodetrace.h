@@ -146,6 +146,9 @@ protected:
 
 private: 
  
+    void draw_heading(QPainter &p, const QString &heading, int index,
+        int left, int right, QColor fore);
+
     void draw_annotation(const pv::data::decode::Annotation &a, QPainter &p,
         QColor text_colour, int text_height, int left, int right,
         double samples_per_pixel, double pixels_offset, int y,
@@ -190,9 +193,6 @@ private:
 	
 	uint64_t		_decode_cursor1; // the cursor key, sample start index 
 	uint64_t		_decode_cursor2;	 
-
-	std::vector<QString> 	_cur_row_headings; 
- 
 };
 
 } // namespace view

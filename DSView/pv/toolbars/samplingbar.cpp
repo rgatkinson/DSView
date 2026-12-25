@@ -794,7 +794,14 @@ namespace pv
 
                 _session->set_capture_work_time((uint64_t)sample_duration);
 
-                if (_device_agent->have_instance())
+                // A demo pattern file has a rate and a length of its own. The settings here are
+                // disabled then, and may still be those of the pattern before it.
+                const bool is_pattern_file = _device_agent->have_instance()
+                                             && _device_agent->is_demo()
+                                             && _device_agent->get_work_mode() == LOGIC
+                                             && _device_agent->get_demo_operation_mode() != "random";
+
+                if (_device_agent->have_instance() && !is_pattern_file)
                 {
                     if (sample_rate != _device_agent->get_sample_rate())
                         _device_agent->set_config_uint64(

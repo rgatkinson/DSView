@@ -23,6 +23,7 @@
 #include <minizip/zip.h>
 #include <libsigrok.h>
 #include "../libsigrok-internal.h"
+#include "lib.h"
 
 static char *path;
 
@@ -42,7 +43,7 @@ static void teardown(void)
 }
 
 /* Write a session file that has only a header, with this line for the samplerate. */
-static void write_session(const char *samplerate)
+static void write_session(const char *filename, const char *samplerate)
 {
 	char header[256];
 	zipFile zip;
@@ -53,8 +54,8 @@ static void write_session(const char *samplerate)
 		 "total samples = 1024\ntotal probes = 1\n%sprobe0 = SDA\n",
 		 samplerate);
 
-	zip = zipOpen64(path, APPEND_STATUS_CREATE);
-	fail_unless(zip != NULL, "Cannot write '%s'.", path);
+	zip = zipOpen64(filename, APPEND_STATUS_CREATE);
+	fail_unless(zip != NULL, "Cannot write '%s'.", filename);
 	ret = zipOpenNewFileInZip64(zip, "header", NULL, NULL, 0, NULL, 0, NULL,
 				    Z_DEFLATED, Z_DEFAULT_COMPRESSION, 0);
 	fail_unless(ret == ZIP_OK, "zipOpenNewFileInZip64() failed: %d.", ret);
@@ -64,15 +65,11 @@ static void write_session(const char *samplerate)
 	zipClose(zip, NULL);
 }
 
-/* Open the file's device, and check the samplerate it got. */
-static void test_open(struct sr_dev_inst *sdi, uint64_t expected)
+static void test_device_samplerate(struct sr_dev_inst *sdi, uint64_t expected)
 {
 	GVariant *data;
 	uint64_t samplerate;
 	int ret;
-
-	ret = sdi->driver->dev_open(sdi);
-	fail_unless(ret == SR_OK, "dev_open() failed: %d.", ret);
 
 	ret = sdi->driver->config_get(SR_CONF_SAMPLERATE, &data, sdi, NULL, NULL);
 	fail_unless(ret == SR_OK, "config_get() failed: %d.", ret);
@@ -82,12 +79,22 @@ static void test_open(struct sr_dev_inst *sdi, uint64_t expected)
 	g_variant_unref(g_variant_ref_sink(data));
 }
 
+/* Open the file's device, and check the samplerate it got. */
+static void test_open(struct sr_dev_inst *sdi, uint64_t expected)
+{
+	int ret;
+
+	ret = sdi->driver->dev_open(sdi);
+	fail_unless(ret == SR_OK, "dev_open() failed: %d.", ret);
+	test_device_samplerate(sdi, expected);
+}
+
 static void test_session(const char *line, uint64_t expected)
 {
 	struct sr_dev_inst *sdi;
 	int ret;
 
-	write_session(line);
+	write_session(path, line);
 	ret = sr_new_virtual_device(path, &sdi);
 	fail_unless(ret == SR_OK, "Error %d for '%s'.", ret, line);
 	test_open(sdi, expected);
@@ -99,7 +106,7 @@ static void test_session_error(const char *line)
 	struct sr_dev_inst *sdi;
 	int ret;
 
-	write_session(line);
+	write_session(path, line);
 	sdi = NULL;
 	ret = sr_new_virtual_device(path, &sdi);
 	fail_unless(ret == SR_ERR_SAMPLERATE, "No error for '%s': %d.", line, ret);
@@ -126,12 +133,12 @@ START_TEST(test_samplerate_changed)
 	struct sr_dev_inst *sdi;
 	int i, ret;
 
-	write_session("samplerate = 25 MHz\n");
+	write_session(path, "samplerate = 25 MHz\n");
 	ret = sr_new_virtual_device(path, &sdi);
 	fail_unless(ret == SR_OK, "sr_new_virtual_device() failed: %d.", ret);
 
 	/* An error every time: the first failure must not leave the device open. */
-	write_session("samplerate = fast\n");
+	write_session(path, "samplerate = fast\n");
 	for (i = 0; i < 2; i++) {
 		ds_set_last_error(SR_OK);
 		ret = sdi->driver->dev_open(sdi);
@@ -140,9 +147,119 @@ START_TEST(test_samplerate_changed)
 		fail_unless(ret == SR_ERR_SAMPLERATE, "Last error %d: %d.", i, ret);
 	}
 
-	write_session("samplerate = 50 MHz\n");
+	write_session(path, "samplerate = 50 MHz\n");
 	test_open(sdi, 50000000);
 	sdi->driver->dev_destroy(sdi);
+}
+END_TEST
+
+/* The demo device's pattern, and the samplerate it has with it. */
+static void test_pattern(struct sr_dev_inst *sdi, const char *expected, uint64_t samplerate)
+{
+	GVariant *data;
+	const char *pattern;
+	int ret;
+
+	ret = sdi->driver->config_get(SR_CONF_PATTERN_MODE, &data, sdi, NULL, NULL);
+	fail_unless(ret == SR_OK, "config_get() failed: %d.", ret);
+	pattern = g_variant_get_string(data, NULL);
+	fail_unless(!strcmp(pattern, expected),
+		    "Invalid pattern, not '%s': %s.", expected, pattern);
+	g_variant_unref(g_variant_ref_sink(data));
+
+	test_device_samplerate(sdi, samplerate);
+}
+
+static void set_pattern(struct sr_dev_inst *sdi, const char *pattern)
+{
+	GVariant *data;
+
+	data = g_variant_ref_sink(g_variant_new_string(pattern));
+	sdi->driver->config_set(SR_CONF_PATTERN_MODE, data, sdi, NULL, NULL);
+	g_variant_unref(data);
+}
+
+#define LONG_NAME "good-with-a-name-that-is-a-good-deal-longer-than-the-names-of-the-patterns-that-come-with-DSView"
+
+/*
+ * The demo device must do without the pattern files whose samplerate is of no use, even
+ * without "protocol", which it starts with. It lists the files only once in a process, so
+ * this is the only test that can open it.
+ */
+START_TEST(test_demo_patterns)
+{
+	static const char *const names[] = {
+		"protocol", "word", "zero", "none", "good", "good2", LONG_NAME,
+	};
+	static const char *const lines[] = {
+		"samplerate = 1.5 Hz\n", "samplerate = fast\n", "samplerate = 0 Hz\n", "",
+		"samplerate = 25 MHz\n", "samplerate = 2.5 MHz\n", "samplerate = 50 MHz\n",
+	};
+	char *root, *demo, *logic, *files[G_N_ELEMENTS(names)], *name;
+	const char **listed;
+	struct sr_dev_driver *driver;
+	struct sr_dev_inst *sdi;
+	GSList *devices;
+	GVariant *data;
+	gsize count;
+	unsigned int i;
+
+	root = g_dir_make_tmp("libsigrok4DSL-XXXXXX", NULL);
+	fail_unless(root != NULL, "Cannot make a temporary folder.");
+	demo = g_build_filename(root, "demo", NULL);
+	logic = g_build_filename(demo, "logic", NULL);
+	g_mkdir_with_parents(logic, 0700);
+	for (i = 0; i < G_N_ELEMENTS(names); i++) {
+		name = g_strconcat(names[i], ".demo", NULL);
+		files[i] = g_build_filename(logic, name, NULL);
+		g_free(name);
+		write_session(files[i], lines[i]);
+	}
+	ds_set_user_data_dir(root);
+
+	driver = srtest_driver_get("virtual-demo");
+	devices = driver->scan(NULL);
+	sdi = devices->data;
+	fail_unless(driver->dev_open(sdi) == SR_OK);
+	test_pattern(sdi, "random", SR_MHZ(1));
+
+	/* Only the good ones are listed, after "random", in any order. */
+	driver->config_list(SR_CONF_PATTERN_MODE, &data, sdi, NULL);
+	g_variant_ref_sink(data);
+	listed = g_variant_get_strv(data, &count);
+	fail_unless(count == 4, "Not 4 patterns, but %d.", (int)count);
+	for (i = 1; i < count; i++)
+		fail_unless(!strncmp(listed[i], "good", 4), "Listed: %s.", listed[i]);
+	g_free(listed);
+	g_variant_unref(data);
+
+	set_pattern(sdi, "good");
+	test_pattern(sdi, "good", SR_MHZ(25));
+	set_pattern(sdi, "good2");
+	test_pattern(sdi, "good2", SR_MHZ(2.5));
+	set_pattern(sdi, LONG_NAME);
+	test_pattern(sdi, LONG_NAME, SR_MHZ(50));
+	set_pattern(sdi, "word");
+	test_pattern(sdi, "random", SR_MHZ(1));
+
+	/* A file can change after it was listed. */
+	write_session(files[4], "samplerate = fast\n");
+	set_pattern(sdi, "good2");
+	set_pattern(sdi, "good");
+	test_pattern(sdi, "random", SR_MHZ(1));
+
+	driver->dev_destroy(sdi);
+	g_slist_free(devices);
+	for (i = 0; i < G_N_ELEMENTS(names); i++) {
+		g_unlink(files[i]);
+		g_free(files[i]);
+	}
+	g_rmdir(logic);
+	g_rmdir(demo);
+	g_rmdir(root);
+	g_free(logic);
+	g_free(demo);
+	g_free(root);
 }
 END_TEST
 
@@ -157,6 +274,7 @@ Suite *suite_session_file(void)
 	tcase_add_checked_fixture(tc, setup, teardown);
 	tcase_add_test(tc, test_samplerate);
 	tcase_add_test(tc, test_samplerate_changed);
+	tcase_add_test(tc, test_demo_patterns);
 	suite_add_tcase(s, tc);
 
 	return s;

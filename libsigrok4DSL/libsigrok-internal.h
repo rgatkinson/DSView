@@ -401,6 +401,12 @@ SR_PRIV int sr_session_destroy(void);
  */
 SR_PRIV int sr_new_virtual_device(const char *filename, struct sr_dev_inst **out_di);
 
+/**
+ * Get the samplerate from the header of a session file, or of a demo pattern file.
+ * It is an error if there is none, if it can't be read, or if it is zero.
+ */
+SR_PRIV int sr_read_header_samplerate(GKeyFile *kf, const char *filename, uint64_t *samplerate);
+
 
 /*--- lib_main.c -------------------------------------------------*/
 /**
