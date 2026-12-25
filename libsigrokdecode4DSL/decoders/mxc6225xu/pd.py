@@ -87,12 +87,12 @@ class Decoder(srd.Decoder):
     def handle_reg_0x00(self, b):
         # XOUT: 8-bit x-axis acceleration output.
         # Data is in 2's complement, values range from -128 to 127.
-        self.putx([0, ['XOUT: %d' % b]])
+        self.putx([0, ['XOUT: %d' % (b - 256 if b > 127 else b)]])
 
     def handle_reg_0x01(self, b):
         # YOUT: 8-bit y-axis acceleration output.
         # Data is in 2's complement, values range from -128 to 127.
-        self.putx([0, ['YOUT: %d' % b]])
+        self.putx([0, ['YOUT: %d' % (b - 256 if b > 127 else b)]])
 
     def handle_reg_0x02(self, b):
         # STATUS: Orientation and shake status.
@@ -135,7 +135,7 @@ class Decoder(srd.Decoder):
 
         # Bits[6:6]: SHM
         shm = (b >> 6) & 1
-        ann = 'SHM = %d: Set shake mode to %d\n' % (shm, shm)
+        ann += 'SHM = %d: Set shake mode to %d\n' % (shm, shm)
 
         # Bits[5:4]: SHTH[1:0]
         shth = (((b >> 5) & 1) << 1) | ((b >> 4) & 1)
@@ -154,6 +154,9 @@ class Decoder(srd.Decoder):
 
         self.putx([0, [ann]])
 
+    def handle_reg_unknown(self, b):
+        self.putx([0, ['Unknown register (0x%02X): 0x%02X' % (self.reg, b)]])
+
     # TODO: Fixup, this is copy-pasted from another PD.
     # TODO: Handle/check the ACKs/NACKs.
     def decode(self, ss, es, data):
@@ -163,14 +166,13 @@ class Decoder(srd.Decoder):
         self.ss, self.es = ss, es
 
         # State machine.
-        if self.state == 'IDLE':
-            # Wait for an I²C START condition.
-            if cmd != 'START':
-                return
+        if cmd in ('ADDRESS READ', 'ADDRESS WRITE') and databyte != 0x15:
+            # Ignore the packets to other slaves.
+            self.state = 'IDLE'
+        elif cmd == 'START' or (cmd == 'START REPEAT' and self.state == 'IDLE'):
             self.state = 'GET SLAVE ADDR'
         elif self.state == 'GET SLAVE ADDR':
             # Wait for an address write operation.
-            # TODO: We should only handle packets to the slave(?)
             if cmd != 'ADDRESS WRITE':
                 return
             self.state = 'GET REG ADDR'
@@ -187,7 +189,7 @@ class Decoder(srd.Decoder):
                 return
             # Otherwise: Get data bytes until a STOP condition occurs.
             if cmd == 'DATA WRITE':
-                handle_reg = getattr(self, 'handle_reg_0x%02x' % self.reg)
+                handle_reg = getattr(self, 'handle_reg_0x%02x' % self.reg, self.handle_reg_unknown)
                 handle_reg(databyte)
                 self.reg += 1
                 # TODO: Check for NACK!
@@ -198,15 +200,16 @@ class Decoder(srd.Decoder):
                 pass # TODO
         elif self.state == 'READ REGS':
             # Wait for an address read operation.
-            # TODO: We should only handle packets to the slave(?)
             if cmd == 'ADDRESS READ':
                 self.state = 'READ REGS2'
                 return
+            elif cmd == 'ADDRESS WRITE':
+                self.state = 'GET REG ADDR'
             else:
                 pass # TODO
         elif self.state == 'READ REGS2':
             if cmd == 'DATA READ':
-                handle_reg = getattr(self, 'handle_reg_0x%02x' % self.reg)
+                handle_reg = getattr(self, 'handle_reg_0x%02x' % self.reg, self.handle_reg_unknown)
                 handle_reg(databyte)
                 self.reg += 1
                 # TODO: Check for NACK!

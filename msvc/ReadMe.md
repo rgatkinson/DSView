@@ -59,14 +59,18 @@ installs it.
 | `libsigrok4DSL` | The hardware library, which drives the devices over USB |
 | `libsigrokdecode4DSL` | The protocol decoder library, which runs the decoders, written in Python |
 | `minizip`, `miniunz` | Two small command-line programs that come with the zip library |
+| `DSView-tests` | The tests of the program; `DSView/tests/ReadMe.md` describes them |
+| `libsigrokdecode4DSL-tests` | Runs the decoders on recorded signals; `libsigrokdecode4DSL/tests/ReadMe.md` describes it |
 | `libsigrok4DSL-tests` | The hardware library's unit tests; they need no device |
 | `libsigrok4DSL-test_main` | A program that starts the hardware library, to try it by hand |
 
 The libraries are static, so another program can use one without the rest of DSView: refer to
 its project, and to `common`, and link the libraries that `libsigrok4DSL-tests.vcxproj` names.
+One that uses `libsigrokdecode4DSL` needs Python's library too: add `$(PythonDir)\libs` to its
+library folders, as `DSView.vcxproj` does.
 
-**One folder is left out:** `DSView/test/`, unit tests from PulseView, on which DSView is
-based. They test the insides of two classes that have since been rewritten
+**One folder is left out:** `DSView/test/`, not to be confused with `DSView/tests/`: unit tests
+from PulseView, on which DSView is based. They test the insides of two classes that have since been rewritten
 (`LogicSnapshot::_mip_map`, for one), so no compiler can build them.
 
 ## The libraries from vcpkg

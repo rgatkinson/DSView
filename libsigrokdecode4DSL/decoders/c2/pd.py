@@ -87,7 +87,9 @@ class Decoder(srd.Decoder):
         if not self.have_c2d:
             raise ChannelError('C2D pins required.')
         #
-        tf=0
+        # It is not sample 0 if only a region is decoded.
+        self.wait()
+        tf=self.samplenum
         tr=0
         
         while True:
@@ -150,6 +152,10 @@ class Decoder(srd.Decoder):
 
                         ss = tr
  
+                elif self.state in ('Read Wait', 'Write Wait') and c2d == 0:
+                    # The chip sends 0 until it is ready, then a single 1.
+                    pass
+
                 elif self.state == 'Read Wait':
                     self.put(ss, self.samplenum, self.out_ann, [0, ['Wait','W']])
                     self.state = 'Data Read'

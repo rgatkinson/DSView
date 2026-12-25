@@ -111,5 +111,5 @@ status_reg_states = {
     0b100: 'CALIBRATE',
     0b101: 'SETTLING',
     0b110: 'RXFIFO_OVERFLOW',
-    0b111: 'TXFIFO_OVERFLOW'
+    0b111: 'TXFIFO_UNDERFLOW'
 }

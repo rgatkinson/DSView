@@ -78,7 +78,8 @@ class Decoder(srd.Decoder):
             self.putx([0, ['ROM: 0x%016x' % (val)]])
             self.state = 'COMMAND'
         elif code == 'DATA':
-            if self.state == 'COMMAND':
+            # No ROM packet comes after 'Skip ROM' and 'Resume'.
+            if self.state in ('ROM', 'COMMAND'):
                 if val not in command:
                     self.putx([0, ['Unrecognized command: 0x%02x' % val]])
                     return

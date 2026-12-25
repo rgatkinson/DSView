@@ -47,6 +47,7 @@ struct context {
     uint32_t ref_max;
     uint64_t mask;
     uint64_t pre_data;
+    gboolean first_row_done;
     uint64_t index;
     int type;
 };
@@ -126,7 +127,7 @@ static int init(struct sr_output *o, GHashTable *options)
 			continue;
         ctx->channel_index[i] = ch->index;
         //ctx->mask |= (1 << ch->index);
-        ctx->mask |= (1 << i);
+        ctx->mask |= (1ULL << i);
         range = ch->vdiv * ch->vfactor * DS_CONF_DSO_VDIVS;
         ctx->channel_unit[i] = (range >= 5000000) ? 1000000 :
                                 (range >= 5000) ? 1000 : 1;
@@ -160,7 +161,7 @@ static GString *gen_header(const struct sr_output *o)
 
 	/* Columns / channels */
     if (ctx->type == SR_CHANNEL_LOGIC)
-        num_channels = g_slist_length(o->sdi->channels);
+        num_channels = o->device_channel_num;
     else
         num_channels = ctx->num_enabled_channels;
     g_string_append_printf(header, "; Channels (%d/%d)\n",
@@ -212,6 +213,27 @@ static GString *gen_header(const struct sr_output *o)
 	return header;
 }
 
+/* The levels of all channels, one bit each, in the sample that begins at the byte pos. */
+static uint64_t get_sample(const struct sr_datafeed_logic *logic, uint64_t pos)
+{
+	const uint8_t *p = (const uint8_t *)logic->data + pos;
+	uint64_t sample = 0;
+	unsigned int i;
+
+	for (i = 0; i < logic->unitsize && i < sizeof(sample); i++)
+		sample |= (uint64_t)p[i] << (i * 8);
+
+	return sample;
+}
+
+/* A decimal comma, as some languages have it, would separate two columns. */
+static void append_value(GString *out, double value)
+{
+	char buf[50];
+
+	g_string_append(out, g_ascii_formatd(buf, sizeof(buf), "%0.5f", value));
+}
+
 static int receive(const struct sr_output *o, const struct sr_datafeed_packet *packet,
 		GString **out)
 {
@@ -223,10 +245,9 @@ static int receive(const struct sr_output *o, const struct sr_datafeed_packet *p
     GSList *l;
 	struct context *ctx;
 	int idx;
-	uint64_t i, j;
+	uint64_t i, j, sample;
     unsigned char *p, c;
     double tmpv;
-    struct sr_channel *ch;
 
     int bDotLetter = 0;
     char tmp_buffer[50];
@@ -275,9 +296,10 @@ static int receive(const struct sr_output *o, const struct sr_datafeed_packet *p
 
 		for (i = 0; i <= logic->length - logic->unitsize; i += logic->unitsize) {
             ctx->index++;
+            sample = get_sample(logic, i) & ctx->mask;
 
             if (packet->bExportOriginalData == 0){
-                if (ctx->index > 1 && (*(uint64_t *)((uint8_t *)logic->data + i) & ctx->mask) == ctx->pre_data)
+                if (ctx->first_row_done && sample == ctx->pre_data)
                    continue;
             } 
             
@@ -309,7 +331,8 @@ static int receive(const struct sr_output *o, const struct sr_datafeed_packet *p
                 g_string_append_c(*out, c ? '1' : '0');
 			}
 			g_string_append_printf(*out, "\n");
-            ctx->pre_data = (*(uint64_t *)((uint8_t *)logic->data + i) & ctx->mask);
+            ctx->pre_data = sample;
+            ctx->first_row_done = TRUE;
 		}
 		break;
      case SR_DF_DSO:
@@ -323,11 +346,10 @@ static int receive(const struct sr_output *o, const struct sr_datafeed_packet *p
 
         for (i = 0; i < (uint64_t)dso->num_samples; i++) {
             for (j = 0; j < ctx->num_enabled_channels; j++) {
-                idx = ctx->channel_index[j];
-                p = (uint8_t *)dso->data + i * ctx->num_enabled_channels + idx * ((ctx->num_enabled_channels > 1) ? 1 : 0);
-                g_string_append_printf(*out, "%0.5f", (ctx->channel_offset[j] - *p) *
-                                                       ctx->channel_scale[j] /
-                                                      (ctx->ref_max - ctx->ref_min));
+                p = (uint8_t *)dso->data + i * ctx->num_enabled_channels + j;
+                append_value(*out, (ctx->channel_offset[j] - *p) *
+                                    ctx->channel_scale[j] /
+                                   (ctx->ref_max - ctx->ref_min));
                 g_string_append_c(*out, ctx->separator);
             }
 
@@ -345,17 +367,8 @@ static int receive(const struct sr_output *o, const struct sr_datafeed_packet *p
            *out = g_string_sized_new(512);
        }
 
-       int enalbe_channel_flags[8];
-       int ch_num = 0;
-
-       for (l = o->sdi->channels; l; l = l->next){
-            ch = l->data;
-            enalbe_channel_flags[ch_num++] = ch->enabled;
-       }
-
        double max_min_ref = (double)(ctx->ref_max - ctx->ref_min);
        double vf = 0;
-       int ch_cfg_dex = 0;
        double hw_offset = 0;
        double mapRange = 0;
        double mmax = 0;
@@ -363,26 +376,17 @@ static int receive(const struct sr_output *o, const struct sr_datafeed_packet *p
        void *ptr;
 
        for (i = 0; i < (uint64_t)analog->num_samples; i++) {
-            ch_cfg_dex = 0;
-
-           for (j = 0; j < ch_num; j++) {
-
-               if (enalbe_channel_flags[j] == 0){
-                    continue;
-               }
-
-               ptr = (unsigned char*)analog->data + i * ch_num + j;
+           for (j = 0; j < ctx->num_enabled_channels; j++) {
+               ptr = (unsigned char*)analog->data + i * ctx->num_enabled_channels + j;
                p = (unsigned char*)ptr;
-               hw_offset = (double)ctx->channel_offset[ch_cfg_dex];
-               mmax = ctx->channel_mmax[ch_cfg_dex];
-               mmin = ctx->channel_mmin[ch_cfg_dex];
+               hw_offset = (double)ctx->channel_offset[j];
+               mmax = ctx->channel_mmax[j];
+               mmin = ctx->channel_mmin[j];
                mapRange = (mmax - mmin);
-               vf = (hw_offset - (double)(*p)) * mapRange / max_min_ref;
+               vf = (hw_offset - (double)(*p)) * mapRange / max_min_ref + (mmax + mmin) / 2;
 
-               g_string_append_printf(*out, "%0.5f",  vf);
+               append_value(*out, vf);
                g_string_append_c(*out, ctx->separator);
-
-               ch_cfg_dex++;
            }
 
            /* Drop last separator. */
@@ -405,6 +409,11 @@ static int cleanup(struct sr_output *o)
 	if (o->priv) {
 		ctx = o->priv;
 		g_free(ctx->channel_index);
+		g_free(ctx->channel_unit);
+		g_free(ctx->channel_scale);
+		g_free(ctx->channel_offset);
+		g_free(ctx->channel_mmax);
+		g_free(ctx->channel_mmin);
 		g_free(o->priv);
 		o->priv = NULL;
 	}

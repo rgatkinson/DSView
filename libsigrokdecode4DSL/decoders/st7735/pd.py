@@ -96,11 +96,20 @@ class Decoder(srd.Decoder):
         self.reset()
 
     def reset(self):
+        self.reset_byte()
+        # The last command and its data, shown when the next command arrives.
+        self.current_cmd = -1
+        self.current_data = []
+        self.desc_ss = -1
+        self.desc_es = -1
+
+    def reset_byte(self):
         self.accum_byte = 0
         self.accum_bits_num = 0
         self.bit_ss = -1
         self.byte_ss = -1
         self.current_bit = -1
+        self.current_dc = 0
 
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
@@ -108,7 +117,7 @@ class Decoder(srd.Decoder):
     def put_desc(self, ss, es, cmd, data):
         if cmd == -1:
             return
-        if META[cmd]:
+        if cmd in META:
             self.put(ss, es, self.out_ann, [Ann.DESC,
                 ['%s: %s' % (META[cmd]['name'].strip(), META[cmd]['desc'])]])
         else:
@@ -123,51 +132,64 @@ class Decoder(srd.Decoder):
             self.put(ss, es, self.out_ann, [Ann.DESC,
                 ['Unknown command: %02X. Data: %s%s' % (cmd, data_str, dots)]])
 
+    def process_bit(self, es):
+        # Process one bit.
+        self.put(self.bit_ss, es, self.out_ann,
+                 [Ann.BITS, [str(self.current_bit)]])
+        self.accum_byte = (self.accum_byte << 1) | self.current_bit # MSB-first.
+        self.accum_bits_num += 1
+        if self.accum_bits_num == 8:
+            # Process one byte.
+            ann = Ann.DATA if self.current_dc else Ann.CMD # DC = low for commands.
+            self.put(self.byte_ss, es, self.out_ann,
+                     [ann, ['%02X' % self.accum_byte]])
+            if ann == Ann.CMD:
+                self.put_desc(self.desc_ss, self.desc_es, self.current_cmd, self.current_data)
+                self.desc_ss = self.byte_ss
+                self.desc_es = es # For cmds without data.
+                self.current_cmd = self.accum_byte
+                self.current_data = []
+            else:
+                if len(self.current_data) < MAX_DATA_LEN:
+                    self.current_data += [self.accum_byte]
+                self.desc_es = es
+
+            self.accum_bits_num = 0
+            self.accum_byte = 0
+            self.byte_ss = -1
+        self.current_bit = -1
+        self.bit_ss = -1
+
+    def end(self):
+        if self.current_bit >= 0:
+            self.process_bit(self.last_samplenum)
+        self.put_desc(self.desc_ss, self.desc_es, self.current_cmd, self.current_data)
+
     def decode(self):
-        current_cmd = -1
-        current_data = []
-        desc_ss = -1
-        desc_es = -1
         self.reset()
+        # Check data on both CLK edges, start anew at each CS edge.
+        conds = [{1: 'e'}, {0: 'e'}]
         while True:
-            # Check data on both CLK edges.
-            (cs, clk, mosi, dc) = self.wait({1: 'e'})
+            (cs, clk, mosi, dc) = self.wait(conds)
+
+            if self.matched & 0b10:
+                # In SPI mode 3 CLK stays high after the last bit of a frame,
+                # so that CS ends this bit.
+                if self.current_bit >= 0:
+                    self.process_bit(self.samplenum)
+                self.reset_byte()
 
             if cs == 1: # Wait for CS = low, ignore the rest.
-                self.reset()
                 continue
 
-            if clk == 1:
-                # Read one bit.
+            if clk == 1 and (self.matched & 0b01):
+                # Read one bit. The controller reads DC together with the last
+                # bit of a byte; the next CLK edge can belong to the next byte.
                 self.bit_ss = self.samplenum
                 if self.accum_bits_num == 0:
                     self.byte_ss = self.samplenum
                 self.current_bit = mosi
+                self.current_dc = dc
 
             if (clk == 0) and (self.current_bit >= 0):
-                # Process one bit.
-                self.put(self.bit_ss, self.samplenum, self.out_ann,
-                         [Ann.BITS, [str(self.current_bit)]])
-                self.accum_byte = (self.accum_byte << 1) | self.current_bit # MSB-first.
-                self.accum_bits_num += 1
-                if self.accum_bits_num == 8:
-                    # Process one byte.
-                    ann = Ann.DATA if dc else Ann.CMD # DC = low for commands.
-                    self.put(self.byte_ss, self.samplenum, self.out_ann,
-                             [ann, ['%02X' % self.accum_byte]])
-                    if ann == Ann.CMD:
-                        self.put_desc(desc_ss, desc_es, current_cmd, current_data)
-                        desc_ss = self.byte_ss
-                        desc_es = self.samplenum # For cmds without data.
-                        current_cmd = self.accum_byte
-                        current_data = []
-                    else:
-                        if len(current_data) < MAX_DATA_LEN:
-                            current_data += [self.accum_byte]
-                        desc_es = self.samplenum
-
-                    self.accum_bits_num = 0
-                    self.accum_byte = 0
-                    self.byte_ss = -1
-                self.current_bit = -1
-                self.bit_ss = -1
+                self.process_bit(self.samplenum)

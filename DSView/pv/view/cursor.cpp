@@ -49,7 +49,10 @@ const int Cursor::CloseSize = 10;
 Cursor::Cursor(View &view, int order, uint64_t sampleIndex) :
     TimeMarker(view, sampleIndex)
 {
-   _order = _order;
+   static uint64_t last_key = 0;
+
+   _order = order;
+   _key = ++last_key;
 }
 
 QRect Cursor::get_label_rect(const QRect &rect, bool &visible, bool has_hoff)

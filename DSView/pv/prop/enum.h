@@ -45,10 +45,15 @@ public:
 
     QWidget* get_widget(QWidget *parent, bool auto_commit);
 
+    void update_widget();
+
 	void commit();
 
 private slots:
     void on_current_item_changed(int);
+
+private:
+    void select_value(GVariant *const value);
 
 private:
 	const std::vector< std::pair<GVariant*, QString> > _values;

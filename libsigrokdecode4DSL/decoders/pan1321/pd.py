@@ -83,9 +83,10 @@ class Decoder(srd.Decoder):
             # AT+JSDA=<l>,<d> (l: length in bytes, d: data)
             # l is (max?) 3 decimal digits and ranges from 1 to MTU size.
             # Data can be ASCII or binary values (l bytes total).
-            l, d = s[s.find('=') + 1:].split(',')
-            if not l.isnumeric():
+            l, _, d = s[s.find('=') + 1:].partition(',')
+            if not l.isdecimal():
                 self.putx([2, ['Warning: Invalid data length "%s".' % l]])
+                return
             if int(l) != len(d):
                 self.putx([2, ['Warning: Data length mismatch (%d != %d).' % \
                           (int(l), len(d))]])
@@ -153,12 +154,13 @@ class Decoder(srd.Decoder):
         if self.cmd[rxtx][-2:] != '\r\n':
             return
 
-        # Handle host commands and device replies.
+        # Handle host commands and device replies. The UART decoder reports
+        # its one line as RX, so commands are recognized by their 'AT'.
         # We remove trailing \r\n from the strings before handling them.
         self.es_block = es
-        if rxtx == RX:
-            self.handle_device_reply(rxtx, self.cmd[rxtx][:-2])
-        elif rxtx == TX:
+        if rxtx == TX or self.cmd[rxtx].startswith('AT'):
             self.handle_host_command(rxtx, self.cmd[rxtx][:-2])
+        elif rxtx == RX:
+            self.handle_device_reply(rxtx, self.cmd[rxtx][:-2])
 
         self.cmd[rxtx] = ''

@@ -51,6 +51,15 @@ Two speeds are available: normal and overdrive. The decoder detects when
 switching speed, but the user can set which to start decoding with:
 
  - overdrive (to decode starting with overdrive speed)
+
+The other options tell how the bits are read. In a time slot the signal is low
+for a short time if the bit is a 1, and for a long time if it is a 0:
+
+ - data order: 'bit first' looks at the low time at the beginning of the slot,
+   'space first' at the high time in the rest of it
+ - min height level pulse time, min overdrive height level pulse time (at
+   normal and at overdrive speed: with 'bit first' the low time of a 1 is
+   shorter than this, with 'space first' its high time is longer)
 '''
 
 from .pd import Decoder

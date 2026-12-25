@@ -45,6 +45,9 @@ timing = {
     }
 }
 
+class SamplerateError(Exception):
+    pass
+
 class ChannelError(Exception):
     pass
 
@@ -63,8 +66,8 @@ class Decoder(srd.Decoder):
     )
     annotations = (
         ('st', 'Start'),
-        ('eom-0', 'End of message'),
-        ('eom-1', 'Message continued'),
+        ('eom-0', 'Message continued'),
+        ('eom-1', 'End of message'),
         ('nack', 'ACK not set'),
         ('ack', 'ACK set'),
         ('bits', 'Bits'),
@@ -135,7 +138,8 @@ class Decoder(srd.Decoder):
                 (src, dst) = decode_header(self.cmd_bytes[i]['val'])
                 string = 'HDR: ' + src + ', ' + dst
             elif i == 1: # Parse opcode
-                string += ' | OPC: ' + opcodes.get(self.cmd_bytes[i]['val'], 'Invalid')
+                opcode = self.cmd_bytes[i]['val']
+                string += ' | OPC: ' + opcodes.get(opcode, 'Unknown (0x{:02x})'.format(opcode))
             else: # Parse operands
                 if operands == 0:
                     string += ' | OPS: '
@@ -193,7 +197,9 @@ class Decoder(srd.Decoder):
         if self.stat == Stat.GET_BITS and pulse == Pulse.START:
             # Make sure we received a complete byte to consider it a valid ping
             if self.bit_count == 0:
-                self.handle_frame(self.is_nack)
+                # There is no frame if a START follows another one.
+                if self.cmd_bytes:
+                    self.handle_frame(self.is_nack)
             else:
                 self.put(self.frame_start, self.samplenum, self.out_ann, [9, ['ERROR: Incomplete byte received']])
 

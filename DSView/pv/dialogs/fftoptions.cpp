@@ -31,6 +31,7 @@
 #include "../log.h"
 
 #include "../ui/langresource.h"
+#include "../ui/msgbox.h"
 
 
 using namespace boost;
@@ -38,6 +39,25 @@ using namespace std;
  
 namespace pv {
 namespace dialogs {
+
+namespace
+{
+    // The pictures of the windows. Their names are the same in every language.
+    const char *const window_pics[] = {
+        "Rectangle",
+        "Hann",
+        "Hamming",
+        "Blackman",
+        "Flat_top",
+    };
+
+    QPixmap get_window_pic(int index)
+    {
+        if (index < 0 || index >= (int)countof(window_pics))
+            return QPixmap();
+        return QPixmap(QString(":/icons/") + window_pics[index] + ".png");
+    }
+}
 
 FftOptions::FftOptions(QWidget *parent, SigSession *session) :
     DSDialog(parent),
@@ -121,7 +141,10 @@ FftOptions::FftOptions(QWidget *parent, SigSession *session) :
             break;
     }
 
-    assert(_len_combobox->count() > 0);
+    // There are too few samples. exec() tells the user, and doesn't open the dialog.
+    if (_len_combobox->count() == 0)
+        return;
+
     _len_combobox->setCurrentIndex(_len_combobox->count()-1);
 
     const int max_interval = _sample_limit/_len_combobox->currentData().toLongLong();
@@ -188,9 +211,7 @@ FftOptions::FftOptions(QWidget *parent, SigSession *session) :
     }
 
     _hint_label = new QLabel(this);
-    QString hint_pic= ":/icons/" + _window_combobox->currentText()+".png";
-    QPixmap pixmap(hint_pic);
-    _hint_label->setPixmap(pixmap);
+    _hint_label->setPixmap(get_window_pic(_window_combobox->currentIndex()));
 
     //*
     _glayout = new QGridLayout();  //QGridLayout
@@ -232,6 +253,15 @@ FftOptions::~FftOptions(){
 
 }
 
+int FftOptions::exec()
+{
+    if (_len_combobox->count() == 0) {
+        MsgBox::Show(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_FFT_TOO_FEW_SAMPLES), "Too few samples for an FFT!"));
+        return QDialog::Rejected;
+    }
+    return DSDialog::exec();
+}
+
 void FftOptions::accept()
 {
     using namespace Qt;
@@ -270,10 +300,7 @@ void FftOptions::reject()
 
 void FftOptions::window_changed(int index)
 {
-    QString str = _window_combobox->itemText(index);
-    QString hint_pic= ":/icons/" + str +".png";
-    QPixmap pixmap(hint_pic);
-    _hint_label->setPixmap(pixmap);
+    _hint_label->setPixmap(get_window_pic(index));
 }
 
 void FftOptions::len_changed(int index)

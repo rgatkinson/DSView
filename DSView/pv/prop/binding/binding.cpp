@@ -41,6 +41,13 @@ Binding::Binding(){
     _row_num = 0;    
 }
 
+Binding::~Binding()
+{
+    for(auto p : _properties) {
+        delete p;
+    }
+}
+
 void Binding::commit()
 {
     for(auto p : _properties) {
@@ -56,17 +63,16 @@ void Binding::add_properties_to_form(QFormLayout *layout, bool auto_commit, QFon
     {
         QWidget *const widget = p->get_widget(layout->parentWidget(), auto_commit);
 
+        // There is no value for it.
+        if (widget == NULL)
+            continue;
+
         if (p->labeled_widget()){
             layout->addRow(widget);
             widget->setFont(font);
             _row_num++;
         }
         else{
-            const QString &lbstr = p->label();
-            //remove data format options
-            if (lbstr == "Data format"){
-                continue;                
-            }   
             QLabel *lb = new QLabel(p->label());
             lb->setFont(font);
             widget->setFont(font);

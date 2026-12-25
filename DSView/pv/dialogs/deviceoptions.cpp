@@ -97,6 +97,7 @@ DeviceOptions::DeviceOptions(QWidget *parent) :
     _dynamic_panel = NULL;
     _container_lay = NULL;
     _isBuilding = false;
+    _is_mode_changed = false;
     _cur_analog_tag_index = 0;
 
     SigSession *session = AppControl::Instance()->GetSession();
@@ -173,6 +174,26 @@ DeviceOptions::DeviceOptions(QWidget *parent) :
 
 DeviceOptions::~DeviceOptions()
 {   
+    for (auto binding : _probe_options_binding_list)
+        delete binding;
+}
+
+void DeviceOptions::on_device_updated()
+{
+    // The mode was one of the device before.
+    _is_mode_changed = false;
+    _mode_check_timer.stop();
+    reject();
+}
+
+void DeviceOptions::on_mode_changed()
+{
+    _is_mode_changed = true;
+
+    // The demo device has made new channels and freed those that the signals behind this dialog
+    // still use. They may be painted at any time.
+    if (_device_agent->is_demo() && _device_agent->get_work_mode() == LOGIC)
+        AppControl::Instance()->GetSession()->reload();
 }
 
 void DeviceOptions::ChannelChecked(int index, QObject *object)
@@ -188,23 +209,10 @@ void DeviceOptions::accept()
 	using namespace Qt;
     bool hasEnabled = false;
 
-	// Commit the properties
-    const auto &dev_props = _device_options_binding.properties();
-
-    for(auto p : dev_props) {
-		p->commit();
-	}
-
-    // Commit the probes
     int mode = _device_agent->get_work_mode();
     if (mode == LOGIC || mode == ANALOG) {
-        int index = 0;
-        for (const GSList *l = _device_agent->get_channels(); l; l = l->next) {
-            sr_channel *const probe = (sr_channel*)l->data;
-            assert(probe);
-            probe->enabled = _probes_checkBox_list.at(index)->isChecked();
-            index++;
-            if (probe->enabled)
+        for (auto box : _probes_checkBox_list) {
+            if (box->isChecked())
                 hasEnabled = true;
         }
     }
@@ -212,7 +220,27 @@ void DeviceOptions::accept()
         hasEnabled = true;
     }
 
+    // Without a channel the dialog stays open, and nothing may be applied: a demo pattern would be
+    // loaded again, with new channels.
     if (hasEnabled) {
+        // Commit the properties
+        const auto &dev_props = _device_options_binding.properties();
+
+        for(auto p : dev_props) {
+            p->commit();
+        }
+
+        // Commit the probes
+        if (mode == LOGIC || mode == ANALOG) {
+            int index = 0;
+            for (const GSList *l = _device_agent->get_channels(); l; l = l->next) {
+                sr_channel *const probe = (sr_channel*)l->data;
+                assert(probe);
+                probe->enabled = _probes_checkBox_list.at(index)->isChecked();
+                index++;
+            }
+        }
+
         auto it = _probe_options_binding_list.begin();
         while(it != _probe_options_binding_list.end()) {
             const auto &probe_props = (*it)->properties();
@@ -250,11 +278,17 @@ QLayout * DeviceOptions::get_property_form(QWidget * parent)
     int i = 0;
     for(auto p : properties)
 	{ 
+        QWidget *wid = p->get_widget(parent, p->label() == QString("Operation Mode"));
+
+        // The device has no value for it.
+        if (wid == NULL)
+            continue;
+
         const QString label = p->labeled_widget() ? QString() : p->label();       
         QString lable_text = "";
 
         if (label != ""){
-            QByteArray bytes = label.toLocal8Bit();
+            QByteArray bytes = label.toUtf8();
             const char *lang_str = LangResource::Instance()->get_lang_text(STR_PAGE_DSL, bytes.data(), bytes.data());
             lable_text = QString(lang_str);
         }
@@ -263,16 +297,13 @@ QLayout * DeviceOptions::get_property_form(QWidget * parent)
         lb->setFont(font);
         layout->addWidget(lb, i, 0);
         
-        if (label ==  QString("Operation Mode")){
-            QWidget *wid = p->get_widget(parent, true);
-            wid->setFont(font);
-            layout->addWidget(wid, i, 1);
-        }
-        else{
-            QWidget *wid = p->get_widget(parent);
-            wid->setFont(font);
-            layout->addWidget(wid, i, 1);
-        }
+        wid->setFont(font);
+        layout->addWidget(wid, i, 1);
+
+        // It is applied at once. Follow at once, too, before anything is painted.
+        if (label == QString("Operation Mode"))
+            connect(wid, SIGNAL(currentIndexChanged(int)), this, SLOT(mode_check_timeout()));
+
         layout->setRowMinimumHeight(i, 22);
         i++;
 	}
@@ -442,8 +473,10 @@ void DeviceOptions::enable_max_probes() {
     if (_device_agent->get_config_int16(SR_CONF_VLD_CH_NUM, vld_ch_num) == false)
         return;
 
-    while(cur_ch_num < vld_ch_num  && cur_ch_num < (int)_probes_checkBox_list.size()) {
-        auto box = _probes_checkBox_list[cur_ch_num];
+    for (auto box : _probes_checkBox_list) {
+        if (cur_ch_num >= vld_ch_num)
+            break;
+
         if (box->isChecked() == false) {
             box->setChecked(true);
             cur_ch_num++;
@@ -507,6 +540,7 @@ void DeviceOptions::mode_check_timeout()
         if (_device_agent->get_config_int16(SR_CONF_OPERATION_MODE, mode)) {
             if (mode != _opt_mode) { 
                 _opt_mode = mode; 
+                on_mode_changed();
                 build_dynamic_panel();
                 try_resize_scroll();
             }
@@ -526,6 +560,7 @@ void DeviceOptions::mode_check_timeout()
         QString opt_mode = _device_agent->get_demo_operation_mode();
         if (opt_mode != _demo_operation_mode){
             _demo_operation_mode = opt_mode;
+            on_mode_changed();
             build_dynamic_panel();
             try_resize_scroll();
         }
@@ -547,6 +582,7 @@ void DeviceOptions::channel_check()
     }
     assert(mode_index >= 0);
     _device_agent->set_config_int16(SR_CONF_CHANNEL_MODE, mode_index);
+    on_mode_changed();
   
     build_dynamic_panel();
     try_resize_scroll();
@@ -557,22 +593,22 @@ void DeviceOptions::analog_channel_check()
     QCheckBox* sc=dynamic_cast<QCheckBox*>(sender());
     if(sc != NULL) 
     {
-        for (const GSList *l = _device_agent->get_channels(); l; l = l->next) {
-            sr_channel *const probe = (sr_channel*)l->data;
+        for (unsigned int i = 0; i < _dso_channel_list.size(); i++) {
+            sr_channel *const probe = _dso_channel_list[i];
             
             if (sc->property("index").toInt() == probe->index){
-               _device_agent->set_config_bool(SR_CONF_PROBE_MAP_DEFAULT, sc->isChecked(), probe);
+                _device_agent->set_config_bool(SR_CONF_PROBE_MAP_DEFAULT, sc->isChecked(), probe);
+
+                // The driver sets the other map values with it. What the user has entered
+                // elsewhere is not applied yet, and has to stay.
+                for (auto p : _probe_options_binding_list[i]->properties()) {
+                    if (p->name().contains("Map"))
+                        p->update_widget();
+                }
+                channel_checkbox_clicked(_probes_checkBox_list[i]);
             }
         }
     }
-
-    _lst_probe_enabled_status.clear();    
-    for (auto ck : _probes_checkBox_list){
-        _lst_probe_enabled_status.push_back(ck->isChecked());
-    }
-
-    build_dynamic_panel();
-    try_resize_scroll();
 }
 
 void DeviceOptions::on_analog_channel_enable()
@@ -663,8 +699,11 @@ void DeviceOptions::analog_probes(QGridLayout &layout)
     using namespace Qt;
  
     _probes_checkBox_list.clear();
-    _probe_options_binding_list.clear();
     _dso_channel_list.clear();
+
+    for (auto binding : _probe_options_binding_list)
+        delete binding;
+    _probe_options_binding_list.clear();
 
     QTabWidget *tabWidget = new QTabWidget();
     tabWidget->setTabPosition(QTabWidget::North);
@@ -673,8 +712,6 @@ void DeviceOptions::analog_probes(QGridLayout &layout)
     QFont font = this->font();
     font.setPointSizeF(AppConfig::Instance().appOptions.fontSize);
 
-    int ch_dex = 0;
-    
     for (const GSList *l = _device_agent->get_channels(); l; l = l->next) {
         sr_channel *const probe = (sr_channel*)l->data;
         assert(probe);
@@ -685,18 +722,11 @@ void DeviceOptions::analog_probes(QGridLayout &layout)
         QGridLayout *probe_layout = new QGridLayout(probe_widget);
         probe_widget->setLayout(probe_layout); 
 
-        bool ch_enabled = probe->enabled;
-        if (ch_dex < _lst_probe_enabled_status.size()){
-            ch_enabled = _lst_probe_enabled_status[ch_dex];
-        }
-
-        ch_dex++;
-
         QCheckBox *probe_checkBox = new QCheckBox(this);
         QVariant vlayout = QVariant::fromValue((void *)probe_layout);
         probe_checkBox->setProperty("Layout", vlayout);
         probe_checkBox->setProperty("Enable", true);
-        probe_checkBox->setChecked(ch_enabled);
+        probe_checkBox->setChecked(probe->enabled);
        // probe_checkBox->setCheckState(probe->enabled ? Qt::Checked : Qt::Unchecked);
         _probes_checkBox_list.push_back(probe_checkBox);
 
@@ -712,12 +742,17 @@ void DeviceOptions::analog_probes(QGridLayout &layout)
         
         for(auto p : properties)
         {
+            QWidget * pow = p->get_widget(probe_widget);
+
+            // The device has no value for it.
+            if (pow == NULL)
+                continue;
+
             const QString label = p->labeled_widget() ? QString() : p->label();
             QLabel *lb = new QLabel(label, probe_widget);
             lb->setFont(font);
             probe_layout->addWidget(lb, i, 0, 1, 1);
 
-            QWidget * pow = p->get_widget(probe_widget);
             pow->setEnabled(probe_checkBox->isChecked());
             pow->setFont(font);
 
@@ -726,8 +761,8 @@ void DeviceOptions::analog_probes(QGridLayout &layout)
                 connect(pow, SIGNAL(clicked()), this, SLOT(analog_channel_check()));
             }
             else {
-                if (probe_checkBox->isChecked() && p->name().contains("Map")) {
-                    bool map_default = true;
+                if (p->name().contains("Map")) {
+                    bool map_default = false; // A recording has no such setting.
 
                     _device_agent->get_config_bool(SR_CONF_PROBE_MAP_DEFAULT, map_default, probe, NULL);
 

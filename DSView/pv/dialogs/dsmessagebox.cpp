@@ -37,6 +37,8 @@
 namespace pv {
 namespace dialogs {
 
+int DSMessageBox::_running = 0;
+
 DSMessageBox::DSMessageBox(QWidget *parent,const QString title) :
 #ifdef Q_OS_LINUX
     QDialog(NULL)  //enable the popup dialog draged.
@@ -147,7 +149,10 @@ int DSMessageBox::exec()
 
     PopupDlgList::AddDlgTolist(this);
 
-    return QDialog::exec();
+    _running++;
+    const int ret = QDialog::exec();
+    _running--;
+    return ret;
 }
 
 } // namespace dialogs

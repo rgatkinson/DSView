@@ -85,8 +85,13 @@ void ZipMaker::Release()
 
 bool ZipMaker::Close(){
     if (m_zDoc){
-       zipClose((zipFile)m_zDoc, NULL);
+       int ret = zipClose((zipFile)m_zDoc, NULL);
        m_zDoc = NULL;
+
+       if (ret != ZIP_OK){
+           strcpy(m_error, "zipClose error");
+           return false;
+       }
        return true;
    }
    return false;     
@@ -103,14 +108,23 @@ bool ZipMaker::AddFromBuffer(const char *innerFile, const char *buffer, unsigned
         level = Z_DEFAULT_COMPRESSION;
     }
 
-    zipOpenNewFileInZip((zipFile)m_zDoc,innerFile,(zip_fileinfo*)m_zi,
+    int ret = zipOpenNewFileInZip((zipFile)m_zDoc,innerFile,(zip_fileinfo*)m_zi,
                                 NULL,0,NULL,0,NULL ,
                                 Z_DEFLATED,
                                 level);
 
-    zipWriteInFileInZip((zipFile)m_zDoc, buffer, (unsigned int)buferSize);
+    if (ret == ZIP_OK){
+        // Closing succeeds even if the data could not be written.
+        ret = zipWriteInFileInZip((zipFile)m_zDoc, buffer, (unsigned int)buferSize);
+        int close_ret = zipCloseFileInZip((zipFile)m_zDoc);
+        if (ret == ZIP_OK)
+            ret = close_ret;
+    }
 
-    zipCloseFileInZip((zipFile)m_zDoc);
+    if (ret != ZIP_OK){
+        strcpy(m_error, "zip write error");
+        return false;
+    }
 
     return true;
 }
@@ -199,6 +213,9 @@ void ZipReader::Close()
 
 ZipInnerFileData* ZipReader::GetInnterFileData(const char *innerFile)
 {
+    // For the texts in a file, some kB each. A damaged file can claim any size.
+    const int max_size = 16 * 1024 * 1024;
+
     char *metafile = NULL;
     char szFilePath[15];
     unz_file_info64 fileInfo;
@@ -218,17 +235,29 @@ ZipInnerFileData* ZipReader::GetInnterFileData(const char *innerFile)
         return NULL;
     }
 
+    if (fileInfo.uncompressed_size > (ZPOS64_T)max_size)
+    {
+        return NULL;
+    }
+
     if (unzOpenCurrentFile(m_archive) != UNZ_OK)
     { 
         return NULL;
     }
 
-    if (fileInfo.uncompressed_size > 0 && (metafile = (char *)malloc(fileInfo.uncompressed_size)))
+    const int size = (int)fileInfo.uncompressed_size;
+
+    if (size > 0 && (metafile = (char *)malloc(size)))
     {
-        unzReadCurrentFile(m_archive, metafile, fileInfo.uncompressed_size);
+        int read_size = unzReadCurrentFile(m_archive, metafile, size);
         unzCloseCurrentFile(m_archive);
 
-         ZipInnerFileData *data = new ZipInnerFileData(metafile, fileInfo.uncompressed_size);
+        if (read_size != size){
+            free(metafile);
+            return NULL;
+        }
+
+         ZipInnerFileData *data = new ZipInnerFileData(metafile, size);
          return data;
     } 
  

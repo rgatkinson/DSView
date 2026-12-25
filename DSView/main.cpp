@@ -150,6 +150,8 @@ bool bHighScale = true;
 	// Qt 6 always scales, by fractions too, unless it is told otherwise before there is an
 	// application object. Do as Qt 5 does: look at the screen unscaled, and then, below, scale by
 	// whole numbers, which the code around the native window counts on.
+	const QByteArray old_scaling = qgetenv("QT_ENABLE_HIGHDPI_SCALING");
+	const QByteArray old_adjustment = qgetenv("QT_DPI_ADJUSTMENT_POLICY");
 	qputenv("QT_ENABLE_HIGHDPI_SCALING", "0");
 #endif
 	int argc1 = 0;
@@ -181,8 +183,15 @@ bool bHighScale = true;
 #endif 
 
 	//----------------------init app
-    QApplication a(argcFinal, argvFinal);
+    DSApplication a(argcFinal, argvFinal);
     a.setStyle(new MyStyle);
+
+#if defined(_WIN32) && QT_VERSION >= QT_VERSION_CHECK(6,0,0)
+	// Qt has read them. Programs that DSView starts, such as the viewer of the manual, would get
+	// them too. An empty value removes a variable.
+	qputenv("QT_ENABLE_HIGHDPI_SCALING", old_scaling);
+	qputenv("QT_DPI_ADJUSTMENT_POLICY", old_adjustment);
+#endif
 
     // Set some application metadata
     QApplication::setApplicationVersion(DS_VERSION_STRING);
@@ -222,6 +231,9 @@ bool bHighScale = true;
 		if (app.appOptions.logLevel >= logLevel){
 			dsv_log_level(app.appOptions.logLevel);
 		}
+	}
+	else if (logLevel == -1){
+		dsv_log_level(app.appOptions.logLevel);
 	}
 
 	//----------------------run

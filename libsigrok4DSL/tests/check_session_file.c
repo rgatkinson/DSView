@@ -17,6 +17,7 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <check.h>
 #include <glib/gstdio.h>
@@ -42,27 +43,43 @@ static void teardown(void)
 	g_free(path);
 }
 
+/* How write_inner_file() stores the data: Z_DEFLATED, or 0 for uncompressed. */
+static int zip_method = Z_DEFLATED;
+
+static void write_inner_file(zipFile zip, const char *name, const void *data, size_t len)
+{
+	int ret;
+
+	ret = zipOpenNewFileInZip64(zip, name, NULL, NULL, 0, NULL, 0, NULL,
+				    zip_method, Z_DEFAULT_COMPRESSION, 0);
+	fail_unless(ret == ZIP_OK, "zipOpenNewFileInZip64() failed: %d.", ret);
+	ret = zipWriteInFileInZip(zip, data, (unsigned int)len);
+	fail_unless(ret == ZIP_OK, "zipWriteInFileInZip() failed: %d.", ret);
+	zipCloseFileInZip(zip);
+}
+
+/* Start a session file with this header. The caller adds the data, and closes it. */
+static zipFile create_session(const char *filename, const char *header)
+{
+	zipFile zip;
+
+	zip = zipOpen64(filename, APPEND_STATUS_CREATE);
+	fail_unless(zip != NULL, "Cannot write '%s'.", filename);
+	write_inner_file(zip, "header", header, strlen(header));
+
+	return zip;
+}
+
 /* Write a session file that has only a header, with this line for the samplerate. */
 static void write_session(const char *filename, const char *samplerate)
 {
 	char header[256];
-	zipFile zip;
-	int ret;
 
 	snprintf(header, sizeof(header),
 		 "[version]\nversion = 3\n[header]\ndevice mode = 0\n"
 		 "total samples = 1024\ntotal probes = 1\n%sprobe0 = SDA\n",
 		 samplerate);
-
-	zip = zipOpen64(filename, APPEND_STATUS_CREATE);
-	fail_unless(zip != NULL, "Cannot write '%s'.", filename);
-	ret = zipOpenNewFileInZip64(zip, "header", NULL, NULL, 0, NULL, 0, NULL,
-				    Z_DEFLATED, Z_DEFAULT_COMPRESSION, 0);
-	fail_unless(ret == ZIP_OK, "zipOpenNewFileInZip64() failed: %d.", ret);
-	ret = zipWriteInFileInZip(zip, header, (unsigned int)strlen(header));
-	fail_unless(ret == ZIP_OK, "zipWriteInFileInZip() failed: %d.", ret);
-	zipCloseFileInZip(zip);
-	zipClose(zip, NULL);
+	zipClose(create_session(filename, header), NULL);
 }
 
 static void test_device_samplerate(struct sr_dev_inst *sdi, uint64_t expected)
@@ -153,6 +170,580 @@ START_TEST(test_samplerate_changed)
 }
 END_TEST
 
+/* Headers of the present format with one channel. If a line is added for an entry that they
+ * have already, the last one counts. */
+#define LOGIC_HEADER \
+	"[version]\nversion = 3\n[header]\ndevice mode = 0\ncapturefile = data\nsamplerate = 1 MHz\n" \
+	"total samples = 1024\ntotal blocks = 1\ntotal probes = 1\nprobe0 = SDA\n"
+#define DSO_HEADER \
+	"[version]\nversion = 3\n[header]\ndevice mode = 1\ncapturefile = data\nsamplerate = 1 MHz\n" \
+	"total samples = 1000\ntotal blocks = 1\ntotal probes = 1\nbits = 8\nprobe0 = 0\n" \
+	" enable0 = 1\n vDiv0 = 1000\n vFactor0 = 1\n vOffset0 = 128\n"
+#define ANALOG_HEADER \
+	"[version]\nversion = 3\n[header]\ndevice mode = 2\ncapturefile = data\nsamplerate = 1 MHz\n" \
+	"total samples = 1000\ntotal blocks = 1\ntotal probes = 1\nbits = 8\nprobe0 = 0\n" \
+	" enable0 = 1\n vDiv0 = 1000\n vOffset0 = 128\n"
+
+/* Open a session file, which must succeed. */
+static struct sr_dev_inst *open_session(void)
+{
+	struct sr_dev_inst *sdi;
+	int ret;
+
+	ret = sr_new_virtual_device(path, &sdi);
+	fail_unless(ret == SR_OK, "sr_new_virtual_device() failed: %d.", ret);
+	ret = sdi->driver->dev_open(sdi);
+	fail_unless(ret == SR_OK, "dev_open() failed: %d.", ret);
+
+	return sdi;
+}
+
+static void test_header(const char *header, gboolean usable)
+{
+	struct sr_dev_inst *sdi;
+	int ret;
+
+	zipClose(create_session(path, header), NULL);
+	sdi = NULL;
+	ret = sr_new_virtual_device(path, &sdi);
+	fail_unless((ret == SR_OK) == usable, "Result %d for: %s", ret, header);
+	fail_unless((sdi != NULL) == usable, "%s device for: %s", sdi ? "A" : "No", header);
+	if (sdi != NULL)
+		sdi->driver->dev_destroy(sdi);
+}
+
+/* What the views and the sample stores can't take must not become a device. */
+START_TEST(test_header_refused)
+{
+	static const char *const headers[] = {
+		LOGIC_HEADER "total samples = 0\n",
+		LOGIC_HEADER "total samples = \n",
+		LOGIC_HEADER "total samples = -1\n",
+		LOGIC_HEADER "total samples = 10000000000000000\n",
+		LOGIC_HEADER "total samples = \xFF\xFE\n",
+		LOGIC_HEADER "total probes = 0\n",
+		LOGIC_HEADER "total probes = 2\n",
+		LOGIC_HEADER "total probes = 512\n",
+		LOGIC_HEADER "total probes = \xFF\xFE\n",
+		LOGIC_HEADER "device mode = 7\n",
+		LOGIC_HEADER "[version]\nversion = 0\n",
+		LOGIC_HEADER "[version]\nversion = 1\n[header]\ntotal probes = 65536\n",
+		ANALOG_HEADER "bits = 0\n",
+		ANALOG_HEADER "bits = 256\n",
+		DSO_HEADER "hDiv max = 0\n",
+		DSO_HEADER "hDiv min = 0\n",
+		DSO_HEADER "vDiv0 = 0\n",
+		DSO_HEADER "vDiv0 = 30\n",
+		DSO_HEADER "vFactor0 = 0\n",
+		"",
+	};
+	unsigned int i;
+
+	for (i = 0; i < G_N_ELEMENTS(headers); i++) {
+		test_header(headers[i], FALSE);
+		fail_unless(g_unlink(path) == 0, "File %u is still open.", i);
+	}
+}
+END_TEST
+
+START_TEST(test_header_usable)
+{
+	static const char *const headers[] = {
+		LOGIC_HEADER, DSO_HEADER, ANALOG_HEADER,
+		/* The longest recording, and a range of one as earlier versions saved it: these two
+		 * entries are those of the whole recording. */
+		LOGIC_HEADER "total samples = 17179869184\n",
+		LOGIC_HEADER "total samples = 1000000\ntrigger pos = 900000\n",
+		DSO_HEADER "hDiv = 10000\nhDiv max = 10000000000\nhDiv min = 10\n",
+		/* A name that is not in UTF-8. */
+		"[version]\nversion = 2\n[header]\ndevice mode = 0\nsamplerate = 1 MHz\n"
+		"total samples = 1024\ntotal blocks = 1\ntotal probes = 1\nprobe0 = \xCA\xFD\n",
+	};
+	unsigned int i;
+
+	for (i = 0; i < G_N_ELEMENTS(headers); i++)
+		test_header(headers[i], TRUE);
+}
+END_TEST
+
+static void test_channel_count(int mode, int count, gboolean usable)
+{
+	GString *header;
+	int i;
+
+	header = g_string_new(NULL);
+	g_string_printf(header, "[version]\nversion = 3\n[header]\ndevice mode = %d\n"
+			"samplerate = 1 MHz\ntotal samples = 1024\ntotal probes = %d\n",
+			mode, count);
+	for (i = 0; i < count; i++)
+		g_string_append_printf(header, "probe%d = %d\n vDiv%d = 1000\n", i, i, i);
+	test_header(header->str, usable);
+	g_string_free(header, TRUE);
+}
+
+/* The sample stores have room for this many channels. */
+START_TEST(test_channel_limits)
+{
+	test_channel_count(LOGIC, 64, TRUE);
+	test_channel_count(LOGIC, 65, FALSE);
+	test_channel_count(DSO, 4, TRUE);
+	test_channel_count(DSO, 5, FALSE);
+	test_channel_count(ANALOG, 4, TRUE);
+	test_channel_count(ANALOG, 5, FALSE);
+}
+END_TEST
+
+/* The samples that the last run sent, and the status of its end, -1 if there was none. */
+static GByteArray *samples;
+static int end_status;
+static int packets_left;
+
+static void receive_packet(const struct sr_dev_inst *sdi, const struct sr_datafeed_packet *packet)
+{
+	const struct sr_datafeed_logic *logic;
+	const struct sr_datafeed_dso *dso;
+	const struct sr_datafeed_analog *analog;
+	guint channels;
+	GSList *l;
+
+	if (packet->type == SR_DF_END) {
+		/* The demo device sends one more when it is stopped, but not after an error. */
+		end_status = packet->status;
+		return;
+	}
+	if (packets_left == 0)
+		return;
+
+	channels = 0;
+	for (l = sdi->channels; l; l = l->next) {
+		if (((struct sr_channel *)l->data)->enabled)
+			channels++;
+	}
+
+	switch (packet->type) {
+	case SR_DF_LOGIC:
+		logic = packet->payload;
+		g_byte_array_append(samples, logic->data, (guint)logic->length);
+		break;
+	case SR_DF_DSO:
+		dso = packet->payload;
+		g_byte_array_append(samples, dso->data, dso->num_samples * channels);
+		break;
+	case SR_DF_ANALOG:
+		analog = packet->payload;
+		g_byte_array_append(samples, analog->data, analog->num_samples * channels);
+		break;
+	default:
+		return;
+	}
+
+	packets_left--;
+	if (packets_left == 0)
+		sr_session_stop();
+}
+
+/* Run a capture to its end, or until so many packets of samples came. */
+static void run(struct sr_dev_inst *sdi, int packets, int expected_status)
+{
+	int ret;
+
+	if (samples == NULL)
+		samples = g_byte_array_new();
+	g_byte_array_set_size(samples, 0);
+	end_status = -1;
+	packets_left = packets;
+
+	ds_set_datafeed_callback(receive_packet);
+	sr_session_new();
+	ret = sdi->driver->dev_acquisition_start(sdi, sdi);
+	fail_unless(ret == SR_OK, "dev_acquisition_start() failed: %d.", ret);
+	sr_session_run();
+	if (sdi->driver->dev_acquisition_stop != NULL)
+		sdi->driver->dev_acquisition_stop(sdi, sdi);
+	sr_session_destroy();
+	ds_set_datafeed_callback(NULL);
+
+	fail_unless(end_status == expected_status, "End status %d, not %d.",
+		    end_status, expected_status);
+}
+
+#define DATA_LEN 512
+
+/* Some data that is different in every channel and block. */
+static const uint8_t *test_data(int number)
+{
+	static uint8_t data[8][DATA_LEN];
+	int i;
+
+	for (i = 0; i < DATA_LEN; i++)
+		data[number][i] = (uint8_t)(i * i / 7 + 31 * number);
+
+	return data[number];
+}
+
+/* Check that the last run sent these blocks, alternating after this many bytes. */
+static void test_samples(const int *numbers, int channels, int blocks, int align)
+{
+	GByteArray *expected;
+	int block, pos, i;
+
+	expected = g_byte_array_new();
+	for (block = 0; block < blocks; block++) {
+		for (pos = 0; pos < DATA_LEN; pos += align) {
+			for (i = 0; i < channels; i++)
+				g_byte_array_append(expected, test_data(numbers[block * channels + i]) + pos, align);
+		}
+	}
+
+	fail_unless(samples->len == expected->len, "%u bytes, not %u.", samples->len, expected->len);
+	fail_unless(!memcmp(samples->data, expected->data, expected->len), "Wrong samples.");
+	g_byte_array_free(expected, TRUE);
+}
+
+#define LOGIC_HEADER_3 \
+	"[version]\nversion = 3\n[header]\ndevice mode = 0\ncapturefile = data\nsamplerate = 1 MHz\n" \
+	"total samples = 4096\ntotal blocks = 1\ntotal probes = 3\n" \
+	"probe0 = SDA\nprobe1 = SCL\nprobe5 = CS\n"
+
+/* The logic sample store takes the packets for the samples of the enabled channels. */
+START_TEST(test_logic_channels)
+{
+	static const int all[] = { 0, 1, 2 };
+	struct sr_dev_inst *sdi;
+	zipFile zip;
+
+	zip = create_session(path, LOGIC_HEADER_3);
+	write_inner_file(zip, "L-0/0", test_data(0), DATA_LEN);
+	write_inner_file(zip, "L-1/0", test_data(1), DATA_LEN);
+	write_inner_file(zip, "L-5/0", test_data(2), DATA_LEN);
+	zipClose(zip, NULL);
+
+	sdi = open_session();
+	run(sdi, -1, SR_PKT_OK);
+	test_samples(all, 3, 1, 8);
+
+	((struct sr_channel *)sdi->channels->data)->enabled = FALSE;
+	run(sdi, -1, SR_PKT_OK);
+	test_samples(all + 1, 2, 1, 8);
+	sdi->driver->dev_destroy(sdi);
+}
+END_TEST
+
+/* The version of the format does not depend on the entry 'capturefile'. */
+START_TEST(test_no_capturefile)
+{
+	static const int first[] = { 0 };
+	struct sr_dev_inst *sdi;
+	zipFile zip;
+
+	zip = create_session(path, "[version]\nversion = 3\n[header]\nsamplerate = 1 MHz\n"
+			     "total samples = 4096\ntotal blocks = 1\ntotal probes = 1\nprobe0 = SDA\n");
+	write_inner_file(zip, "L-0/0", test_data(0), DATA_LEN);
+	zipClose(zip, NULL);
+	sdi = open_session();
+	run(sdi, -1, SR_PKT_OK);
+	test_samples(first, 1, 1, 1);
+	sdi->driver->dev_destroy(sdi);
+}
+END_TEST
+
+/* If the data of a channel is missing, it must not get that of another one. */
+START_TEST(test_missing_channel)
+{
+	static const int second[] = { 1 };
+	struct sr_dev_inst *sdi;
+	zipFile zip;
+
+	zip = create_session(path, LOGIC_HEADER_3);
+	write_inner_file(zip, "L-0/0", test_data(0), DATA_LEN);
+	write_inner_file(zip, "L-5/0", test_data(2), DATA_LEN);
+	zipClose(zip, NULL);
+	sdi = open_session();
+	run(sdi, -1, SR_PKT_SOURCE_ERROR);
+	fail_unless(samples->len == 0, "%u bytes in spite of the error.", samples->len);
+	sdi->driver->dev_destroy(sdi);
+
+	zip = create_session(path, DSO_HEADER "total probes = 2\nprobe1 = 1\n vDiv1 = 1000\n");
+	write_inner_file(zip, "O-0/0", test_data(0), DATA_LEN);
+	zipClose(zip, NULL);
+	sdi = open_session();
+	run(sdi, -1, SR_PKT_SOURCE_ERROR);
+	fail_unless(samples->len == 0, "%u bytes in spite of the error.", samples->len);
+	sdi->driver->dev_destroy(sdi);
+
+	/* If only the second channel was on, a scope file has its data under the number of the
+	 * device, but counts the channels of the header from 0. */
+	zip = create_session(path, DSO_HEADER);
+	write_inner_file(zip, "O-1/0", test_data(1), DATA_LEN);
+	zipClose(zip, NULL);
+	sdi = open_session();
+	run(sdi, -1, SR_PKT_OK);
+	test_samples(second, 1, 1, 1);
+	sdi->driver->dev_destroy(sdi);
+}
+END_TEST
+
+/* Overwrite the first bytes of an inner file's data, which come after its name. */
+static void damage_session(const char *filename, const char *name)
+{
+	char *contents;
+	gsize len, i;
+
+	fail_unless(g_file_get_contents(filename, &contents, &len, NULL));
+	for (i = 0; memcmp(contents + i, name, strlen(name)); i++);
+	memset(contents + i + strlen(name), 0xFF, 10);
+	fail_unless(g_file_set_contents(filename, contents, len, NULL));
+	g_free(contents);
+}
+
+static void test_damage(const char *header, const char *name)
+{
+	static const int methods[] = { Z_DEFLATED, 0 };
+	static const int first[] = { 0 };
+	struct sr_dev_inst *sdi;
+	zipFile zip;
+	unsigned int i;
+
+	/* The first one can't be decompressed then, the other one has a wrong checksum. */
+	for (i = 0; i < G_N_ELEMENTS(methods); i++) {
+		zip_method = methods[i];
+		zip = create_session(path, header);
+		write_inner_file(zip, name, test_data(0), DATA_LEN);
+		zipClose(zip, NULL);
+		zip_method = Z_DEFLATED;
+
+		sdi = open_session();
+		run(sdi, -1, SR_PKT_OK);
+		test_samples(first, 1, 1, 1);
+		damage_session(path, name);
+		run(sdi, -1, SR_PKT_SOURCE_ERROR);
+		sdi->driver->dev_destroy(sdi);
+	}
+}
+
+START_TEST(test_damaged_data)
+{
+	test_damage(LOGIC_HEADER, "L-0/0");
+	test_damage(DSO_HEADER, "O-0/0");
+	test_damage(ANALOG_HEADER, "A-0/0");
+}
+END_TEST
+
+START_TEST(test_damaged_header)
+{
+	struct sr_dev_inst *sdi;
+
+	zipClose(create_session(path, LOGIC_HEADER), NULL);
+	damage_session(path, "header");
+	sdi = NULL;
+	fail_unless(sr_new_virtual_device(path, &sdi) != SR_OK, "No error.");
+	fail_unless(sdi == NULL, "A device in spite of the error.");
+	fail_unless(g_unlink(path) == 0, "The file is still open.");
+}
+END_TEST
+
+/* A run after a failed one must not start with samples that are left from it. */
+START_TEST(test_run_after_error)
+{
+	static const int both[] = { 0, 1 };
+	struct sr_dev_inst *sdi;
+	zipFile zip;
+
+	zip = create_session(path, LOGIC_HEADER "total blocks = 2\n");
+	write_inner_file(zip, "L-0/0", test_data(0), DATA_LEN);
+	zipClose(zip, NULL);
+	sdi = open_session();
+	run(sdi, -1, SR_PKT_SOURCE_ERROR);
+
+	zip = create_session(path, LOGIC_HEADER "total blocks = 2\n");
+	write_inner_file(zip, "L-0/0", test_data(0), DATA_LEN);
+	write_inner_file(zip, "L-0/1", test_data(1), DATA_LEN);
+	zipClose(zip, NULL);
+	run(sdi, -1, SR_PKT_OK);
+	test_samples(both, 1, 2, 8);
+	sdi->driver->dev_destroy(sdi);
+}
+END_TEST
+
+/* Up to 0.96, a logic file has all channels in one inner file, 16 bits for each sample. In this
+ * one, SDA is on in every other group of 64 samples, and all other channels in the rest. */
+static void test_oldest_logic_file(const char *header, int sda, int scl)
+{
+	uint8_t words[2 * 1024];
+	struct sr_dev_inst *sdi;
+	struct sr_channel *probe;
+	zipFile zip;
+	GSList *l;
+	int i, word, bad;
+
+	zip = create_session(path, header);
+	for (i = 0; i < 1024; i++) {
+		word = (i / 64 % 2) ? 1 << sda : ~(1 << sda);
+		words[2 * i] = (uint8_t)word;
+		words[2 * i + 1] = (uint8_t)(word >> 8);
+	}
+	write_inner_file(zip, "data", words, sizeof(words));
+	zipClose(zip, NULL);
+
+	sdi = open_session();
+	fail_unless(g_slist_length(sdi->channels) == 16);
+	for (l = sdi->channels; l; l = l->next) {
+		probe = l->data;
+		fail_unless(probe->enabled == (probe->index == sda || probe->index == scl),
+			    "Channel %d: %d.", probe->index, probe->enabled);
+		fail_unless(probe->index != sda || !strcmp(probe->name, "SDA"), "SDA is %s.", probe->name);
+		fail_unless(probe->index != scl || !strcmp(probe->name, "SCL"), "SCL is %s.", probe->name);
+	}
+
+	run(sdi, -1, SR_PKT_OK);
+	bad = 0;
+	for (i = 0; i < (int)samples->len; i++) {
+		if (samples->data[i] != ((i / 8 % 4 == 1 || i / 8 % 4 == 2) ? 0xFF : 0))
+			bad++;
+	}
+	fail_unless(samples->len == 2 * 1024 / 8, "%u bytes.", samples->len);
+	fail_unless(bad == 0, "%d wrong bytes.", bad);
+	sdi->driver->dev_destroy(sdi);
+}
+
+/* Files as earlier versions of DSView wrote them. */
+START_TEST(test_old_logic_files)
+{
+	static const int both[] = { 0, 1 };
+	struct sr_dev_inst *sdi;
+	zipFile zip;
+
+	/* Up to 0.94: the enabled channels are numbered from 1. */
+	test_oldest_logic_file("[version]\nDSLogic version = 0.2.0\n[header]\ndriver = DSLogic\n"
+			       "capturefile = data\nunitsize = 2\ntotal samples = 1024\n"
+			       "total probes = 16\nsamplerate = 1 MHz\nprobe1 = SDA\nprobe2 = SCL\n",
+			       0, 1);
+	/* The same, but with the index, as builds on the way to 0.95 wrote it. */
+	test_oldest_logic_file("[version]\nDSLogic version = 0.2.0\n[header]\ndriver = DSLogic\n"
+			       "capturefile = data\nunitsize = 2\ntotal samples = 1024\n"
+			       "total probes = 16\nsamplerate = 1 MHz\nprobe0 = SDA\nprobe1 = SCL\n",
+			       0, 1);
+	/* 0.95 and 0.96. The order of the entries does not matter. */
+	test_oldest_logic_file("[version]\nDSView version = 0.96\n[header]\n"
+			       "driver = DSLogic\ndevice mode = 0\ntotal probes = 16\n"
+			       "capturefile = data\nunitsize = 2\ntotal samples = 1024\n"
+			       "samplerate = 1 MHz\ntrigger pos = 0\nprobe1 = SDA\nprobe9 = SCL\n",
+			       1, 9);
+
+	/* 0.97 to 0.99: a channel that was switched on after the capture is listed, but not
+	 * counted, and has no data. */
+	zip = create_session(path, "[version]\nversion = 2\n[header]\ndriver = DSLogic\n"
+			     "device mode = 0\ncapturefile = data\ntotal samples = 4096\n"
+			     "total probes = 2\ntotal blocks = 1\nsamplerate = 1 MHz\n"
+			     "trigger pos = 0\nprobe0 = 0\nprobe1 = 1\nprobe2 = 2\n");
+	write_inner_file(zip, "L-0/0", test_data(0), DATA_LEN);
+	write_inner_file(zip, "L-2/0", test_data(1), DATA_LEN);
+	zipClose(zip, NULL);
+	sdi = open_session();
+	fail_unless(g_slist_length(sdi->channels) == 2);
+	run(sdi, -1, SR_PKT_OK);
+	test_samples(both, 2, 1, 8);
+	sdi->driver->dev_destroy(sdi);
+}
+END_TEST
+
+START_TEST(test_old_scope_files)
+{
+	static const int first[] = { 0 };
+	struct sr_dev_inst *sdi;
+	struct sr_channel *probe;
+	struct sr_status status;
+	GVariant *data;
+	zipFile zip;
+	int ret;
+
+	/* Up to 0.98: both channels are listed, but only the enabled one has data. The offset
+	 * is in mV, here one of ten divisions above the middle, where the values are lower. */
+	zip = create_session(path, "[version]\nDSView version = 0.96\n[header]\n"
+			     "driver = DSCope\ndevice mode = 1\ncapturefile = data\n"
+			     "unitsize = 1\ntotal samples = 512\ntotal probes = 2\n"
+			     "samplerate = 1 MHz\nhDiv = 10000\ntrigger pos = 0\n"
+			     "probe0 = 0\n enable0 = 1\n coupling0 = 0\n vDiv0 = 1000\n"
+			     " vFactor0 = 1\n vPos0 = 1000.000000\n"
+			     "probe1 = 1\n enable1 = 0\n coupling1 = 0\n vDiv1 = 1000\n"
+			     " vFactor1 = 1\n vPos1 = 0.000000\n");
+	write_inner_file(zip, "data", test_data(0), DATA_LEN);
+	zipClose(zip, NULL);
+	sdi = open_session();
+	fail_unless(g_slist_length(sdi->channels) == 1);
+	probe = sdi->channels->data;
+	fail_unless(probe->hw_offset == 102, "Offset %d.", probe->hw_offset);
+	ret = sdi->driver->config_get(SR_CONF_UNIT_BITS, &data, sdi, NULL, NULL);
+	fail_unless(ret == SR_OK, "config_get() failed: %d.", ret);
+	fail_unless(g_variant_get_byte(data) == 8, "%d bits.", g_variant_get_byte(data));
+	g_variant_unref(g_variant_ref_sink(data));
+	run(sdi, -1, SR_PKT_OK);
+	test_samples(first, 1, 1, 1);
+
+	/* It has no measurements either. */
+	ret = sdi->driver->dev_status_get(sdi, &status, FALSE);
+	fail_unless(ret != SR_OK, "Measurements that the file doesn't have.");
+	sdi->driver->dev_destroy(sdi);
+
+	zipClose(create_session(path, DSO_HEADER " max0 = 200\n min0 = 100\n"), NULL);
+	sdi = open_session();
+	ret = sdi->driver->dev_status_get(sdi, &status, FALSE);
+	fail_unless(ret == SR_OK, "dev_status_get() failed: %d.", ret);
+	fail_unless(status.measure_valid && status.ch0_max == 200 && status.ch0_min == 100);
+	sdi->driver->dev_destroy(sdi);
+}
+END_TEST
+
+/* The range of a data acquisition channel has the decimal point of the computer that saved it. */
+START_TEST(test_map_range)
+{
+	struct sr_dev_inst *sdi;
+	struct sr_channel *probe;
+
+	zipClose(create_session(path, ANALOG_HEADER " mapMax0 = 3.300000\n mapMin0 = -1,650000\n"), NULL);
+	sdi = open_session();
+	probe = sdi->channels->data;
+	fail_unless(probe->map_max == 3.3, "Maximum %f.", probe->map_max);
+	fail_unless(probe->map_min == -1.65, "Minimum %f.", probe->map_min);
+	sdi->driver->dev_destroy(sdi);
+}
+END_TEST
+
+/* The name in the list of devices is that of the file, as much of it as fits. */
+START_TEST(test_device_name)
+{
+	struct sr_dev_inst *sdi;
+	char *folder, *current_folder, *name, *long_path;
+	int ret;
+
+	folder = g_path_get_dirname(path);
+	name = g_strnfill(150, 'n');
+	long_path = g_build_filename(folder, name, NULL);
+	write_session(long_path, "samplerate = 25 MHz\n");
+	ret = sr_new_virtual_device(long_path, &sdi);
+	g_unlink(long_path);
+	fail_unless(ret == SR_OK, "sr_new_virtual_device() failed: %d.", ret);
+	fail_unless(strlen(sdi->name) == 149 && !strncmp(sdi->name, name, 149), "'%s'.", sdi->name);
+	sdi->driver->dev_destroy(sdi);
+	g_free(long_path);
+	g_free(name);
+
+	/* Without a folder. */
+	name = g_path_get_basename(path);
+	current_folder = g_get_current_dir();
+	write_session(path, "samplerate = 25 MHz\n");
+	g_chdir(folder);
+	ret = sr_new_virtual_device(name, &sdi);
+	g_chdir(current_folder);
+	fail_unless(ret == SR_OK, "sr_new_virtual_device() failed: %d.", ret);
+	fail_unless(!strcmp(sdi->name, name), "'%s' for '%s'.", sdi->name, name);
+	sdi->driver->dev_destroy(sdi);
+	g_free(current_folder);
+	g_free(folder);
+	g_free(name);
+}
+END_TEST
+
 /* The demo device's pattern, and the samplerate it has with it. */
 static void test_pattern(struct sr_dev_inst *sdi, const char *expected, uint64_t samplerate)
 {
@@ -179,55 +770,157 @@ static void set_pattern(struct sr_dev_inst *sdi, const char *pattern)
 	g_variant_unref(data);
 }
 
+static void set_config(struct sr_dev_inst *sdi, struct sr_channel *probe, int key, GVariant *data)
+{
+	int ret;
+
+	ret = sr_config_set(sdi, probe, NULL, key, data);
+	fail_unless(ret == SR_OK, "sr_config_set() failed: %d.", ret);
+}
+
 #define LONG_NAME "good-with-a-name-that-is-a-good-deal-longer-than-the-names-of-the-patterns-that-come-with-DSView"
 
-/*
- * The demo device must do without the pattern files whose samplerate is of no use, even
- * without "protocol", which it starts with. It lists the files only once in a process, so
- * this is the only test that can open it.
- */
-START_TEST(test_demo_patterns)
+/* The demo device, and a folder with the pattern files that it lists. */
+static struct sr_dev_inst *demo;
+static char *demo_dir;
+
+static char *pattern_path(const char *mode, const char *filename)
+{
+	return g_build_filename(demo_dir, "demo", mode, filename, NULL);
+}
+
+/* A scope pattern with two channels, which rise by 'step' from sample to sample for 10 samples. */
+static void write_scope_pattern(const char *filename, uint8_t value0, uint8_t value1, int step)
+{
+	uint8_t values0[1000], values1[1000];
+	char *file;
+	zipFile zip;
+	int i;
+
+	for (i = 0; i < 1000; i++) {
+		values0[i] = (uint8_t)(value0 + i % 10 * step);
+		values1[i] = (uint8_t)(value1 + i % 10 * step);
+	}
+	file = pattern_path("dso", filename);
+	zip = create_session(file, DSO_HEADER "total probes = 2\nprobe1 = 1\n vDiv1 = 1000\n");
+	write_inner_file(zip, "O-0/0", values0, sizeof(values0));
+	write_inner_file(zip, "O-1/0", values1, sizeof(values1));
+	zipClose(zip, NULL);
+	g_free(file);
+}
+
+/* A data acquisition pattern with two channels, which are flat. */
+static void write_analog_pattern(void)
+{
+	uint8_t values[500];
+	char *file;
+	zipFile zip;
+	int i;
+
+	for (i = 0; i < 500; i++)
+		values[i] = (i % 2 == 0) ? 178 : 78;
+	file = pattern_path("analog", "flat.demo");
+	zip = create_session(file, ANALOG_HEADER);
+	write_inner_file(zip, "A-0/0", values, sizeof(values));
+	zipClose(zip, NULL);
+	g_free(file);
+}
+
+/* The demo device lists the files only once in a process, so all its tests share them. */
+static void setup_demo(void)
 {
 	static const char *const names[] = {
-		"protocol", "word", "zero", "none", "good", "good2", LONG_NAME,
+		"protocol.demo", "word.demo", "zero.demo", "none.demo", "good.demo", "good2.demo",
+		LONG_NAME ".demo", "good-data.demo", "good.demo.bak",
 	};
 	static const char *const lines[] = {
 		"samplerate = 1.5 Hz\n", "samplerate = fast\n", "samplerate = 0 Hz\n", "",
 		"samplerate = 25 MHz\n", "samplerate = 2.5 MHz\n", "samplerate = 50 MHz\n",
+		"samplerate = 1 MHz\n", "samplerate = 25 MHz\n",
 	};
-	char *root, *demo, *logic, *files[G_N_ELEMENTS(names)], *name;
-	const char **listed;
 	struct sr_dev_driver *driver;
-	struct sr_dev_inst *sdi;
 	GSList *devices;
+	char *file;
+	unsigned int i;
+
+	demo_dir = g_dir_make_tmp("libsigrok4DSL-XXXXXX", NULL);
+	fail_unless(demo_dir != NULL, "Cannot make a temporary folder.");
+	file = pattern_path("logic", NULL);
+	g_mkdir_with_parents(file, 0700);
+	g_free(file);
+	file = pattern_path("dso", NULL);
+	g_mkdir_with_parents(file, 0700);
+	g_free(file);
+	file = pattern_path("analog", NULL);
+	g_mkdir_with_parents(file, 0700);
+	g_free(file);
+	for (i = 0; i < G_N_ELEMENTS(names); i++) {
+		file = pattern_path("logic", names[i]);
+		write_session(file, lines[i]);
+		g_free(file);
+	}
+	write_scope_pattern("flat.demo", 228, 178, 0);
+	write_scope_pattern("flat2.demo", 28, 78, 0);
+	write_scope_pattern("steps.demo", 40, 130, 10);
+	write_analog_pattern();
+	ds_set_user_data_dir(demo_dir);
+
+	driver = srtest_driver_get("virtual-demo");
+	devices = driver->scan(NULL);
+	demo = devices->data;
+	g_slist_free(devices);
+	fail_unless(driver->dev_open(demo) == SR_OK);
+}
+
+static void remove_folder(char *folder)
+{
+	GDir *dir;
+	const char *name;
+	char *file;
+
+	dir = g_dir_open(folder, 0, NULL);
+	while (dir != NULL && (name = g_dir_read_name(dir)) != NULL) {
+		file = g_build_filename(folder, name, NULL);
+		g_unlink(file);
+		g_free(file);
+	}
+	if (dir != NULL)
+		g_dir_close(dir);
+	g_rmdir(folder);
+	g_free(folder);
+}
+
+static void teardown_demo(void)
+{
+	demo->driver->dev_destroy(demo);
+	remove_folder(pattern_path("logic", NULL));
+	remove_folder(pattern_path("dso", NULL));
+	remove_folder(pattern_path("analog", NULL));
+	remove_folder(g_build_filename(demo_dir, "demo", NULL));
+	remove_folder(demo_dir);
+}
+
+/*
+ * The demo device must do without the pattern files whose samplerate is of no use, even
+ * without "protocol", which it starts with.
+ */
+START_TEST(test_demo_patterns)
+{
+	struct sr_dev_inst *sdi = demo;
+	struct sr_dev_driver *driver = demo->driver;
+	const char **listed;
+	char *file;
 	GVariant *data;
 	gsize count;
 	unsigned int i;
 
-	root = g_dir_make_tmp("libsigrok4DSL-XXXXXX", NULL);
-	fail_unless(root != NULL, "Cannot make a temporary folder.");
-	demo = g_build_filename(root, "demo", NULL);
-	logic = g_build_filename(demo, "logic", NULL);
-	g_mkdir_with_parents(logic, 0700);
-	for (i = 0; i < G_N_ELEMENTS(names); i++) {
-		name = g_strconcat(names[i], ".demo", NULL);
-		files[i] = g_build_filename(logic, name, NULL);
-		g_free(name);
-		write_session(files[i], lines[i]);
-	}
-	ds_set_user_data_dir(root);
-
-	driver = srtest_driver_get("virtual-demo");
-	devices = driver->scan(NULL);
-	sdi = devices->data;
-	fail_unless(driver->dev_open(sdi) == SR_OK);
 	test_pattern(sdi, "random", SR_MHZ(1));
 
-	/* Only the good ones are listed, after "random", in any order. */
+	/* Only the good ones are listed, after "random", in any order, and not the backup. */
 	driver->config_list(SR_CONF_PATTERN_MODE, &data, sdi, NULL);
 	g_variant_ref_sink(data);
 	listed = g_variant_get_strv(data, &count);
-	fail_unless(count == 4, "Not 4 patterns, but %d.", (int)count);
+	fail_unless(count == 5, "Not 5 patterns, but %d.", (int)count);
 	for (i = 1; i < count; i++)
 		fail_unless(!strncmp(listed[i], "good", 4), "Listed: %s.", listed[i]);
 	g_free(listed);
@@ -243,23 +936,233 @@ START_TEST(test_demo_patterns)
 	test_pattern(sdi, "random", SR_MHZ(1));
 
 	/* A file can change after it was listed. */
-	write_session(files[4], "samplerate = fast\n");
+	file = pattern_path("logic", "good.demo");
+	write_session(file, "samplerate = fast\n");
+	g_free(file);
 	set_pattern(sdi, "good2");
 	set_pattern(sdi, "good");
 	test_pattern(sdi, "random", SR_MHZ(1));
+}
+END_TEST
 
-	driver->dev_destroy(sdi);
-	g_slist_free(devices);
-	for (i = 0; i < G_N_ELEMENTS(names); i++) {
-		g_unlink(files[i]);
-		g_free(files[i]);
+static void write_logic_pattern(size_t len)
+{
+	char *file;
+	zipFile zip;
+
+	file = pattern_path("logic", "good-data.demo");
+	zip = create_session(file, LOGIC_HEADER_3);
+	write_inner_file(zip, "L-0/0", test_data(0), len);
+	write_inner_file(zip, "L-1/0", test_data(1), len);
+	write_inner_file(zip, "L-5/0", test_data(2), len);
+	zipClose(zip, NULL);
+	g_free(file);
+}
+
+START_TEST(test_demo_logic)
+{
+	static const int all[] = { 0, 1, 2 };
+	char *file;
+
+	/* If a channel is off, the others keep their own data. */
+	write_logic_pattern(DATA_LEN);
+	set_pattern(demo, "good-data");
+	run(demo, -1, SR_PKT_OK);
+	test_samples(all, 3, 1, 8);
+	((struct sr_channel *)demo->channels->data)->enabled = FALSE;
+	run(demo, -1, SR_PKT_OK);
+	test_samples(all + 1, 2, 1, 8);
+
+	write_logic_pattern(0);
+	run(demo, -1, SR_PKT_SOURCE_ERROR);
+	write_logic_pattern(DATA_LEN);
+	file = pattern_path("logic", "good-data.demo");
+	damage_session(file, "L-5/0");
+	g_free(file);
+	run(demo, -1, SR_PKT_SOURCE_ERROR);
+	set_pattern(demo, "random");
+}
+END_TEST
+
+START_TEST(test_demo_random)
+{
+	struct sr_list_item *modes;
+	GVariant *data;
+
+	set_config(demo, NULL, SR_CONF_LIMIT_SAMPLES, g_variant_new_uint64(4096));
+	run(demo, -1, SR_PKT_OK);
+
+	/* An hour at a low rate. */
+	set_config(demo, NULL, SR_CONF_SAMPLERATE, g_variant_new_uint64(SR_KHZ(200)));
+	set_config(demo, NULL, SR_CONF_LIMIT_SAMPLES, g_variant_new_uint64(SR_KHZ(200) * 3600));
+	run(demo, 3, SR_PKT_OK);
+
+	/* After the channels of a pattern file, it has its own 16 again, not only in name: the
+	 * mode with the fewest channels has higher rates. */
+	demo->driver->config_list(SR_CONF_CHANNEL_MODE, &data, demo, NULL);
+	modes = (struct sr_list_item *)(uintptr_t)g_variant_get_uint64(data);
+	g_variant_unref(g_variant_ref_sink(data));
+	while (modes[1].id >= 0)
+		modes++;
+	set_config(demo, NULL, SR_CONF_CHANNEL_MODE, g_variant_new_int16(modes->id));
+	fail_unless(g_slist_length(demo->channels) == 3);
+	set_pattern(demo, "good2");
+	set_pattern(demo, "random");
+	fail_unless(g_slist_length(demo->channels) == 16, "%u channels.", g_slist_length(demo->channels));
+	fail_unless(!strcmp(((struct sr_channel *)demo->channels->data)->name, "0"));
+}
+END_TEST
+
+/* Check the samples and the measurements of the last run, whose channels are flat. */
+static void test_flat(int channels, uint8_t value0, uint8_t value1)
+{
+	struct sr_channel *probe0 = g_slist_nth_data(demo->channels, 0);
+	struct sr_channel *probe1 = g_slist_nth_data(demo->channels, 1);
+	struct sr_status status;
+	guint i, bad, count, level0, level1;
+
+	bad = 0;
+	for (i = 0; i < samples->len; i++) {
+		if (samples->data[i] != ((channels == 2 && i % 2 == 0) ? value0 : value1))
+			bad++;
 	}
-	g_rmdir(logic);
-	g_rmdir(demo);
-	g_rmdir(root);
-	g_free(logic);
-	g_free(demo);
-	g_free(root);
+	fail_unless(samples->len > 0 && bad == 0, "%u of %u samples are wrong.", bad, samples->len);
+
+	/* The sums over all samples of a channel, of its values and of the squared voltage. */
+	count = samples->len / channels;
+	level0 = abs(value0 - probe0->hw_offset);
+	level1 = abs(value1 - probe1->hw_offset);
+	demo->driver->dev_status_get(demo, &status, FALSE);
+	fail_unless(channels == 1 || (status.ch0_acc_mean == count * value0
+				      && status.ch0_acc_square == count * level0 * level0));
+	fail_unless(status.ch1_acc_mean == count * value1
+		    && status.ch1_acc_square == count * level1 * level1);
+}
+
+START_TEST(test_demo_scope)
+{
+	struct sr_channel *probe0, *probe1;
+	char *file;
+
+	set_config(demo, NULL, SR_CONF_DEVICE_MODE, g_variant_new_int16(DSO));
+	set_pattern(demo, "flat");
+	probe0 = g_slist_nth_data(demo->channels, 0);
+	probe1 = g_slist_nth_data(demo->channels, 1);
+	fail_unless(probe0->vfactor == 1 && probe1->vfactor == 1);
+
+	/* So fast that the first packet has the whole screen already. */
+	set_config(demo, NULL, SR_CONF_TIMEBASE, g_variant_new_uint64(SR_NS(10)));
+	run(demo, 1, SR_PKT_OK);
+	test_flat(2, 228, 178);
+	set_config(demo, probe1, SR_CONF_PROBE_VDIV, g_variant_new_uint64(SR_mV(2000)));
+	run(demo, 1, SR_PKT_OK);
+	test_flat(2, 228, 153);
+
+	/* A single capture has 10000 samples of each channel. */
+	set_config(demo, NULL, SR_CONF_INSTANT, g_variant_new_boolean(TRUE));
+	run(demo, -1, SR_PKT_OK);
+	test_flat(2, 228, 153);
+	fail_unless(samples->len == 20000, "%u samples.", samples->len);
+
+	/* A packet has the samples of the enabled channels only. */
+	set_config(demo, probe0, SR_CONF_PROBE_EN, g_variant_new_boolean(FALSE));
+	run(demo, 1, SR_PKT_OK);
+	test_flat(1, 0, 153);
+	fail_unless(samples->len == 10000, "%u samples.", samples->len);
+	set_config(demo, probe0, SR_CONF_PROBE_EN, g_variant_new_boolean(TRUE));
+
+	/* What was changed after a capture belongs to the next one. */
+	set_config(demo, probe1, SR_CONF_PROBE_VDIV, g_variant_new_uint64(SR_mV(200)));
+	set_config(demo, probe1, SR_CONF_PROBE_OFFSET, g_variant_new_uint16(100));
+	set_config(demo, probe1, SR_CONF_PROBE_COUPLING, g_variant_new_byte(0));
+	fail_unless(probe1->hw_offset == 128, "Offset %d.", probe1->hw_offset);
+	set_pattern(demo, "flat2");
+	run(demo, 1, SR_PKT_OK);
+	test_flat(2, 28, 0);
+	fail_unless(probe1->hw_offset == 100, "Offset %d.", probe1->hw_offset);
+
+	file = pattern_path("dso", "flat2.demo");
+	damage_session(file, "O-1/0");
+	g_free(file);
+	run(demo, 1, SR_PKT_SOURCE_ERROR);
+}
+END_TEST
+
+/* A channel that is on alone gets a higher samplerate, but its wave has the same frequency. */
+START_TEST(test_demo_scope_samplerate)
+{
+	struct sr_channel *probe0;
+	uint8_t wave[20000];
+	guint i, bad;
+
+	set_config(demo, NULL, SR_CONF_DEVICE_MODE, g_variant_new_int16(DSO));
+	set_pattern(demo, "steps");
+	set_config(demo, NULL, SR_CONF_TIMEBASE, g_variant_new_uint64(SR_NS(10)));
+	set_config(demo, NULL, SR_CONF_SAMPLERATE, g_variant_new_uint64(SR_MHZ(100)));
+	run(demo, 1, SR_PKT_OK);
+	fail_unless(samples->len == 20000, "%u samples.", samples->len);
+	memcpy(wave, samples->data, sizeof(wave));
+
+	probe0 = demo->channels->data;
+	set_config(demo, probe0, SR_CONF_PROBE_EN, g_variant_new_boolean(FALSE));
+	run(demo, 1, SR_PKT_OK);
+	fail_unless(samples->len == 10000, "%u samples.", samples->len);
+	for (i = 0, bad = 0; i < samples->len; i++)
+		bad += (samples->data[i] != wave[2 * i + 1]);
+	fail_unless(bad == 0, "%u samples are wrong at 100 MHz.", bad);
+
+	set_config(demo, NULL, SR_CONF_SAMPLERATE, g_variant_new_uint64(SR_MHZ(125)));
+	run(demo, 1, SR_PKT_OK);
+	for (i = 0, bad = 0; i < samples->len; i++)
+		bad += (samples->data[i] != wave[2 * (i * 100 / 125) + 1]);
+	fail_unless(bad == 0, "%u samples are wrong at 125 MHz.", bad);
+}
+END_TEST
+
+START_TEST(test_demo_analog)
+{
+	/* The first two waves are shorter than a packet, the first one than a cycle of the pattern. */
+	static const int limits[] = { 100, 10000, 1000000 };
+	char *file;
+	guint i, j, bad;
+
+	set_config(demo, NULL, SR_CONF_DEVICE_MODE, g_variant_new_int16(ANALOG));
+	set_pattern(demo, "flat");
+	for (i = 0; i < G_N_ELEMENTS(limits); i++) {
+		set_config(demo, NULL, SR_CONF_LIMIT_SAMPLES, g_variant_new_uint64(limits[i]));
+		run(demo, 3, SR_PKT_OK);
+		for (j = 0, bad = 0; j < samples->len; j++)
+			bad += (samples->data[j] != (j % 2 == 0 ? 178 : 78));
+		fail_unless(samples->len > 0 && bad == 0, "%d: %u of %u samples are wrong.",
+			    limits[i], bad, samples->len);
+	}
+
+	file = pattern_path("analog", "flat.demo");
+	damage_session(file, "A-0/0");
+	g_free(file);
+	run(demo, 1, SR_PKT_SOURCE_ERROR);
+}
+END_TEST
+
+/* The options dialog sets the range of a channel last, also if it is the default. */
+START_TEST(test_demo_map_default)
+{
+	struct sr_channel *probe;
+
+	set_config(demo, NULL, SR_CONF_DEVICE_MODE, g_variant_new_int16(ANALOG));
+	probe = demo->channels->data;
+	set_config(demo, probe, SR_CONF_PROBE_VDIV, g_variant_new_uint64(SR_mV(2000)));
+	set_config(demo, probe, SR_CONF_PROBE_MAP_DEFAULT, g_variant_new_boolean(TRUE));
+	set_config(demo, probe, SR_CONF_PROBE_MAP_UNIT, g_variant_new_string("A"));
+	set_config(demo, probe, SR_CONF_PROBE_MAP_MIN, g_variant_new_double(-5));
+	set_config(demo, probe, SR_CONF_PROBE_MAP_MAX, g_variant_new_double(5));
+	fail_unless(probe->map_min == -10 && probe->map_max == 10,
+		    "%f to %f.", probe->map_min, probe->map_max);
+	fail_unless(!strcmp(probe->map_unit, "V"), "Unit %s.", probe->map_unit);
+
+	set_config(demo, probe, SR_CONF_PROBE_MAP_DEFAULT, g_variant_new_boolean(FALSE));
+	set_config(demo, probe, SR_CONF_PROBE_MAP_MAX, g_variant_new_double(5));
+	fail_unless(probe->map_max == 5, "Maximum %f.", probe->map_max);
 }
 END_TEST
 
@@ -274,7 +1177,38 @@ Suite *suite_session_file(void)
 	tcase_add_checked_fixture(tc, setup, teardown);
 	tcase_add_test(tc, test_samplerate);
 	tcase_add_test(tc, test_samplerate_changed);
+	suite_add_tcase(s, tc);
+
+	tc = tcase_create("header");
+	tcase_add_checked_fixture(tc, setup, teardown);
+	tcase_add_test(tc, test_header_refused);
+	tcase_add_test(tc, test_header_usable);
+	tcase_add_test(tc, test_channel_limits);
+	tcase_add_test(tc, test_damaged_header);
+	tcase_add_test(tc, test_map_range);
+	tcase_add_test(tc, test_device_name);
+	suite_add_tcase(s, tc);
+
+	tc = tcase_create("playback");
+	tcase_add_checked_fixture(tc, setup, teardown);
+	tcase_add_test(tc, test_logic_channels);
+	tcase_add_test(tc, test_no_capturefile);
+	tcase_add_test(tc, test_missing_channel);
+	tcase_add_test(tc, test_damaged_data);
+	tcase_add_test(tc, test_run_after_error);
+	tcase_add_test(tc, test_old_logic_files);
+	tcase_add_test(tc, test_old_scope_files);
+	suite_add_tcase(s, tc);
+
+	tc = tcase_create("demo");
+	tcase_add_unchecked_fixture(tc, setup_demo, teardown_demo);
 	tcase_add_test(tc, test_demo_patterns);
+	tcase_add_test(tc, test_demo_logic);
+	tcase_add_test(tc, test_demo_random);
+	tcase_add_test(tc, test_demo_scope);
+	tcase_add_test(tc, test_demo_scope_samplerate);
+	tcase_add_test(tc, test_demo_analog);
+	tcase_add_test(tc, test_demo_map_default);
 	suite_add_tcase(s, tc);
 
 	return s;

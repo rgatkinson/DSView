@@ -53,12 +53,6 @@ class Decoder(srd.Decoder):
         ('commands', 'Commands', tuple(range(L))),
         ('warnings', 'Warnings', (L + 2,)),
     )
-    options = (
-        {'id': 'ms_chan', 'desc': 'Master -> slave channel',
-            'default': 'RX', 'values': ('RX', 'TX'), 'idn':'dec_amulet_ascii_opt_ms_chan'},
-        {'id': 'sm_chan', 'desc': 'Slave -> master channel',
-            'default': 'TX', 'values': ('RX', 'TX'), 'idn':'dec_amulet_ascii_opt_sm_chan'},
-    )
 
     def __init__(self):
         self.reset()
@@ -66,6 +60,9 @@ class Decoder(srd.Decoder):
     def reset(self):
         self.state = None
         self.cmdstate = None
+        self.page = [0, 0]
+        self.coords = [0, 0, 0, 0]
+        self.skip = 0
 
         # Build dict mapping command keys to handler functions. Each
         # command in 'cmds' (defined in lists.py) has a matching
@@ -100,13 +97,12 @@ class Decoder(srd.Decoder):
     def emit_addr_bytes(self, pdata):
         if self.cmdstate == 2:
             self.ss_field = self.ss
-            self.addr = chr(pdata)
+            self.addr = int(chr(pdata), 16) << 4
             self.putx([Ann.BIT, ['Address high nibble: %c' % pdata,
                  'Addr high 0x%c' % pdata, 'Addr h 0x%c' % pdata]])
         elif self.cmdstate == 3:
             self.es_field = self.es
-            self.addr += chr(pdata)
-            self.addr = int(self.addr, 16)
+            self.addr += int(chr(pdata), 16)
             self.putx([Ann.BIT, ['Address low nibble: %c' % pdata,
                  'Addr low 0x%c' % pdata, 'Addr l 0x%c' % pdata]])
             self.putf([Ann.FIELD, ['Address: 0x%02X' % self.addr,
@@ -117,7 +113,7 @@ class Decoder(srd.Decoder):
         self.putc(data)
         self.state = None
 
-    def handle_read(self, data):
+    def handle_read(self, pdata, ann_class):
         if self.cmdstate == 1:
             self.emit_cmd_byte()
             self.addr = 0
@@ -125,17 +121,13 @@ class Decoder(srd.Decoder):
             self.emit_addr_bytes(pdata)
         elif self.cmdstate == 3:
             self.emit_addr_bytes(pdata)
+            self.emit_cmd_end([ann_class, self.cmd_ann_list()])
         self.cmdstate += 1
 
     def handle_set_common(self, pdata):
         if self.cmdstate == 1:
             self.addr = 0
         self.emit_addr_bytes(pdata)
-
-    def emit_not_implemented(self, data):
-        self.es_cmd = self.es
-        self.putc([Ann.WARN, ['Command not decoded', 'Not decoded']])
-        self.emit_cmd_end(data)
 
     def handle_string(self, pdata, ann_class):
         # TODO: unicode / string modifiers...
@@ -155,6 +147,63 @@ class Decoder(srd.Decoder):
             self.value += chr(pdata)
             self.putx([Ann.BIT, ['%c' % pdata]])
         self.cmdstate += 1
+
+    def handle_color(self, pdata, ann_class):
+        # Address, then red, green, blue and alpha with two digits each.
+        self.handle_set_common(pdata)
+        if self.cmdstate == 4:
+            self.ss_field = self.ss
+            self.value = 0
+        if self.cmdstate > 3:
+            self.value = (self.value << 4) + int(chr(pdata), 16)
+        if self.cmdstate == 11:
+            self.es_field = self.es
+            self.putf([Ann.FIELD, ['Color: #%08X' % self.value,
+                                   '#%08X' % self.value]])
+            self.emit_cmd_end([ann_class, self.cmd_ann_list()])
+        self.cmdstate += 1
+
+    def handle_array(self, pdata, ann_class, digits):
+        # Address, then values with that many digits up to a null byte.
+        self.handle_set_common(pdata)
+        if self.cmdstate > 3:
+            nibble = (self.cmdstate - 4) % digits
+            if nibble == 0:
+                if pdata == 0x00:
+                    # Null terminated list
+                    self.emit_cmd_end([ann_class, self.cmd_ann_list()])
+                    return
+                self.ss_field = self.ss
+                self.value = 0
+            self.value = (self.value << 4) + int(chr(pdata), 16)
+            if nibble == digits - 1:
+                self.es_field = self.es
+                self.putf([Ann.FIELD, ['Value 0x%0*X' % (digits, self.value),
+                                       '0x%0*X' % (digits, self.value)]])
+        self.cmdstate += 1
+
+    def handle_array_reply(self, pdata, ann_class):
+        # The reply to a set array command: address and number of values.
+        self.handle_set_common(pdata)
+        if self.cmdstate == 4:
+            self.ss_field = self.ss
+            self.value = int(chr(pdata), 16) << 4
+        elif self.cmdstate == 5:
+            self.value += int(chr(pdata), 16)
+            self.es_field = self.es
+            self.putf([Ann.FIELD, ['Count: 0x%02X' % self.value,
+                                   '0x%02X' % self.value]])
+            self.emit_cmd_end([ann_class, self.cmd_ann_list()])
+        self.cmdstate += 1
+
+    def emit_flag_bytes(self, pdata):
+        if self.cmdstate == 2:
+            self.ss_field = self.ss
+            self.flags = int(chr(pdata), 16) << 4
+        elif self.cmdstate == 3:
+            self.flags += int(chr(pdata), 16)
+            self.es_field = self.es
+            self.putf([Ann.FIELD, ['RPC flag: 0x%02X' % self.flags]])
 
     # Command handlers
 
@@ -180,67 +229,58 @@ class Decoder(srd.Decoder):
             self.es_field = self.es
             if self.page[0] == self.page [1] == 0xFF:
                 # Soft reset trigger
-                self.putf(Ann.WARN, ['Soft reset', 'Reset'])
+                self.putf([Ann.WARN, ['Soft reset', 'Reset']])
             else:
-                page = chr(self.page[0]) + chr(self.page[1])
-                self.putf(Ann.FIELD, ['Page index: 0x%s' % page,
-                                      'Page: 0x%s' % page, '0x%s' % page])
+                # A 16bit number. Unlike in all other commands, it is not
+                # sent as hex digits.
+                page = (self.page[0] << 8) + self.page[1]
+                self.putf([Ann.FIELD, ['Page index: 0x%04X' % page,
+                                       'Page: 0x%04X' % page, '0x%04X' % page]])
         elif self.cmdstate == 5:
             self.checksum += pdata
             if (self.checksum & 0xFF) != 0:
                 self.putx([Ann.WARN, ['Checksum error', 'Error', 'ERR']])
             else:
                 self.putx([Ann.FIELD, ['Checksum OK', 'OK']])
-            self.emit_cmd_end(Ann.PAGE)
+            self.emit_cmd_end([Ann.PAGE, self.cmd_ann_list()])
         self.cmdstate += 1
 
     # Value reads: command byte, address high nibble, address low nibble
 
     # Get byte value
     def handle_gbv(self, pdata):
-        self.handle_read(pdata)
-        self.emit_cmd_end([Ann.GBV, self.cmd_ann_list()])
+        self.handle_read(pdata, Ann.GBV)
 
     # Get word value
     def handle_gwv(self, pdata):
-        self.handle_read(pdata)
-        self.emit_cmd_end([Ann.GWV, self.cmd_ann_list()])
+        self.handle_read(pdata, Ann.GWV)
 
     # Get string value
     def handle_gsv(self, pdata):
-        self.handle_read(pdata)
-        self.emit_cmd_end([Ann.GSV, self.cmd_ann_list()])
+        self.handle_read(pdata, Ann.GSV)
 
     # Get label value
     def handle_glv(self, pdata):
-        self.handle_read(pdata)
-        self.emit_cmd_end([Ann.GLV, self.cmd_ann_list()])
+        self.handle_read(pdata, Ann.GLV)
 
     # Get RPC buffer
     def handle_grpc(self, pdata):
-        if self.cmdstate == 2:
-            self.ss_field = self.ss
-            self.flags = int(chr(pdata), 16) << 4
-        elif self.cmdstate == 3:
-            self.flags += int(chr(pdata), 16)
-            self.es_field = self.es
-            self.putf([Ann.FIELD, ['RPC flag: 0x%02X' % self.flags]])
+        self.emit_flag_bytes(pdata)
+        if self.cmdstate == 3:
             self.emit_cmd_end([Ann.GRPC, self.cmd_ann_list()])
+        self.cmdstate += 1
 
     # Get byte value array
     def handle_gbva(self, pdata):
-        self.handle_read(pdata)
-        self.emit_cmd_end([Ann.GBVA, self.cmd_ann_list()])
+        self.handle_read(pdata, Ann.GBVA)
 
     # Get word value array
     def handle_gwva(self, pdata):
-        self.handle_read(pdata)
-        self.emit_cmd_end([Ann.GWVA, self.cmd_ann_list()])
+        self.handle_read(pdata, Ann.GWVA)
 
     # Get color variable
     def handle_gcv(self, pdata):
-        self.handle_read(pdata)
-        self.emit_cmd_end([Ann.GCV, self.cmd_ann_list()])
+        self.handle_read(pdata, Ann.GCV)
 
     # Value setters: command byte, address high nibble, address low nibble, data bytes
 
@@ -281,72 +321,19 @@ class Decoder(srd.Decoder):
 
     # Set byte value array
     def handle_sbva(self, pdata):
-        nibble = (self.cmdstate - 3) % 2
-        if self.cmdstate == 2:
-            self.addr = int(chr(pdata), 16) << 4
-            self.ss_field = self.ss
-            self.putx([Ann.BIT, ['Address high nibble: %c' % pdata,
-                 'Addr high 0x%c' % pdata, '0x%c' % pdata]])
-        elif self.cmdstate == 3:
-            self.addr += int(chr(pdata), 16)
-            self.es_field = self.ss
-            self.putx([Ann.BIT, ['Address low nibble: %c' % pdata,
-                 'Addr low 0x%c' % pdata, '0x%c' % pdata]])
-            self.putf([Ann.FIELD, ['Address: 0x%02X' % self.addr,
-                'Addr: 0x%02X' % self.addr, '0x%02X' % self.addr]])
-        elif stage == 2:
-            if pdata == 0x00:
-                # Null terminated list
-                self.emit_cmd_end([Ann.SBVA, self.cmd_ann_list()])
-                return
-            self.value = int(chr(pdata), 16) << 4
-        else:
-            self.value += int(chr(pdata), 16)
-            self.es_field = self.es
-            self.putf([Ann.FIELD, ['Value 0x%02X' % self.value,
-                                   '0x%02X' % self.value]])
-        self.cmdstate += 1
+        self.handle_array(pdata, Ann.SBVA, 2)
 
     # Set word value array
     def handle_swva(self, pdata):
-        nibble = (self.cmdstate - 3) % 4
-        if self.cmdstate == 2:
-            self.addr = int(chr(pdata), 16) << 4
-            self.ss_field = self.ss
-            self.putx([Ann.BIT, ['Address high nibble: %c' % pdata,
-                  'Addr high 0x%c' % pdata, '0x%c' % pdata]])
-        elif self.cmdstate == 3:
-            self.addr += int(chr(pdata), 16)
-            self.es_field = self.ss
-            self.putx([Ann.BIT, ['Address low nibble: %c' % pdata,
-                 'Addr low 0x%c' % pdata, '0x%c' % pdata]])
-            self.putf([Ann.FIELD, ['Address: 0x%02X' % self.addr,
-                 'Addr: 0x%02X' % self.addr, '0x%02X' % self.addr]])
-            self.value = 0
-        else:
-            self.value += int(chr(pdata), 16) << 12 - (4 * nibble)
-            if nibble == 0:
-                if pdata == 0x00:
-                    # Null terminated list
-                    self.emit_cmd_end([Ann.SWVA, self.cmd_ann_list()])
-                    return
-                self.ss_field = self.ss
-            if nibble == 3:
-                self.es_field = self.es
-                self.putf([Ann.FIELD, ['Value 0x%04X' % self.value,
-                                       '0x%04X' % self.value]])
-                self.cmdstate += 1
+        self.handle_array(pdata, Ann.SWVA, 4)
 
     # Set color variable
     def handle_scv(self, pdata):
-        if self.cmdstate == 8:
-            self.emit_not_implemented([Ann.SCV, self.cmd_ann_list()])
-        self.cmdstate += 1
+        self.handle_color(pdata, Ann.SCV)
 
     # RPC trigger
     def handle_rpc(self, pdata):
-        self.handle_read(pdata)
-        self.emit_cmd_end([Ann.RPC, self.cmd_ann_list()])
+        self.handle_read(pdata, Ann.RPC)
 
     # Drawing
 
@@ -357,17 +344,20 @@ class Decoder(srd.Decoder):
             self.coords[1] = 0
             self.coords[2] = 0
             self.coords[3] = 0
-        if self.cmdstate < 18:
+        elif self.cmdstate < 18:
             # Coordinates
-            nibble = (self.cmdstate - 1) % 4
-            i = (self.cmdstate - 1) / 4
+            nibble = (self.cmdstate - 2) % 4
+            i = (self.cmdstate - 2) // 4
             self.coords[i] += int(chr(pdata), 16) << 12 - (4 * nibble)
             if nibble == 0:
                 self.ss_field = self.ss
             elif nibble == 3:
                 self.es_field = self.es
-                self.putf([Ann.FIELD, ['Coordinate 0x%04X' % self.coords[i]],
-                                      ['0x%04X' % self.coords[i]]])
+                self.putf([Ann.FIELD, ['Coordinate 0x%04X' % self.coords[i],
+                                       '0x%04X' % self.coords[i]]])
+        else:
+            # Pattern or color, then line weight: at most six more digits.
+            self.skip = 6
 
     # TODO: There are actually two protocol revisions for drawing.
     # Both use 4 bytes for 16bit x and y pairs for start and end.
@@ -376,7 +366,7 @@ class Decoder(srd.Decoder):
 
     # Draw line
     def handle_line(self, pdata):
-        decode_coords(pdata)
+        self.decode_coords(pdata)
         if self.cmdstate == 18:
             self.es_cmd = self.es
             self.putc([Ann.LINE, self.cmd_ann_list()])
@@ -386,7 +376,7 @@ class Decoder(srd.Decoder):
 
     # Draw rectange
     def handle_rect(self, pdata):
-        decode_coords(pdata)
+        self.decode_coords(pdata)
         if self.cmdstate == 18:
             self.es_cmd = self.es
             self.putc([Ann.RECT, self.cmd_ann_list()])
@@ -396,7 +386,7 @@ class Decoder(srd.Decoder):
 
     # Draw filled rectangle
     def handle_frect(self, pdata):
-        decode_coords(pdata)
+        self.decode_coords(pdata)
         if self.cmdstate == 18:
             self.es_cmd = self.es
             self.putc([Ann.FRECT, self.cmd_ann_list()])
@@ -412,14 +402,14 @@ class Decoder(srd.Decoder):
 
     # Replies
     def handle_gbvr(self, pdata):
-        self.emit_add_bytes(pdata)
+        self.emit_addr_bytes(pdata)
         if self.cmdstate == 4:
             self.ss_field = self.ss
             self.value = int(chr(pdata), 16) << 4
-            self.putx([Ann.BIT, ['High nibble 0x%s' % pdata, '0x%s' % pdata]])
+            self.putx([Ann.BIT, ['High nibble 0x%c' % pdata, '0x%c' % pdata]])
         elif self.cmdstate == 5:
             self.value += int(chr(pdata), 16)
-            self.putx([Ann.BIT, ['Low nibble 0x%s' % pdata, '0x%s' % pdata]])
+            self.putx([Ann.BIT, ['Low nibble 0x%c' % pdata, '0x%c' % pdata]])
             self.es_field = self.es
             self.putf([Ann.FIELD, ['Value: 0x%02X' % self.value,
                                    '0x%02X' % self.value]])
@@ -427,15 +417,16 @@ class Decoder(srd.Decoder):
         self.cmdstate += 1
 
     def handle_gwvr(self, pdata):
-        self.emit_add_bytes(pdata)
+        self.emit_addr_bytes(pdata)
         if self.cmdstate > 3:
-            nibble = self.cmdstate - 3
+            nibble = self.cmdstate - 4
             if nibble == 0:
                 self.value = 0
                 self.ss_field = self.ss
             self.value += int(chr(pdata), 16) << 12 - (4 * nibble)
-            self.putx([Ann.BIT, ['0x%s' % pdata]])
+            self.putx([Ann.BIT, ['0x%c' % pdata]])
             if nibble == 3:
+                self.es_field = self.es
                 self.putf([Ann.FIELD, ['Value: 0x%04x' % self.value,
                                        '0x%04X' % self.value]])
                 self.es_cmd = self.ss
@@ -449,20 +440,20 @@ class Decoder(srd.Decoder):
         self.handle_string(pdata, Ann.GLVR)
 
     def handle_grpcr(self, pdata):
-        self.handle_addr(pdata)
+        self.emit_flag_bytes(pdata)
         if self.cmdstate > 3:
-            nibble = (self.cmdstate - 3) % 2
+            nibble = (self.cmdstate - 4) % 2
             if nibble == 0:
                 if pdata == 0x00:
                     self.emit_cmd_end([Ann.GRPCR, self.cmd_ann_list()])
                     return
                 self.value = int(chr(pdata), 16) << 4
                 self.ss_field = self.ss
-                self.putx([Ann.BIT, ['0x%s' % pdata]])
-            if nibble == 2:
+                self.putx([Ann.BIT, ['0x%c' % pdata]])
+            if nibble == 1:
                 self.value += int(chr(pdata), 16)
                 self.es_field = self.es
-                self.putx([Ann.BIT, ['0x%s' % pdata]])
+                self.putx([Ann.BIT, ['0x%c' % pdata]])
                 self.putf([Ann.FIELD, ['0x%02X' % self.value]])
         self.cmdstate += 1
 
@@ -483,14 +474,14 @@ class Decoder(srd.Decoder):
         self.handle_set_common(pdata)
         if self.cmdstate == 4:
             self.ss_field = self.ss
-            self.value = (pdata - 0x30) << 4
+            self.value = int(chr(pdata), 16) << 4
         elif self.cmdstate == 5:
-            self.value += (pdata - 0x30)
+            self.value += int(chr(pdata), 16)
             self.value = self.value << 8
         elif self.cmdstate == 6:
-            self.value += (pdata - 0x30) << 4
+            self.value += int(chr(pdata), 16) << 4
         elif self.cmdstate == 7:
-            self.value += (pdata - 0x30)
+            self.value += int(chr(pdata), 16)
             self.es_field = self.es
             self.putf([Ann.FIELD, ['Value: 0x%04x' % self.value,
                 'Val: 0x%04x' % self.value, '0x%04x' % self.value]])
@@ -502,11 +493,10 @@ class Decoder(srd.Decoder):
         self.handle_string(pdata, Ann.SSVR)
 
     def handle_rpcr(self, pdata):
-        self.handle_read(pdata)
-        self.emit_cmd_end([Ann.RPCR, self.cmd_ann_list()])
+        self.handle_read(pdata, Ann.RPCR)
 
     def handle_liner(self, pdata):
-        decode_coords(pdata)
+        self.decode_coords(pdata)
         if self.cmdstate == 18:
             self.es_cmd = self.es
             self.putc([Ann.LINER, self.cmd_ann_list()])
@@ -515,7 +505,7 @@ class Decoder(srd.Decoder):
         self.cmdstate += 1
 
     def handle_rectr(self, pdata):
-        decode_coords(pdata)
+        self.decode_coords(pdata)
         if self.cmdstate == 18:
             self.es_cmd = self.es
             self.putc([Ann.RECTR, self.cmd_ann_list()])
@@ -524,7 +514,7 @@ class Decoder(srd.Decoder):
         self.cmdstate += 1
 
     def handle_frectr(self, pdata):
-        decode_coords(pdata)
+        self.decode_coords(pdata)
         if self.cmdstate == 18:
             self.es_cmd = self.es
             self.putc([Ann.FRECTR, self.cmd_ann_list()])
@@ -538,128 +528,24 @@ class Decoder(srd.Decoder):
         self.state = None
 
     def handle_gbvar(self, pdata):
-        nibble = (self.cmdstate - 3) % 2
-        if self.cmdstate == 2:
-            self.addr = int(chr(pdata), 16) << 4
-            self.ss_field = self.ss
-            self.putx([Ann.BIT, ['Address high nibble: %c' % pdata,
-                 'Addr high 0x%c' % pdata, '0x%c' % pdata]])
-        elif self.cmdstate == 3:
-            self.addr += int(chr(pdata), 16)
-            self.es_field = self.ss
-            self.putx([Ann.BIT, ['Address low nibble: %c' % pdata,
-                 'Addr low 0x%c' % pdata, '0x%c' % pdata]])
-            self.putf([Ann.FIELD, ['Address: 0x%02X' % self.addr,
-                'Addr: 0x%02X' % self.addr, '0x%02X' % self.addr]])
-        elif stage == 2:
-            if pdata == 0x00:
-                # Null terminated list
-                self.emit_cmd_end([Ann.GBVAR, self.cmd_ann_list()])
-                return
-            self.value = int(chr(pdata), 16) << 4
-        else:
-            self.value += int(chr(pdata), 16)
-            self.es_field = self.es
-            self.putf([Ann.FIELD, ['Value 0x%02X' % self.value,
-                                   '0x%02X' % self.value]])
-        self.cmdstate += 1
+        self.handle_array(pdata, Ann.GBVAR, 2)
 
     def handle_gwvar(self, pdata):
-        nibble = (self.cmdstate - 3) % 4
-        if self.cmdstate == 2:
-            self.addr = int(chr(pdata), 16) << 4
-            self.ss_field = self.ss
-            self.putx([Ann.BIT, ['Address high nibble: %c' % pdata,
-                  'Addr high 0x%c' % pdata, '0x%c' % pdata]])
-        elif self.cmdstate == 3:
-            self.addr += int(chr(pdata), 16)
-            self.es_field = self.ss
-            self.putx([Ann.BIT, ['Address low nibble: %c' % pdata,
-                 'Addr low 0x%c' % pdata, '0x%c' % pdata]])
-            self.putf([Ann.FIELD, ['Address: 0x%02X' % self.addr,
-                 'Addr: 0x%02X' % self.addr, '0x%02X' % self.addr]])
-            self.value = 0
-        else:
-            self.value += int(chr(pdata), 16) << 12 - (4 * nibble)
-            if nibble == 0:
-                if pdata == 0x00:
-                    # Null terminated list
-                    self.emit_cmd_end([Ann.GWVAR, self.cmd_ann_list()])
-                    return
-                self.ss_field = self.ss
-            if nibble == 3:
-                self.es_field = self.es
-                self.putf([Ann.FIELD, ['Value 0x%04X' % self.value,
-                                       '0x%04X' % self.value]])
-                self.cmdstate += 1
+        self.handle_array(pdata, Ann.GWVAR, 4)
 
-    # Get byte variable array reply
+    # Set byte variable array reply
     def handle_sbvar(self, pdata):
-        nibble = (self.cmdstate - 3) % 2
-        if self.cmdstate == 2:
-            self.addr = int(chr(pdata), 16) << 4
-            self.ss_field = self.ss
-            self.putx([Ann.BIT, ['Address high nibble: %c' % pdata,
-                 'Addr high 0x%c' % pdata, '0x%c' % pdata]])
-        elif self.cmdstate == 3:
-            self.addr += int(chr(pdata), 16)
-            self.es_field = self.ss
-            self.putx([Ann.BIT, ['Address low nibble: %c' % pdata,
-                 'Addr low 0x%c' % pdata, '0x%c' % pdata]])
-            self.putf([Ann.FIELD, ['Address: 0x%02X' % self.addr,
-                'Addr: 0x%02X' % self.addr, '0x%02X' % self.addr]])
-        elif stage == 2:
-            if pdata == 0x00:
-                # Null terminated list
-                self.emit_cmd_end([Ann.SBVAR, self.cmd_ann_list()])
-                return
-            self.value = int(chr(pdata), 16) << 4
-        else:
-            self.value += int(chr(pdata), 16)
-            self.es_field = self.es
-            self.putf([Ann.FIELD, ['Value 0x%02X' % self.value,
-                                   '0x%02X' % self.value]])
-        self.cmdstate += 1
+        self.handle_array_reply(pdata, Ann.SBVAR)
 
     # Set word variable array reply
     def handle_swvar(self, pdata):
-        nibble = (self.cmdstate - 3) % 4
-        if self.cmdstate == 2:
-            self.addr = int(chr(pdata), 16) << 4
-            self.ss_field = self.ss
-            self.putx([Ann.BIT, ['Address high nibble: %c' % pdata,
-                  'Addr high 0x%c' % pdata, '0x%c' % pdata]])
-        elif self.cmdstate == 3:
-            self.addr += int(chr(pdata), 16)
-            self.es_field = self.ss
-            self.putx([Ann.BIT, ['Address low nibble: %c' % pdata,
-                 'Addr low 0x%c' % pdata, '0x%c' % pdata]])
-            self.putf([Ann.FIELD, ['Address: 0x%02X' % self.addr,
-                 'Addr: 0x%02X' % self.addr, '0x%02X' % self.addr]])
-            self.value = 0
-        else:
-            self.value += int(chr(pdata), 16) << 12 - (4 * nibble)
-            if nibble == 0:
-                if pdata == 0x00:
-                    # Null terminated list
-                    self.emit_cmd_end([Ann.SWVAR, self.cmd_ann_list()])
-                    return
-                self.ss_field = self.ss
-            if nibble == 3:
-                self.es_field = self.es
-                self.putf([Ann.FIELD, ['Value 0x%04X' % self.value,
-                                       '0x%04X' % self.value]])
-                self.cmdstate += 1
+        self.handle_array_reply(pdata, Ann.SWVAR)
 
     def handle_gcvr(self, pdata):
-        if self.cmdstate == 8:
-            self.emit_not_implemented([Ann.SCV, self.cmd_ann_list()])
-        self.cmdstate += 1
+        self.handle_color(pdata, Ann.GCVR)
 
     def handle_scvr(self, pdata):
-        if self.cmdstate == 8:
-            self.emit_not_implemented([Ann.SCV, self.cmd_ann_list()])
-        self.cmdstate += 1
+        self.handle_color(pdata, Ann.SCVR)
 
     # ACK & NACK
 
@@ -679,6 +565,12 @@ class Decoder(srd.Decoder):
         if ptype != 'DATA':
             return
 
+        # Skip the rest of a drawing command. No command is an ASCII digit.
+        if self.skip > 0 and pdata[0] < 0x80:
+            self.skip -= 1
+            return
+        self.skip = 0
+
         # Handle commands.
         try:
             abort_current = (0xD0 <= pdata[0] <= 0xF7) and \
@@ -696,4 +588,9 @@ class Decoder(srd.Decoder):
             self.cmd_handlers[self.state](pdata[0])
         except KeyError:
             self.putx([Ann.WARN, ['Unknown command: 0x%02x' % pdata[0]]])
+            self.state = None
+        except ValueError:
+            # Addresses and values are sent as hex digits.
+            self.putx([Ann.WARN, ['Invalid hex digit: 0x%02x' % pdata[0],
+                                  'Invalid digit']])
             self.state = None

@@ -157,7 +157,7 @@ void DeviceOptions::config_setter(int key, GVariant* value)
 
 void DeviceOptions::bind_bool(const QString &name, const QString label, int key)
 {
-	QString text = LangResource::Instance()->get_lang_text(STR_PAGE_DSL, label.toLocal8Bit().data(), label.toLocal8Bit().data());
+	QString text = LangResource::Instance()->get_lang_text(STR_PAGE_DSL, label.toUtf8().data(), label.toUtf8().data());
 	_properties.push_back(
         new Bool(name, text, bind(config_getter, key),
 			bind(config_setter, key, _1)));
@@ -184,6 +184,10 @@ void DeviceOptions::bind_enum(const QString &name, const QString label, int key,
         new Enum(name, label, values,
 			bind(config_getter, key),
 			bind(config_setter, key, _1)));
+
+	// The property has references of its own.
+	for (auto &v : values)
+		g_variant_unref(v.first);
 }
 
 void DeviceOptions::bind_int(const QString &name, const QString label, int key, QString suffix,

@@ -100,6 +100,11 @@ public:
     double get_mapMin();
     double get_mapMax();
     uint64_t get_factor();
+
+    /**
+     * The value map of the captured samples. The options may have changed since.
+     **/
+    void get_capture_map(double &map_min, double &map_max);
     
     void set_zero_vpos(int pos);
     int get_zero_vpos();

@@ -159,7 +159,7 @@ void Header::mouseDoubleClickEvent(QMouseEvent *event)
         for(auto t : traces){
             if (t->selected())
                 _drag_traces.push_back(
-                    make_pair(t, t->get_v_offset()));
+                    make_pair(t, t->get_zero_vpos()));
         }
 
         // Select the Trace if it has been clicked
@@ -193,7 +193,7 @@ void Header::mousePressEvent(QMouseEvent *event)
         for(auto t : traces){
             if (t->selected())
                 _drag_traces.push_back(
-                    make_pair(t, t->get_v_offset()));
+                    make_pair(t, t->get_zero_vpos()));
         }
 
         // Select the Trace if it has been clicked
@@ -350,7 +350,7 @@ void Header::wheelEvent(QWheelEvent *event)
             if (active)
             {
                 last_time = QDateTime::currentMSecsSinceEpoch();
-                shift = delta > 1.5 ? -1 : delta < -1.5 ? 1 : 0;
+                shift = delta > 1.5 ? -1.5 : delta < -1.5 ? 1.5 : 0;
             }
             int64_t cur_time = QDateTime::currentMSecsSinceEpoch();
             if (cur_time - last_time > 100)
@@ -405,7 +405,8 @@ void Header::changeColor(QMouseEvent *event)
 
     if ((event->button() == Qt::LeftButton)) {
         const QColor new_color = QColorDialog::getColor(_context_trace->get_colour(), this, L_S(STR_PAGE_DLG, S_ID(IDS_DLG_SET_CHANNEL_COLOUR), "Set Channel Colour"));
-        if (new_color.isValid())
+        // The trace may have been deleted while the dialog was open.
+        if (new_color.isValid() && _context_trace)
             _context_trace->set_colour(new_color);
     }
 }
@@ -426,7 +427,7 @@ void Header::mouseMoveEvent(QMouseEvent *event)
 		const int delta = event->pos().y() - _mouse_down_point.y();
 
         for (auto i = _drag_traces.begin(); i != _drag_traces.end(); i++) {
-            const auto t = (*i).first;
+            Trace *const t = (*i).first;
 			if (t) {
                 int y = (*i).second + delta;
                 if (t->get_type() == SR_CHANNEL_DSO) {
@@ -470,6 +471,9 @@ void Header::mouseMoveEvent(QMouseEvent *event)
 
 void Header::leaveEvent(QEvent*)
 {
+    // With a button down this happens only if a message box opens, which takes the release.
+    _mouse_is_down = false;
+
 	_mouse_point = QPoint(-1, -1);
 	update();
 }
@@ -488,7 +492,7 @@ void Header::contextMenuEvent(QContextMenuEvent *event)
 
 void Header::on_action_set_name_triggered()
 {
-    auto context_Trace = _context_trace;
+    Trace *context_Trace = _context_trace;
     if (!context_Trace)
 		return;
 
@@ -509,6 +513,24 @@ void Header::header_resize()
     if (_context_trace) {
         const int y = _context_trace->get_y();
         nameEdit->move(QPoint(_context_trace->get_leftWidth(), y - nameEdit->height() / 2));
+    }
+}
+
+void Header::drop_deleted_traces()
+{
+    std::vector<Trace*> traces;
+    _view.get_traces(ALL_VIEW, traces);
+
+    for (auto i = _drag_traces.begin(); i != _drag_traces.end(); ) {
+        if (std::find(traces.begin(), traces.end(), (*i).first.data()) == traces.end())
+            i = _drag_traces.erase(i);
+        else
+            i++;
+    }
+
+    if (std::find(traces.begin(), traces.end(), _context_trace.data()) == traces.end()) {
+        _context_trace = NULL;
+        nameEdit->hide();
     }
 }
 

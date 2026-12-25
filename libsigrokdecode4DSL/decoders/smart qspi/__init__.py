@@ -18,14 +18,14 @@
 ##
 
 '''
-This protocol decoder decodes the AUD (Advanced User Debugger) interface
-of certain Renesas / Hitachi microcontrollers, when set in Branch Trace mode.
+This protocol decoder decodes the commands of SPI flash chips, with their
+addresses, dummy cycles and data, on one, two or four data lines (SPI, Dual SPI
+and Quad SPI).
 
-AUD has two modes, this PD currently only supports "Branch Trace" mode.
-
-Details:
-http://www.renesas.eu/products/mpumcu/superh/sh7050/sh7058/Documentation.jsp
-("rej09b0046 - SH7058 Hardware manual")
+CLK and IO0 are required. IO1 is needed to show the data that the flash sends,
+IO2 and IO3 for all that is sent on four lines. With CS# the first byte after
+CS# is asserted is taken for the command. Without it the decoder can't see where
+a read ends.
 '''
 
 from .pd import Decoder

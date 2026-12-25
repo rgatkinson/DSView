@@ -20,6 +20,9 @@
 import sigrokdecode as srd
 from common.srdhelper import bcd2int
 
+# The slave address without and with the READ/WRITE bit.
+RTC_ADDRESS = (0x51, 0xa2, 0xa3)
+
 def reg_list():
     l = []
     for i in range(8 + 1):
@@ -57,6 +60,12 @@ class Decoder(srd.Decoder):
 
     def reset(self):
         self.state = 'IDLE'
+        self.reg = None
+        self.reset_date()
+        self.bits = []
+
+    def reset_date(self):
+        # -1 marks registers that the current transfer didn't access.
         self.hours = -1
         self.minutes = -1
         self.seconds = -1
@@ -64,7 +73,10 @@ class Decoder(srd.Decoder):
         self.weekdays = -1
         self.months = -1
         self.years = -1
-        self.bits = []
+
+    def is_date_complete(self):
+        return -1 not in (self.days, self.months, self.years,
+                          self.hours, self.minutes, self.seconds)
 
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
@@ -183,72 +195,70 @@ class Decoder(srd.Decoder):
         # Store the start/end samples of this I²C packet.
         self.ss, self.es = ss, es
 
-        # State machine.
-        if self.state == 'IDLE':
-            # Wait for an I²C START condition.
-            if cmd != 'START':
-                return
+        # State machine. In the state 'IDLE' wait for a START condition.
+        if cmd in ('START', 'START REPEAT'):
             self.state = 'GET SLAVE ADDR'
-            self.ss_block = ss
+            self.reset_date()
+            if cmd == 'START':
+                self.ss_block = ss
         elif self.state == 'GET SLAVE ADDR':
-            # Wait for an address write operation.
-            # TODO: We should only handle packets to the RTC slave (0xa2/0xa3).
-            if cmd != 'ADDRESS WRITE':
+            # Wait for an address operation, ignore those of other chips.
+            if cmd not in ('ADDRESS WRITE', 'ADDRESS READ'):
                 return
-            self.state = 'GET REG ADDR'
+            if databyte not in RTC_ADDRESS:
+                self.state = 'IDLE'
+            elif cmd == 'ADDRESS WRITE':
+                self.state = 'GET REG ADDR'
+            elif self.reg is not None:
+                # The chip goes on at the register that follows the last one.
+                self.state = 'READ RTC REGS'
+            else:
+                self.state = 'IDLE'
         elif self.state == 'GET REG ADDR':
             # Wait for a data write (master selects the slave register).
+            if cmd == 'STOP':
+                self.state = 'IDLE'
             if cmd != 'DATA WRITE':
                 return
-            self.reg = databyte
+            self.reg = databyte & 0x0f # The upper bits are not used.
             self.state = 'WRITE RTC REGS'
         elif self.state == 'WRITE RTC REGS':
-            # If we see a Repeated Start here, it's probably an RTC read.
-            if cmd == 'START REPEAT':
-                self.state = 'READ RTC REGS'
-                return
-            # Otherwise: Get data bytes until a STOP condition occurs.
+            # Get data bytes until a STOP condition occurs.
             if cmd == 'DATA WRITE':
                 r, s = self.reg, '%02X: %02X' % (self.reg, databyte)
                 self.putx([15, ['Write register %s' % s, 'Write reg %s' % s,
                                 'WR %s' % s, 'WR', 'W']])
                 handle_reg = getattr(self, 'handle_reg_0x%02x' % self.reg)
                 handle_reg(databyte)
-                self.reg += 1
+                self.reg = (self.reg + 1) & 0x0f
                 # TODO: Check for NACK!
             elif cmd == 'STOP':
                 # TODO: Handle read/write of only parts of these items.
-                d = '%02d.%02d.%02d %02d:%02d:%02d' % (self.days, self.months,
-                    self.years, self.hours, self.minutes, self.seconds)
-                self.put(self.ss_block, es, self.out_ann,
-                         [9, ['Write date/time: %s' % d, 'Write: %s' % d,
-                              'W: %s' % d]])
+                if self.is_date_complete():
+                    d = '%02d.%02d.%02d %02d:%02d:%02d' % (self.days, self.months,
+                        self.years, self.hours, self.minutes, self.seconds)
+                    self.put(self.ss_block, es, self.out_ann,
+                             [10, ['Write date/time: %s' % d, 'Write: %s' % d,
+                                   'W: %s' % d]])
                 self.state = 'IDLE'
             else:
                 pass # TODO
         elif self.state == 'READ RTC REGS':
-            # Wait for an address read operation.
-            # TODO: We should only handle packets to the RTC slave (0xa2/0xa3).
-            if cmd == 'ADDRESS READ':
-                self.state = 'READ RTC REGS2'
-                return
-            else:
-                pass # TODO
-        elif self.state == 'READ RTC REGS2':
             if cmd == 'DATA READ':
                 r, s = self.reg, '%02X: %02X' % (self.reg, databyte)
-                self.putx([15, ['Read register %s' % s, 'Read reg %s' % s,
+                self.putx([14, ['Read register %s' % s, 'Read reg %s' % s,
                                 'RR %s' % s, 'RR', 'R']])
                 handle_reg = getattr(self, 'handle_reg_0x%02x' % self.reg)
                 handle_reg(databyte)
-                self.reg += 1
+                self.reg = (self.reg + 1) & 0x0f
                 # TODO: Check for NACK!
             elif cmd == 'STOP':
-                d = '%02d.%02d.%02d %02d:%02d:%02d' % (self.days, self.months,
-                    self.years, self.hours, self.minutes, self.seconds)
-                self.put(self.ss_block, es, self.out_ann,
-                         [10, ['Read date/time: %s' % d, 'Read: %s' % d,
-                               'R: %s' % d]])
+                if self.is_date_complete():
+                    d = '%02d.%02d.%02d %02d:%02d:%02d' % (self.days, self.months,
+                        self.years, self.hours, self.minutes, self.seconds)
+                    self.put(self.ss_block, es, self.out_ann,
+                             [9, ['Read date/time: %s' % d, 'Read: %s' % d,
+                                  'R: %s' % d]])
                 self.state = 'IDLE'
             else:
                 pass # TODO?

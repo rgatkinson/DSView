@@ -112,6 +112,10 @@
         "text": "读取边沿"
     },
     {
+        "id": "dec_mdio_opt_suppressed_preamble",
+        "text": "接受没有前导码的帧"
+    },
+    {
         "id": "dec_microwire_chan_cs",
         "text": "片选"
     },
@@ -164,6 +168,18 @@
         "text": "传输方向"
     },
     {
+        "id": "dec_modbus_opt_scchannel",
+        "text": "服务器 -> 客户端通道"
+    },
+    {
+        "id": "dec_modbus_opt_cschannel",
+        "text": "客户端 -> 服务器通道"
+    },
+    {
+        "id": "dec_modbus_opt_framegap",
+        "text": "帧间隔（位）"
+    },
+    {
         "id": "dec_morse_chan_data",
         "text": "数据线"
     },
@@ -214,6 +230,18 @@
     {
         "id": "dec_onewire_link_opt_overdrive",
         "text": "以高速模式开始"
+    },
+    {
+        "id": "dec_onewire_link_opt_min_height_level_pulse_time",
+        "text": "最小高电平脉冲时间(us)"
+    },
+    {
+        "id": "dec_onewire_link_opt_min_overdrive_height_level_pulse_time",
+        "text": "高速模式最小高电平脉冲时间(us)"
+    },
+    {
+        "id": "dec_onewire_link_opt_data_order",
+        "text": "数据顺序"
     },
     {
         "id": "dec_ook_chan_data",

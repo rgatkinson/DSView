@@ -24,7 +24,6 @@
 #
 
 import sigrokdecode as srd
-import struct
 import zlib   # for crc32
 
 # BMC encoding with a 600kHz datarate
@@ -210,6 +209,9 @@ BIST_MODES = {
         5: 'Carrier 2',
         6: 'Carrier 3',
         7: 'Eye',
+        8: 'Test Data',
+        9: 'Shared Test Mode Entry',
+        10: 'Shared Test Mode Exit',
 }
 
 VDM_CMDS = {
@@ -248,7 +250,16 @@ EXT_CONTROL_MSG_TYPES = {
         4: 'EPR KeepAlive Ack'
 }
 
+# Extended messages that start with a vendor ID and a product ID
+EXT_VID_PID_TYPES = (1, 5, 7, 15)
+
+# Values of cap_mark for the kinds of PDOs, which tell how to read a request
+FIXED, BATTERY, VARIABLE, PPS, AVS = range(5)
+
 class SamplerateError(Exception):
+    pass
+
+class TruncatedError(Exception):
     pass
 
 class Decoder(srd.Decoder):
@@ -307,11 +318,11 @@ class Decoder(srd.Decoder):
         max_ma = (rdo & 0x3ff) * 0.01
 
         mark = self.cap_mark[pos]
-        if mark == 3:
-            op_v = ((rdo >> 9) & 0x7ff) * 0.02
+        if mark in (PPS, AVS):
+            op_v = ((rdo >> 9) & 0x7ff) * (0.025 if mark == AVS else 0.02)
             op_a = (rdo & 0xff) * 0.05
             t_settings = '%gV %gA' % (op_v, op_a)
-        elif mark == 2:
+        elif mark == BATTERY:
             op_w = ((rdo >> 10) & 0x3ff) * 0.25
             mp_w = (rdo & 0x3ff) * 0.25
             t_settings = '%gW (operating)' % op_w
@@ -334,7 +345,7 @@ class Decoder(srd.Decoder):
 
     def get_source_sink_cap(self, pdo, idx, source):
         t1 = (pdo >> 30) & 3
-        self.cap_mark[idx] = t1
+        mark = t1
 
         flags = {}
         if t1 == 0:
@@ -355,14 +366,20 @@ class Decoder(srd.Decoder):
                     (1 << 27): 'unconstrained',
                     (1 << 26): 'comm_cap',
                     (1 << 25): 'dual_role_data',
+                }
+                # Not flags, but the values of a field of two bits
+                fr_swap = {
                     (0b01 << 23): 'fr_swap default power',
                     (0b10 << 23): 'fr_swap 1.5 A',
                     (0b11 << 23): 'fr_swap 3.0 A',
                 }
+                current = pdo & (0b11 << 23)
+                if current:
+                    flags[current] = fr_swap[current]
             mv = ((pdo >> 10) & 0x3ff) * 0.05
             ma = ((pdo >>  0) & 0x3ff) * 0.01
             p = '%gV %gA (%gW)' % (mv, ma, mv*ma)
-            self.stored_pdos[idx] = '%s %gV' % (t_name, mv)
+            stored = '%s %gV' % (t_name, mv)
         elif t1 == 1:
             t_name = 'Battery'
             flags = {} # No flags defined for Battery PDO in PD 3.0 spec
@@ -370,7 +387,7 @@ class Decoder(srd.Decoder):
             maxv = ((pdo >> 20) & 0x3ff) * 0.05
             mw   = ((pdo >>  0) & 0x3ff) * 0.25
             p = '%g/%gV %gW' % (minv, maxv, mw)
-            self.stored_pdos[idx] = '%s %g/%gV' % (t_name, minv, maxv)
+            stored = '%s %g/%gV' % (t_name, minv, maxv)
         elif t1 == 2:
             t_name = 'Variable'
             flags = {} # No flags defined for Variable PDO in PD 3.0 spec
@@ -378,7 +395,7 @@ class Decoder(srd.Decoder):
             maxv = ((pdo >> 20) & 0x3ff) * 0.05
             ma   = ((pdo >>  0) & 0x3ff) * 0.01
             p = '%g/%gV %gA (%gW)' % (minv, maxv, ma, maxv*ma)
-            self.stored_pdos[idx] = '%s %g/%gV' % (t_name, minv, maxv)
+            stored = '%s %g/%gV' % (t_name, minv, maxv)
         elif t1 == 3:
             t2 = (pdo >> 28) & 3
             if t2 == 0:
@@ -392,11 +409,32 @@ class Decoder(srd.Decoder):
                 p = '%g/%gV %gA (%gW)' % (minv, maxv, ma, maxv*ma)
                 if (pdo >> 27) & 0x1:
                     p += ' [limited]'
-                self.stored_pdos[idx] = '%s %g/%gV' % (t_name, minv, maxv)
+                stored = '%s %g/%gV' % (t_name, minv, maxv)
+            elif t2 == 1:
+                t_name = 'EPR AVS'
+                mark = AVS
+                minv = ((pdo >> 8) & 0xff) * 0.1
+                maxv = ((pdo >> 17) & 0x1ff) * 0.1
+                p = '%g/%gV %gW' % (minv, maxv, pdo & 0xff)
+                stored = '%s %g/%gV' % (t_name, minv, maxv)
+            elif t2 == 2:
+                t_name = 'SPR AVS'
+                mark = AVS
+                # The second current is 0 if the supply ends at 15 V.
+                ma1 = ((pdo >> 10) & 0x3ff) * 0.01
+                ma2 = ((pdo >>  0) & 0x3ff) * 0.01
+                p = '9/15V %gA' % (ma1)
+                if ma2:
+                    p += ', 15/20V %gA' % (ma2)
+                stored = '%s 9/%dV' % (t_name, 20 if ma2 else 15)
             else:
                 t_name = 'Reserved APDO: '+bin(t2)
                 p = '[raw: %s]' % (bin(pdo))
-                self.stored_pdos[idx] = '%s %s' % (t_name, p)
+                stored = '%s %s' % (t_name, p)
+        # Requests refer to the list of the source.
+        if source:
+            self.cap_mark[idx] = mark
+            self.stored_pdos[idx] = stored
         t_flags = ''
         for f in sorted(flags.keys(), reverse = True):
             if pdo & f:
@@ -433,27 +471,32 @@ class Decoder(srd.Decoder):
         # TODO: Check all 0 bits are 0 / emit warnings.
         return 'mode %s' % (mode_name) if idx == 0 else 'invalid BRO'
 
-    def get_hex(self, idx, data):
-        txt = '%02x' % ((data >> 8)&0xFF)
-        txt += ' %02x' % ((data >> 0)&0xFF)
-        txt += ' %02x' % ((data >> 24)&0xFF)
-        txt += ' %02x' % ((data >> 16)&0xFF)
-        return txt
+    def get_hex(self, data, count):
+        # The bytes in the order in which they were sent, the low byte first
+        return ' '.join(['%02x' % ((data >> (8 * i)) & 0xFF) for i in range(count)])
 
-    def get_hex16(self, data):
-        txt = '%02x' % ((data >> 8)&0xFF)
-        txt += ' %02x' % ((data >> 0)&0xFF)
-        return txt
+    def get_ext_payload(self, t, idx, data, count):
+        first = idx == 0 and self.chunk_num == 0
+        if t == 16 and first:
+            return self.get_ext_control_type(idx, data)
+        if t in (17, 18): # PDOs; chunks can end in the middle of one
+            return '%0*x' % (2 * count, data)
+        if t in EXT_VID_PID_TYPES and first and count == 4:
+            return 'VID:%04x PID:%04x' % (data & 0xFFFF, (data >> 16) & 0xFFFF)
+        return self.get_hex(data, count)
 
     def get_epr_mode(self, idx, data):
-        txt = EPR_MODE_ACTION[data >> 24]
-        if data >> 24 == 4:
+        action = data >> 24
+        txt = EPR_MODE_ACTION.get(action, 'Unknown (0x%02x)' % (action))
+        if action == 4:
+            cause = (data >> 16) & 0xFF
             txt += '  '
-            txt += EPR_MODE_DATA[(data >> 16) & 0xFF]
+            txt += EPR_MODE_DATA.get(cause, 'Unknown (0x%02x)' % (cause))
         return txt
 
     def get_ext_control_type(self, idx, data):
-        txt = EXT_CONTROL_MSG_TYPES[data >> 16]
+        t = data & 0xFF
+        txt = EXT_CONTROL_MSG_TYPES.get(t, 'Unknown (0x%02x)' % (t))
         return txt
 
     def put_ext_head(self, s0, s1):
@@ -471,13 +514,8 @@ class Decoder(srd.Decoder):
         # Extended Message
         if t == 255:
             t = self.head_type()
-
-            if t == 16:
-                txt += self.get_ext_control_type(idx, self.data[idx])
-            elif s1 - s0 < 40:
-                txt += self.get_hex16(self.ext_data[idx] & 0xFFFF)
-            else:
-                txt += self.get_hex(idx, self.ext_data[idx])
+            # A byte has two symbols of 5 bits.
+            txt += self.get_ext_payload(t, idx, self.ext_data[idx], (s1 - s0) // 10)
 
         # Others
         elif t == 2:
@@ -491,10 +529,14 @@ class Decoder(srd.Decoder):
         elif t == 10:
             txt += self.get_epr_mode(idx, self.data[idx])
         elif t == 9:
+            # The second object is a copy of the PDO that the first one asks for.
+            pos = (self.data[0] >> 28) & 0x0F
             if idx == 0:
+                if len(self.data) > 1:
+                    self.get_source_sink_cap(self.data[1], pos, True)
                 txt += self.get_request(self.data[idx])
             else:
-                txt += self.get_source_sink_cap(self.data[idx], idx+1, True)
+                txt += self.get_source_sink_cap(self.data[idx], pos, True)
 
         self.putx(s0, s1, [11, [txt, txt]])
         self.text += ' - ' + txt
@@ -504,6 +546,11 @@ class Decoder(srd.Decoder):
         role = 'SRC' if self.head_power_role() else 'SNK'
         if self.head_data_role() != self.head_power_role():
             role += '/DFP' if self.head_data_role() else '/UFP'
+        if self.sop in ("SOP'", 'SOP"'):
+            # Bit 8 tells here who of the cable plug and the port has sent the
+            # message, bit 5 is reserved.
+            ann_type = 0
+            role = 'Cable' if self.head_power_role() else 'Port'
         t = self.head_type()
         
         if self.head_ext() == 1:
@@ -548,9 +595,7 @@ class Decoder(srd.Decoder):
         self.putx(0, -1, [8, [longm, shortm]])
 
     def compute_crc32(self):
-        bdata = struct.pack('<H'+'I'*len(self.data), self.head & 0xffff,
-                            *tuple([d & 0xffffffff for d in self.data]))
-        return zlib.crc32(bdata)
+        return zlib.crc32(self.raw)
 
     def rec_sym(self, i, sym):
         self.putx(i, i+5, [7, SYM_NAME[sym]])
@@ -563,23 +608,25 @@ class Decoder(srd.Decoder):
             self.rec_sym(i, sym)
         return sym
 
-    def get_short(self):
-        i = self.idx
-        # Check it's not a truncated packet.
-        if len(self.bits) - i <= 20:
-            self.putwarn('Truncated', '!')
-            return 0x0BAD
-        k = [self.get_sym(i), self.get_sym(i+5),
-             self.get_sym(i+10), self.get_sym(i+15)]
-        # TODO: Check bad symbols.
-        val = k[0] | (k[1] << 4) | (k[2] << 8) | (k[3] << 12)
-        self.idx += 20
+    def get_bytes(self, count):
+        # Returns the bytes as one number, the first one in the low bits.
+        val = 0
+        for shift in range(0, 8 * count, 8):
+            i = self.idx
+            # Check it's not a truncated packet.
+            if len(self.bits) - i <= 10:
+                raise TruncatedError()
+            # TODO: Check bad symbols.
+            val |= (self.get_sym(i) | (self.get_sym(i+5) << 4)) << shift
+            self.idx += 10
+        self.raw += (val & ((1 << (8 * count)) - 1)).to_bytes(count, 'little')
         return val
 
+    def get_short(self):
+        return self.get_bytes(2)
+
     def get_word(self):
-        lo = self.get_short()
-        hi = self.get_short()
-        return lo | (hi << 16)
+        return self.get_bytes(4)
 
     def find_corrupted_sop(self, k):
         # Start of packet are valid even if they have only 3 correct symbols
@@ -613,6 +660,7 @@ class Decoder(srd.Decoder):
                     return -1 # Cable reset
                 else:
                     self.putx(i, i+20, [2, [sym, 'S']])
+                    self.sop = sym
                 return i+20
         self.putx(0, len(self.bits), [1, ['Junk???', 'XXX']])
         self.text += 'Junk???'
@@ -633,6 +681,8 @@ class Decoder(srd.Decoder):
         self.bad = []
         self.half_one = False
         self.start_one = 0
+        self.sop = None
+        self.raw = b''
         self.stored_pdos = {}
         self.cap_mark = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
@@ -659,6 +709,7 @@ class Decoder(srd.Decoder):
         self.data = []
         self.ext_head = 0
         self.ext_data = []
+        self.raw = b'' # All bytes that were read, for the CRC
         self.idx = 0
         self.text = ''
 
@@ -675,6 +726,23 @@ class Decoder(srd.Decoder):
             self.putx(0, self.idx, [12, [self.text, '...']])
             return # No real packet: ABORT.
 
+        try:
+            self.decode_message()
+        except TruncatedError:
+            self.putwarn('Truncated', '!')
+
+        # Full text trace
+        if self.options['fulltext'] == 'yes':
+            self.putx(0, self.idx, [12, [self.text, '...']])
+
+        # Meta data for bitrate
+        ss, es = self.edges[0], self.edges[-1]
+        bitrate = self.samplerate*len(self.bits) / float(es - ss)
+        self.put(ss, es, self.out_bitrate, int(bitrate))
+        # Raw binary data (BMC decoded)
+        self.put(ss, es, self.out_binary, [0, bytes(self.bits)])
+
+    def decode_message(self):
         # Packet header
         self.head = self.get_short()
         self.putx(self.idx-20, self.idx, [3, ['H:%04X' % (self.head), 'HD']])
@@ -691,52 +759,42 @@ class Decoder(srd.Decoder):
 
             self.putx(self.idx-20, self.idx, [3, ['Ext H:%04X' % (self.ext_head), 'EXHD']])
             self.put_ext_head(self.idx-20, self.idx)
-            self.idx -= 20
 
-            # Save Data For Calculate CRC
-            for i in range(self.head_count()):
-                self.data.append(self.get_word())
-            self.idx -= (self.head_count()-1) * 40 + 20
-
-            # Extended Message
-            if self.chunk_num == 0:  # First Part of Extended Message Data
-                for i in range(self.head_count()):
-                    if i == self.head_count() - 1:
-                        data = self.get_short()
-                        self.ext_data.append(data)
-
-                        self.putx(self.idx-20, self.idx,[4, ['[%d]%04x' % (i, data), 'D%d' % (i)]])
-                        self.putpayload(self.idx-20, self.idx, i)
-                    else:
-                        data = self.get_word()
-                        self.ext_data.append(data)
-                        self.putx(self.idx-40, self.idx,[4, ['[%d]%08x' % (i, data), 'D%d' % (i)]])
-                        self.putpayload(self.idx-40, self.idx, i)
-
+            # Extended Message, read in pieces of these numbers of bytes
+            if self.head_count() == 0:
+                # In unchunked messages the number of objects is reserved (0).
+                # They are as long as the data size says, without padding.
+                size = 0 if self.chunked else self.data_size
+                pieces = [4] * (size // 4) + ([size % 4] if size % 4 else [])
+            elif self.chunk_num == 0:  # First Part of Extended Message Data
+                pieces = [4] * (self.head_count() - 1) + [2]
             else: # Second Part
-                for i in range(self.head_count()):
-                    if i == 0:
-                        data = self.get_short()
-                        self.ext_data.append(data)
+                pieces = [2] + [4] * (self.head_count() - 1)
 
-                        self.putx(self.idx-20, self.idx,[4, ['[%d]%04x' % (i, data), 'D%d' % (i)]])
-                        self.putpayload(self.idx-20, self.idx, i)
-                    else:
-                        data = self.get_word()
-                        self.ext_data.append(data)
-                        self.putx(self.idx-40, self.idx,[4, ['[%d]%08x' % (i, data), 'D%d' % (i)]])
-                        self.putpayload(self.idx-40, self.idx, i)
+            for i, count in enumerate(pieces):
+                data = self.get_bytes(count)
+                self.ext_data.append(data)
+                start = self.idx - 10 * count
+                self.putx(start, self.idx,[4, ['[%d]%0*x' % (i, 2 * count, data), 'D%d' % (i)]])
+                self.putpayload(start, self.idx, i)
 
         # Control Message or Data Message
         else:
+            start = self.idx
+            # An EPR_Request can only be explained with its second object.
+            explain_later = self.head_type() == 9
             for i in range(self.head_count()):
                 self.data.append(self.get_word())
                 self.putx(self.idx-40, self.idx,[4, ['[%d]%08x' % (i, self.data[i]), 'D%d' % (i)]])
-                self.putpayload(self.idx-40, self.idx, i)
+                if not explain_later:
+                    self.putpayload(self.idx-40, self.idx, i)
+            if explain_later:
+                for i in range(self.head_count()):
+                    self.putpayload(start + 40 * i, start + 40 * (i + 1), i)
 
         # CRC check 
-        self.crc = self.get_word()
         ccrc = self.compute_crc32()
+        self.crc = self.get_word()
         if self.crc != ccrc:
             self.putwarn('Bad CRC %08x != %08x' % (self.crc, ccrc), 'CRC!')
         self.putx(self.idx-40, self.idx, [5, ['CRC:%08x' % (self.crc), 'CRC']])
@@ -747,22 +805,14 @@ class Decoder(srd.Decoder):
             self.idx += 5
         else:
             self.putwarn('No EOP', 'EOP!')
-        # Full text trace
-        if self.options['fulltext'] == 'yes':
-            self.putx(0, self.idx, [12, [self.text, '...']])
-
-        # Meta data for bitrate
-        ss, es = self.edges[0], self.edges[-1]
-        bitrate = self.samplerate*len(self.bits) / float(es - ss)
-        self.put(es, ss, self.out_bitrate, int(bitrate))
-        # Raw binary data (BMC decoded)
-        self.put(es, ss, self.out_binary, [0, bytes(self.bits)])
 
     def decode(self):
         if not self.samplerate:
             raise SamplerateError('Cannot decode without samplerate.')
+        # A skip of 0 would never come to an end.
+        skip = max(1, int(self.samplerate/1e3))
         while True:
-            self.wait([{0: 'e'}, {1: 'e'}, {'skip': int(self.samplerate/1e3)}])
+            self.wait([{0: 'e'}, {1: 'e'}, {'skip': skip}])
 
             # First sample of the packet, just record the start date.
             if not self.startsample:

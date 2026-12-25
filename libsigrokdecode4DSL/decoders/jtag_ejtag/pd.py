@@ -311,6 +311,8 @@ class Decoder(srd.Decoder):
 
         bitstring = val[0]
         bit_sample_pos = val[1]
+        if len(bitstring) < 33:
+            return # handle_new_state() shows the error.
         fastdata_state = bitstring[32]
         data = bin2int(bitstring[0:32])
 
@@ -371,6 +373,10 @@ class Decoder(srd.Decoder):
         self.select_reg(code)
 
     def handle_new_state(self, new_state):
+        # No data follow if the scan has no SHIFT-DR state.
+        if new_state == 'CAPTURE-DR' and hasattr(self, 'last_data'):
+            del self.last_data
+
         if new_state != 'UPDATE-DR' or not hasattr(self, 'last_data'):
             return
 
@@ -381,6 +387,10 @@ class Decoder(srd.Decoder):
         ann_index = Ann.REGISTER + self.state
         display_data = [ann_index, [reg_name]]
         self.put_at(self.last_data['in']['ss'], self.last_data['in']['es'], display_data)
+
+        if self.state == State.FASTDATA and len(self.last_data['in']['data'][0]) < 33:
+            error_display = [Ann.REGISTER, ['Error: length < 33']]
+            self.put_at(self.last_data['in']['ss'], self.last_data['in']['es'], error_display)
 
         if self.state == State.CONTROL:
             control_bit_positions = self.last_data['in']['data'][1]

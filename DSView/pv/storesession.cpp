@@ -78,12 +78,17 @@ StoreSession::StoreSession(SigSession *session) :
     _sessionDataGetter = NULL;
     _start_index = 0;
     _end_index = 0;
+    _store_start = 0;
+    _store_end = 0;
+    _export_dev = NULL;
     _is_busy = false;
+    _is_saved = false;
 }
 
 StoreSession::~StoreSession()
 {
 	wait();
+    sr_output_dev_free(_export_dev);
 }
 
 SigSession* StoreSession::session()
@@ -114,6 +119,57 @@ void StoreSession::wait()
 void StoreSession::cancel()
 { 
     _canceled = true; 
+}
+
+// Sets the samples to store: all of them, or those between the chosen cursors, extended to whole
+// groups of `align` samples. Returns false if there are none.
+bool StoreSession::set_store_range(data::LogicSnapshot *logic_snapshot, int align)
+{
+    const uint64_t count = logic_snapshot->get_ring_sample_count();
+
+    _store_start = _start_index;
+    _store_end = (_end_index > 0 && _end_index < count) ? _end_index : count;
+
+    if (_store_start >= _store_end)
+        return false;
+
+    _store_start -= _store_start % align;
+    _store_end += (align - _store_end % align) % align;
+    return true;
+}
+
+// Sets the channels to export: those that are on and were captured. The output module gets
+// copies of them, with the values that belong to the data. Returns false if there are none.
+bool StoreSession::set_export_channels(data::Snapshot *snapshot, int channel_type)
+{
+    data::AnalogSnapshot *analog_snapshot = dynamic_cast<data::AnalogSnapshot*>(snapshot);
+
+    _export_channels.clear();
+    sr_output_dev_free(_export_dev);
+    _export_dev = sr_output_dev_new(_session->get_device()->inst());
+
+    for (GSList *l = _session->get_device()->get_channels(); l && _export_dev; l = l->next) {
+        const sr_channel *const probe = (const sr_channel*)l->data;
+
+        if (probe->type != channel_type || !probe->enabled || !snapshot->has_data(probe->index))
+            continue;
+
+        // The data of a channel that was off are in there too, but mean nothing.
+        if (analog_snapshot != NULL && !analog_snapshot->has_enabled_channel(probe->index))
+            continue;
+
+        sr_channel *const copy = sr_output_dev_channel_add(_export_dev, probe);
+        if (copy == NULL)
+            return false;
+
+        copy->vdiv = snapshot->get_capture_vdiv(probe);
+        if (analog_snapshot != NULL)
+            analog_snapshot->get_value_map(probe, copy->map_min, copy->map_max);
+
+        _export_channels.push_back(probe->index);
+    }
+
+    return !_export_channels.empty();
 }
 
 QList<QString> StoreSession::getSuportedExportFormats(){
@@ -167,6 +223,19 @@ bool StoreSession::save_start()
         return false;
     }
 
+    // A file's blocks hold the samples in groups of 64.
+    data::LogicSnapshot *logic_snapshot = dynamic_cast<data::LogicSnapshot*>(snapshot);
+    if (logic_snapshot != NULL && !set_store_range(logic_snapshot, 64)) {
+        _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_DATA_RANGE_HAVE_NO_DATA), "No data in the data range");
+        return false;
+    }
+
+    // Other channels may be on now than in the capture.
+    if (logic_snapshot != NULL && !set_export_channels(snapshot, SR_CHANNEL_LOGIC)) {
+        _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_SAVESTART_ERROR2), "No data to save.");
+        return false;
+    }
+
     std::string meta_data;
     std::string decoder_data;
     std::string session_data;
@@ -177,17 +246,14 @@ bool StoreSession::save_start()
 
     if (meta_data.empty()) {
         _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_SAVESTART_ERROR4), "Generate temp file data failed.");
-        QFile::remove(_file_name);
         return false;
     }
     if (decoder_data.empty()){
         _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_SAVESTART_ERROR5), "Generate decoder file data failed.");
-        QFile::remove(_file_name);
         return false;
     }
     if (session_data.empty()){
         _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_SAVESTART_ERROR6), "Generate session file data failed.");
-        QFile::remove(_file_name);
         return false;
     }
    
@@ -201,21 +267,44 @@ bool StoreSession::save_start()
         )
         {
             _has_error = true;
-            _error = m_zipDoc.GetError();
+            _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_SAVEPROC_ERROR2),
+                        "Failed to create zip file. Please check write permission of this path.");
+            end_save_file();
         }
         else
         {
             if (_thread.joinable()) _thread.join();
+            _is_busy = true;
             _thread = std::thread(&StoreSession::save_proc, this, snapshot);
-            return !_has_error;
+            return true;
         }
     }
     else{
+         // If there is a file of this name, it is not ours, so leave it alone.
          _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_SAVESTART_ERROR7), "Generate zip file failed.");
     }
 
-    QFile::remove(_file_name);
     return false;
+}
+
+// Completes the file, or removes it if data are missing: it could look like a good one.
+void StoreSession::end_save_file()
+{
+    if (!_canceled && !_has_error) {
+        if (m_zipDoc.Close()) {
+            _is_saved = true;
+        }
+        else {
+            _has_error = true;
+            _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_SAVEPROC_ERROR2),
+                        "Failed to create zip file. Please check write permission of this path.");
+        }
+    }
+
+    m_zipDoc.Release(); // Windows does not remove open files.
+
+    if (!_is_saved)
+        QFile::remove(_file_name);
 }
 
 void StoreSession::save_logic(pv::data::LogicSnapshot *logic_snapshot)
@@ -228,52 +317,13 @@ void StoreSession::save_logic(pv::data::LogicSnapshot *logic_snapshot)
             to_save_probes++;
     }
 
-    _unit_count = logic_snapshot->get_ring_sample_count() / 8 * to_save_probes;
-    int block_count = logic_snapshot->get_block_num();
+    _unit_count = (_store_end - _store_start) / 8 * to_save_probes;
 
-    uint64_t start_index = _start_index;
-    uint64_t end_index = _end_index;
     uint64_t start_offset = 0;
     uint64_t end_offset = 0;
-    int start_block = 0;
-    int end_block = 0;
-
-    if (start_index > logic_snapshot->get_ring_sample_count()){
-        dsv_err("ERROR:the start curosr is invalid!");
-        _units_stored = -1;
-        progress_updated();
-        return;
-    }
-    if (end_index > logic_snapshot->get_ring_sample_count()){
-        end_index = 0;
-    }
-
-    if (start_index > 0){
-        start_index -= start_index % 64;         
-        start_block = logic_snapshot->get_block_index_with_sample(start_index, &start_offset);
-    }
-    if (end_index > 0){
-        if (end_index % 64 != 0){
-            end_index += (64 - end_index % 64);
-        }        
-
-        if (end_index > logic_snapshot->get_ring_sample_count()){
-            end_index = 0;
-        }
-        else{
-            end_block = logic_snapshot->get_block_index_with_sample(end_index, &end_offset);
-        }
-    }
-
-    if (start_index > 0 && end_index > 0){
-        _unit_count = (end_index - start_index) / 8 * to_save_probes;
-    }
-    else if (start_index > 0){
-        _unit_count = (logic_snapshot->get_ring_sample_count() - start_index) / 8 * to_save_probes;
-    }
-    else if (end_index > 0){
-        _unit_count = end_index / 8 * to_save_probes;
-    }
+    const int start_block = logic_snapshot->get_block_index_with_sample(_store_start, &start_offset);
+    const int end_block = logic_snapshot->get_block_index_with_sample(_store_end - 1, &end_offset);
+    end_offset++; // Behind the last sample.
 
     for(auto s : _session->get_signals()) 
     { 
@@ -287,21 +337,14 @@ void StoreSession::save_logic(pv::data::LogicSnapshot *logic_snapshot)
             continue;
         }
 
-        for (int i = 0; !_canceled && i < block_count; i++) 
+        for (int i = start_block; !_canceled && i <= end_block; i++)
         {
-            if (i < start_block){
-                continue;
-            }
-            if (i > end_block && end_block > 0){
-                break;
-            }
-
             bool flag = false;
             uint8_t *block_buf = logic_snapshot->get_block_buf(i, ch_index, flag);
             uint64_t block_size = logic_snapshot->get_block_size(i);
             bool need_malloc = (block_buf == NULL);
 
-            if (i == end_block && end_offset / 8 < block_size && end_offset > 0){
+            if (i == end_block){
                 block_size = end_offset / 8;
             }
 
@@ -316,8 +359,9 @@ void StoreSession::save_logic(pv::data::LogicSnapshot *logic_snapshot)
                 block_buf = (uint8_t *)malloc(block_size);
                 if (block_buf == NULL) {
                     _has_error = true;
-                    _error = L_S(STR_PAGE_DLG, S_ID(IDS_MSG_STORESESS_SAVEPROC_ERROR1), 
+                    _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_SAVEPROC_ERROR1),
                                 "Failed to create zip file. Malloc error.");
+                    return;
                 }
                 else {
                     memset(block_buf, flag ? 0xff : 0x0, block_size);
@@ -330,13 +374,8 @@ void StoreSession::save_logic(pv::data::LogicSnapshot *logic_snapshot)
             if (ret != SR_OK) {
                 if (!_has_error) {
                     _has_error = true;
-                    _error = L_S(STR_PAGE_DLG, S_ID(IDS_MSG_STORESESS_SAVEPROC_ERROR2), 
+                    _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_SAVEPROC_ERROR2),
                                 "Failed to create zip file. Please check write permission of this path.");
-                }
-                progress_updated();
-
-                if (_has_error){
-                    QFile::remove(_file_name);
                 }
                 if (need_malloc){
                     free(block_buf);
@@ -346,9 +385,7 @@ void StoreSession::save_logic(pv::data::LogicSnapshot *logic_snapshot)
             }
             _units_stored += block_size;
 
-            if (_units_stored > _unit_count 
-                    && start_index == 0
-                    && end_index == 0){
+            if (_units_stored > _unit_count){
                 dsv_err("Read block data error!");
                 assert(false);
             }
@@ -359,21 +396,6 @@ void StoreSession::save_logic(pv::data::LogicSnapshot *logic_snapshot)
             progress_updated();
         }        
     }
-
-    progress_updated();
-
-    if (_canceled || block_count == 0){
-        QFile::remove(_file_name);
-    }
-    else {
-        bool bret = m_zipDoc.Close();
-        m_zipDoc.Release();
-
-        if (!bret){
-            _has_error = true;
-            _error = m_zipDoc.GetError();
-        }
-    } 
 }
 
 void StoreSession::save_analog(pv::data::AnalogSnapshot *analog_snapshot)
@@ -410,8 +432,9 @@ void StoreSession::save_analog(pv::data::AnalogSnapshot *analog_snapshot)
                 uint8_t *tmp = (uint8_t *)malloc(size);
                 if (tmp == NULL) {
                     _has_error = true;
-                    _error = L_S(STR_PAGE_DLG, S_ID(IDS_MSG_STORESESS_SAVEPROC_ERROR1), 
+                    _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_SAVEPROC_ERROR1),
                                 "Failed to create zip file. Malloc error.");
+                    return;
                 } else {
                     memcpy(tmp, buf, buf_end-buf);
                     memcpy(tmp+(buf_end-buf), buf_start, buf+size-buf_end);
@@ -434,33 +457,15 @@ void StoreSession::save_analog(pv::data::AnalogSnapshot *analog_snapshot)
             if (ret != SR_OK) {
                 if (!_has_error) {
                     _has_error = true;
-                    _error = L_S(STR_PAGE_DLG, S_ID(IDS_MSG_STORESESS_SAVEPROC_ERROR2), 
+                    _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_SAVEPROC_ERROR2),
                             "Failed to create zip file. Please check write permission of this path.");
                 }
-                progress_updated();
-                if (_has_error)
-                    QFile::remove(_file_name);
                 return;
             }
             _units_stored += size;
             progress_updated();
         }
     }
-
-    progress_updated();
-
-    if (_canceled || num == 0){
-        QFile::remove(_file_name);
-    }
-    else {
-        bool bret = m_zipDoc.Close();
-        m_zipDoc.Release();
-
-        if (!bret){
-            _has_error = true;
-            _error = m_zipDoc.GetError();
-        }
-    } 
 }
 
 void StoreSession::save_dso(pv::data::DsoSnapshot *dso_snapshot)
@@ -491,32 +496,14 @@ void StoreSession::save_dso(pv::data::DsoSnapshot *dso_snapshot)
             if (ret != SR_OK) {
                 if (!_has_error) {
                     _has_error = true;
-                    _error = L_S(STR_PAGE_DLG, S_ID(IDS_MSG_STORESESS_SAVEPROC_ERROR2), 
+                    _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_SAVEPROC_ERROR2),
                             "Failed to create zip file. Please check write permission of this path.");
                 }
-                progress_updated();
-                if (_has_error)
-                    QFile::remove(_file_name);
                 return;
             }
 
             _units_stored += size;
             progress_updated();
-        }
-    }
-
-    progress_updated();
-
-    if (_canceled || size == 0 || ch_num == 0){
-        QFile::remove(_file_name);
-    }
-    else {
-        bool bret = m_zipDoc.Close();
-        m_zipDoc.Release();
-
-        if (!bret){
-            _has_error = true;
-            _error = m_zipDoc.GetError();
         }
     }
 }
@@ -529,8 +516,6 @@ void StoreSession::save_proc(data::Snapshot *snapshot)
     data::AnalogSnapshot *analog_snapshot = NULL;
     data::DsoSnapshot *dso_snapshot = NULL;
 
-    _is_busy = true;
-
     dsv_info("save task start.");
 
     if ((logic_snapshot = dynamic_cast<data::LogicSnapshot*>(snapshot))) {
@@ -542,11 +527,26 @@ void StoreSession::save_proc(data::Snapshot *snapshot)
     else if ((dso_snapshot = dynamic_cast<data::DsoSnapshot*>(snapshot))) {
         save_dso(dso_snapshot);
     }
+
+    end_save_file();
+    progress_updated();
  
     dsv_info("save task end.");
 
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     _is_busy = false;   
+}
+
+// A text of a channel, for the header of a recording. There, a line break would end the entry.
+static std::string header_text(const char *text)
+{
+    std::string line(text);
+
+    for (char &c : line) {
+        if (c == '\n' || c == '\r')
+            c = ' ';
+    }
+    return line;
 }
 
 bool StoreSession::meta_gen(data::Snapshot *snapshot, std::string &str)
@@ -569,16 +569,29 @@ bool StoreSession::meta_gen(data::Snapshot *snapshot, std::string &str)
         sprintf(meta, "device mode = %d\n", mode); str += meta;
     }
  
+    data::LogicSnapshot *logic_snapshot = dynamic_cast<data::LogicSnapshot*>(snapshot);
+    uint64_t sample_count = snapshot->get_sample_count();
+    uint64_t trigger_pos = _session->get_trigger_pos();
+
+    if (logic_snapshot != NULL) {
+        sample_count = _store_end - _store_start;
+
+        // 0 says that there was no trigger.
+        if (trigger_pos >= _store_start && trigger_pos < _store_end)
+            trigger_pos -= _store_start;
+        else
+            trigger_pos = 0;
+    }
+
     sprintf(meta, "capturefile = data\n"); str += meta;
-    sprintf(meta, "total samples = %" PRIu64 "\n", snapshot->get_sample_count()); str += meta;
+    sprintf(meta, "total samples = %" PRIu64 "\n", sample_count); str += meta;
 
     if (mode != LOGIC) {
         sprintf(meta, "total probes = %d\n", snapshot->get_channel_num()); str += meta;
         sprintf(meta, "total blocks = %d\n", snapshot->get_block_num()); str += meta;
     }
 
-    data::LogicSnapshot *logic_snapshot = NULL;
-    if ((logic_snapshot = dynamic_cast<data::LogicSnapshot*>(snapshot))) {
+    if (logic_snapshot != NULL) {
         uint16_t to_save_probes = 0;
         for (l = _session->get_device()->get_channels(); l; l = l->next) {
             probe = (struct sr_channel *)l->data;
@@ -586,32 +599,9 @@ bool StoreSession::meta_gen(data::Snapshot *snapshot, std::string &str)
                 to_save_probes++;
         }
 
-        int block_count = logic_snapshot->get_block_num();
-
-        uint64_t start_index = _start_index;
-        uint64_t end_index = _end_index;
-        int start_block = 0;
-        int end_block = 0;
-
-        if (end_index > logic_snapshot->get_ring_sample_count()){
-            end_index = 0;
-        }
-        if (start_index > 0){
-            start_block = logic_snapshot->get_block_index_with_sample(start_index, NULL);
-        }
-        if (end_index > 0){
-            end_block = logic_snapshot->get_block_index_with_sample(end_index, NULL);
-        }
-
-        if (start_index > 0 && end_index > 0){
-            block_count = end_block - start_block + 1;
-        }
-        else if (start_index > 0){
-            block_count = block_count - start_block;
-        }
-        else if (end_index > 0){
-            block_count = end_block + 1;
-        }
+        const int start_block = logic_snapshot->get_block_index_with_sample(_store_start, NULL);
+        const int end_block = logic_snapshot->get_block_index_with_sample(_store_end - 1, NULL);
+        const int block_count = end_block - start_block + 1;
 
         sprintf(meta, "total probes = %d\n", to_save_probes); str += meta;
         sprintf(meta, "total blocks = %d\n", block_count); str += meta;
@@ -669,7 +659,7 @@ bool StoreSession::meta_gen(data::Snapshot *snapshot, std::string &str)
             sprintf(meta, "ref max = %d\n", tmp_u32); str += meta;
         }
     }
-    sprintf(meta, "trigger pos = %" PRIu64 "\n", _session->get_trigger_pos()); str += meta;
+    sprintf(meta, "trigger pos = %" PRIu64 "\n", trigger_pos); str += meta;
 
     probecnt = 0; 
 
@@ -685,14 +675,13 @@ bool StoreSession::meta_gen(data::Snapshot *snapshot, std::string &str)
 
         if (probe->name)
         {
+            // The texts of a channel can have any length.
             int sigdex = (mode == LOGIC) ? probe->index : probecnt;
-            sprintf(meta, "probe%d = %s\n", sigdex, probe->name);
-            str += meta;
+            str += "probe" + std::to_string(sigdex) + " = " + header_text(probe->name) + "\n";
         }
 
         if (probe->trigger){
-            sprintf(meta, " trigger%d = %s\n", probecnt, probe->trigger); 
-            str += meta;
+            str += " trigger" + std::to_string(probecnt) + " = " + header_text(probe->trigger) + "\n";
         }
 
         if (mode == DSO)
@@ -701,7 +690,7 @@ bool StoreSession::meta_gen(data::Snapshot *snapshot, std::string &str)
             str += meta;
             sprintf(meta, " coupling%d = %d\n", probecnt, probe->coupling);
             str += meta;
-            sprintf(meta, " vDiv%d = %" PRIu64 "\n", probecnt, probe->vdiv);
+            sprintf(meta, " vDiv%d = %" PRIu64 "\n", probecnt, snapshot->get_capture_vdiv(probe));
             str += meta;
             sprintf(meta, " vFactor%d = %" PRIu64 "\n", probecnt, probe->vfactor);
             str += meta;
@@ -780,20 +769,31 @@ bool StoreSession::meta_gen(data::Snapshot *snapshot, std::string &str)
         }
         else if (mode == ANALOG)
         {
-            sprintf(meta, " enable%d = %d\n", probecnt, probe->enabled);
+            data::AnalogSnapshot *analog_snapshot = dynamic_cast<data::AnalogSnapshot*>(snapshot);
+            double map_min = probe->map_min;
+            double map_max = probe->map_max;
+            bool enabled = probe->enabled;
+
+            if (analog_snapshot != NULL) {
+                analog_snapshot->get_value_map(probe, map_min, map_max);
+
+                // The data of a channel that was off are in there too, but mean nothing.
+                if (!analog_snapshot->has_enabled_channel(probe->index))
+                    enabled = false;
+            }
+
+            sprintf(meta, " enable%d = %d\n", probecnt, enabled);
             str += meta;
             sprintf(meta, " coupling%d = %d\n", probecnt, probe->coupling);
             str += meta;
-            sprintf(meta, " vDiv%d = %" PRIu64 "\n", probecnt, probe->vdiv);
+            sprintf(meta, " vDiv%d = %" PRIu64 "\n", probecnt, snapshot->get_capture_vdiv(probe));
             str += meta;
             sprintf(meta, " vOffset%d = %d\n", probecnt, probe->hw_offset);
             str += meta;
-            sprintf(meta, " mapUnit%d = %s\n", probecnt, probe->map_unit);
-            str += meta;
-            sprintf(meta, " mapMax%d = %lf\n", probecnt, probe->map_max);
-            str += meta;
-            sprintf(meta, " mapMin%d = %lf\n", probecnt, probe->map_min);
-            str += meta;
+            // With a decimal point in every language.
+            str += " mapUnit" + std::to_string(probecnt) + " = " + header_text(probe->map_unit ? probe->map_unit : "") + "\n";
+            str += " mapMax" + std::to_string(probecnt) + " = " + QString::number(map_max, 'f').toStdString() + "\n";
+            str += " mapMin" + std::to_string(probecnt) + " = " + QString::number(map_min, 'f').toStdString() + "\n";
         }
         probecnt++;
     } 
@@ -811,11 +811,11 @@ bool StoreSession::export_start()
     }
 
     if (type_set.size() > 1) {
-        _error = L_S(STR_PAGE_DLG, S_ID(IDS_MSG_STORESESS_EXPORTSTART_ERROR1), 
+        _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_EXPORTSTART_ERROR1),
                 "DSView does not currently support\nfile export for multiple data types.");
         return false;
     } else if (type_set.size() == 0) {
-        _error = L_S(STR_PAGE_DLG, S_ID(IDS_MSG_STORESESS_EXPORTSTART_ERROR2), "No data to save.");
+        _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_EXPORTSTART_ERROR2), "No data to save.");
         return false;
     }
 
@@ -823,12 +823,24 @@ bool StoreSession::export_start()
     assert(snapshot);
     // Check we have data
     if (snapshot->empty()) {
-        _error = L_S(STR_PAGE_DLG, S_ID(IDS_MSG_STORESESS_EXPORTSTART_ERROR2), "No data to save.");
+        _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_EXPORTSTART_ERROR2), "No data to save.");
+        return false;
+    }
+
+    data::LogicSnapshot *logic_snapshot = dynamic_cast<data::LogicSnapshot*>(snapshot);
+    if (logic_snapshot != NULL && !set_store_range(logic_snapshot, 1)) {
+        _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_DATA_RANGE_HAVE_NO_DATA), "No data in the data range");
+        return false;
+    }
+
+    // Other channels may be on now than in the capture.
+    if (!set_export_channels(snapshot, *type_set.begin())) {
+        _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_EXPORTSTART_ERROR2), "No data to save.");
         return false;
     }
 
     if (_file_name == ""){
-        _error = L_S(STR_PAGE_DLG, S_ID(IDS_MSG_STORESESS_EXPORTSTART_ERROR3), "No set file name.");
+        _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_EXPORTSTART_ERROR3), "No set file name.");
         return false;
     }
 
@@ -847,23 +859,21 @@ bool StoreSession::export_start()
 
     if (_outModule == NULL)
     {
-        _error = L_S(STR_PAGE_DLG, S_ID(IDS_MSG_STORESESS_EXPORTSTART_ERROR4), "Invalid export format.");
+        _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_EXPORTSTART_ERROR4), "Invalid export format.");
     }
     else
     {
         if (_thread.joinable()) _thread.join();
+        _is_busy = true;
         _thread = std::thread(&StoreSession::export_proc, this, snapshot);
-        return !_has_error;
+        return true;
     }
 
-    _error.clear();
     return false;
 }
 
 void StoreSession::export_proc(data::Snapshot *snapshot)
 {
-    _is_busy = true;
-
     dsv_info("export task start.");
 
     export_exec(snapshot);
@@ -895,7 +905,14 @@ void StoreSession::export_exec(data::Snapshot *snapshot)
         channel_type = SR_CHANNEL_ANALOG;
     } else {
         _has_error = true;
-        _error = L_S(STR_PAGE_DLG, S_ID(IDS_MSG_STORESESS_EXPORTPROC_ERROR1), "data type don't support.");
+        _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_EXPORTPROC_ERROR1), "data type don't support.");
+        return;
+    }
+
+    QFile file(_file_name);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        _has_error = true;
+        _error = QString(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_OPEN_FILE_ERROR), "Open file error!")) + "\n" + file.errorString();
         return;
     }
 
@@ -907,32 +924,32 @@ void StoreSession::export_exec(data::Snapshot *snapshot)
 
     struct sr_output output;
     output.module = (sr_output_module*) _outModule;
-    output.sdi = _session->get_device()->inst();
+    output.sdi = _export_dev;
+    output.device_channel_num = g_slist_length(_session->get_device()->get_channels());
     output.param = NULL;
+    output.priv = NULL;
     output.start_sample_index = 0;
 
     if (channel_type == SR_CHANNEL_LOGIC){
-        output.start_sample_index = _start_index;
+        output.start_sample_index = _store_start;
     }
 
     if(_outModule->init){
        if(_outModule->init(&output, params) != SR_OK){
         dsv_err("Failed to init export module.");
-        return;
+        _has_error = true;
+        _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_EXPORTPROC_ERROR2), "buffer malloc failed.");
        }
     }
   
     QString dateTimeString = Formatting::DateTimeToString(_session->get_session_time(), TimeStrigFormatType::TIME_STR_FORMAT_ALL);
-    strcpy(output.time_string, dateTimeString.toStdString().c_str());
+    g_strlcpy(output.time_string, dateTimeString.toStdString().c_str(), sizeof(output.time_string));
     
-    QFile file(_file_name);
-    file.open(QIODevice::WriteOnly | QIODevice::Text);
     QTextStream out(&file); 
     encoding::set_utf8(out);
     //out.setGenerateByteOrderMark(true);  // UTF-8 without BOM
 
     // Meta
-    GString *data_out;
     struct sr_datafeed_packet p;
     struct sr_datafeed_meta meta;
     struct sr_config *src;
@@ -943,7 +960,7 @@ void StoreSession::export_exec(data::Snapshot *snapshot)
     meta.config = g_slist_append(NULL, src);
 
     src = _session->get_device()->new_config(SR_CONF_LIMIT_SAMPLES,
-                g_variant_new_uint64(snapshot->get_sample_count()));
+                g_variant_new_uint64(channel_type == SR_CHANNEL_LOGIC ? _store_end - _store_start : snapshot->get_sample_count()));
 
     meta.config = g_slist_append(meta.config, src);
 
@@ -977,12 +994,10 @@ void StoreSession::export_exec(data::Snapshot *snapshot)
     p.status = SR_PKT_OK;
     p.payload = &meta;
     p.bExportOriginalData = 0;
-    _outModule->receive(&output, &p, &data_out);
 
-    if(data_out){
-        out << QString::fromUtf8((char*) data_out->str);
-        g_string_free(data_out,TRUE);
-    }
+    if (!_has_error)
+        export_packet(&output, &p, out);
+
     for (GSList *l = meta.config; l; l = l->next) {
         src = (struct sr_config *)l->data;
         _session->get_device()->free_config(src);
@@ -990,98 +1005,46 @@ void StoreSession::export_exec(data::Snapshot *snapshot)
     g_slist_free(meta.config);
 
     if (channel_type == SR_CHANNEL_LOGIC) {
-        _unit_count = logic_snapshot->get_ring_sample_count();
-        int blk_num = logic_snapshot->get_block_num();       
+        _unit_count = _store_end - _store_start;
         std::vector<uint8_t *> buf_vec;
         std::vector<bool> buf_sample;
 
-        uint64_t start_index = _start_index;
-        uint64_t end_index = _end_index;
-        int start_block = 0;
-        int end_block = 0;
         uint64_t start_offset = 0;
         uint64_t end_offset = 0;
+        const int start_block = logic_snapshot->get_block_index_with_sample(_store_start, &start_offset);
+        const int end_block = logic_snapshot->get_block_index_with_sample(_store_end - 1, &end_offset);
+        end_offset++; // Behind the last sample.
 
-        if (start_index > logic_snapshot->get_ring_sample_count()){
-            dsv_err("ERROR:the start curosr is invalid!");
-            _units_stored = -1;
-            progress_updated();
-            return;
-        }
-        if (end_index > logic_snapshot->get_ring_sample_count()){
-            end_index = 0;
-        }
-
-        if (start_index > 0){
-            start_block = logic_snapshot->get_block_index_with_sample(start_index, &start_offset);
-        }
-        if (end_index > 0){
-            end_block = logic_snapshot->get_block_index_with_sample(end_index, &end_offset);
-        }
-
-        if (start_index > 0 && end_index > 0){
-            _unit_count = (end_index - start_index);
-        }
-        else if (start_index > 0){
-            _unit_count = (logic_snapshot->get_ring_sample_count() - start_index);
-        }
-        else if (end_index > 0){
-            _unit_count = end_index;
-        }
-
-        for (int blk = 0; !_canceled  &&  blk < blk_num; blk++) {           
+        for (int blk = start_block; !_canceled && !_has_error && blk <= end_block; blk++) {
             buf_vec.clear();
             buf_sample.clear();
 
-            if (blk < start_block)
-                continue;
-            if (blk > end_block && end_block > 0)
-                break;
-
-            uint64_t block_size = logic_snapshot->get_block_size(blk);
-
-            if (blk == end_block && end_offset / 8 < block_size && end_offset > 0){
-                block_size = end_offset / 8;
-            }
-            if (blk == start_block && start_offset > 0){
-                block_size -= start_offset / 8;
-            }
+            // The samples of this block, by their offsets in it.
+            const uint64_t blk_start = (blk == start_block) ? start_offset : 0;
+            const uint64_t blk_end = (blk == end_block) ? end_offset : logic_snapshot->get_block_size(blk) * 8;
  
-            for(auto s : _session->get_signals()) {
-                int ch_type = s->get_type();
-                if (ch_type == SR_CHANNEL_LOGIC) {
-                    int ch_index = s->get_index();
+            for(int ch_index : _export_channels) {
+                bool flag = false;
+                uint8_t *block_buf = logic_snapshot->get_block_buf(blk, ch_index, flag);
 
-                    if (!logic_snapshot->has_data(ch_index)){
-                        continue;
-                    }
-
-                    bool flag = false;
-                    uint8_t *block_buf = logic_snapshot->get_block_buf(blk, ch_index, flag);
-
-                    if (start_block == blk && start_offset > 0 && block_buf != NULL){
-                        block_buf += start_offset / 8;
-                    }
-
-                    buf_vec.push_back(block_buf);
-                    buf_sample.push_back(flag);
-                }
+                buf_vec.push_back(block_buf);
+                buf_sample.push_back(flag);
             }
 
             const uint16_t unitsize = ceil(buf_vec.size() / 8.0);
             unsigned int usize = 8192;
             unsigned int size = usize;
-            const uint64_t buf_sample_num = block_size * 8;            
+            const uint64_t buf_sample_num = blk_end - blk_start;
             struct sr_datafeed_logic lp;
 
             uint8_t *xbuf = (uint8_t *)malloc(size * unitsize);
             if (xbuf == NULL) {
                 _has_error = true;
-                _error = L_S(STR_PAGE_DLG, S_ID(IDS_MSG_STORESESS_EXPORTPROC_ERROR2), "xbuffer malloc failed.");
-                return;
+                _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_EXPORTPROC_ERROR2), "xbuffer malloc failed.");
+                break;
             }
 
-            for(uint64_t i = 0; !_canceled && i < buf_sample_num; i+=usize){
+            for(uint64_t i = 0; !_canceled && !_has_error && i < buf_sample_num; i+=usize){
                 if(buf_sample_num - i < usize){
                     size = buf_sample_num - i;
                 }
@@ -1089,10 +1052,12 @@ void StoreSession::export_exec(data::Snapshot *snapshot)
                 memset(xbuf, 0, size * unitsize);
 
                 for (uint64_t j = 0; j < size; j++) {
+                    const uint64_t pos = blk_start + i + j;
+
                     for (unsigned int k = 0; k < buf_vec.size(); k++) {
                         if (buf_vec[k] == NULL && buf_sample[k])
                             xbuf[j*unitsize+k/8] +=  1 << k%8;
-                        else if (buf_vec[k] && (buf_vec[k][(i+j)/8] & (1 << j%8)))
+                        else if (buf_vec[k] && (buf_vec[k][pos/8] & (1 << pos%8)))
                             xbuf[j*unitsize+k/8] +=  1 << k%8;
                     }
                 }
@@ -1104,12 +1069,7 @@ void StoreSession::export_exec(data::Snapshot *snapshot)
                 p.status = SR_PKT_OK;
                 p.payload = &lp;
                 p.bExportOriginalData = origin_flag;
-                _outModule->receive(&output, &p, &data_out);
-
-                if(data_out){
-                    out << QString::fromUtf8((char*) data_out->str);
-                    g_string_free(data_out,TRUE);
-                }
+                export_packet(&output, &p, out);
 
                 _units_stored += size;              
                 progress_updated();
@@ -1127,31 +1087,26 @@ void StoreSession::export_exec(data::Snapshot *snapshot)
         unsigned int size = usize;
         struct sr_datafeed_dso dp; 
 
-        uint8_t *ch_data_buffer = (uint8_t*)malloc(usize * dso_snapshot->get_channel_num() + 1);
+        int ch_num = _export_channels.size();
+
+        uint8_t *ch_data_buffer = (uint8_t*)malloc(usize * ch_num + 1);
         if (ch_data_buffer == NULL){
             dsv_err("StoreSession::export_proc, malloc failed.");
-            return;
+            _has_error = true;
+            _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_EXPORTPROC_ERROR2), "buffer malloc failed.");
         }
 
-        int ch_num = dso_snapshot->get_channel_num();
-
-        for(uint64_t i = 0; !_canceled && i < _unit_count; i+=usize){
+        for(uint64_t i = 0; !_canceled && !_has_error && i < _unit_count; i+=usize){
             if(_unit_count - i < usize)
                 size = _unit_count - i;
 
             int ch = 0;
             // Make the cross data buffer.
-           for(auto s : _session->get_signals())
+           for(int ch_index : _export_channels)
             {
-                if (s->get_type() != SR_CHANNEL_DSO)
-                    continue;
-
-                if (!dso_snapshot->has_data(s->get_index()))
-                    continue;
-                
                 uint8_t *wr = ch_data_buffer + ch;
                 ch++;
-                const uint8_t *rd = dso_snapshot->get_samples(0,0, s->get_index()) + i;
+                const uint8_t *rd = dso_snapshot->get_samples(0,0, ch_index) + i;
                 const uint8_t *rd_end = rd + size;
                 
                 while (rd < rd_end)
@@ -1168,12 +1123,7 @@ void StoreSession::export_exec(data::Snapshot *snapshot)
             p.status = SR_PKT_OK;
             p.payload = &dp;
             p.bExportOriginalData = 0;
-            _outModule->receive(&output, &p, &data_out);
-
-            if(data_out){
-                out << (char*) data_out->str;
-                g_string_free(data_out,TRUE);
-            }
+            export_packet(&output, &p, out);
 
             _units_stored += size;
             progress_updated();
@@ -1196,6 +1146,16 @@ void StoreSession::export_exec(data::Snapshot *snapshot)
         const uint64_t ring_start = analog_snapshot->get_ring_start();
  
         int ch_count = snapshot->get_channel_num();  
+
+        // If the data have other channels in between, those to export are copied.
+        std::vector<int> export_orders;
+        std::vector<uint8_t> export_buf;
+
+        for (int ch_index : _export_channels)
+            export_orders.push_back(analog_snapshot->get_ch_order(ch_index));
+
+        if ((int)export_orders.size() < ch_count)
+            export_buf.resize(usize * export_orders.size());
     
         void *block_buffer[2];
         uint64_t block_samples[2];
@@ -1215,7 +1175,7 @@ void StoreSession::export_exec(data::Snapshot *snapshot)
 
             for(uint64_t i = 0; i < sample_count; i += usize){
                 
-                if (_canceled)
+                if (_canceled || _has_error)
                     break;
 
                 unsigned int size = usize;
@@ -1225,17 +1185,24 @@ void StoreSession::export_exec(data::Snapshot *snapshot)
                 }
          
                 ap.data = (unsigned char*)block_buffer[j] + i * ch_count;
+
+                if (!export_buf.empty()){
+                    const uint8_t *rd = (const uint8_t*)ap.data;
+                    uint8_t *wr = export_buf.data();
+
+                    for (unsigned int k = 0; k < size; k++, rd += ch_count){
+                        for (int order : export_orders)
+                            *wr++ = rd[order];
+                    }
+                    ap.data = export_buf.data();
+                }
+
                 ap.num_samples = size;
                 p.type = SR_DF_ANALOG;
                 p.status = SR_PKT_OK;
                 p.payload = &ap;
                 p.bExportOriginalData = 0;
-                _outModule->receive(&output, &p, &data_out);
-
-                if(data_out){
-                    out << (char*) data_out->str;
-                    g_string_free(data_out,TRUE);
-                }           
+                export_packet(&output, &p, out);
 
                 _units_stored += size;
                 progress_updated();
@@ -1245,14 +1212,60 @@ void StoreSession::export_exec(data::Snapshot *snapshot)
         }
     }
 
-    // optional, as QFile destructor will already do it:
+    if (!_canceled && !_has_error) {
+        // A module may add something at the end: VCD files get the length of the capture.
+        p.type = SR_DF_END;
+        p.status = SR_PKT_OK;
+        p.payload = NULL;
+        p.bExportOriginalData = 0;
+        export_packet(&output, &p, out);
+    }
+
+    out.flush();
+
+    // Closing the file can fail too. If it doesn't, it clears the error.
+    QString reason = (file.error() != QFile::NoError) ? file.errorString() : QString();
     file.close();
-    _outModule->cleanup(&output);
+    if (file.error() != QFile::NoError)
+        reason = file.errorString();
+
+    const bool module_failed = output.priv != NULL && _outModule->cleanup(&output) != SR_OK;
+
+    if (out.status() != QTextStream::Ok || !reason.isEmpty() || module_failed)
+        _has_error = true;
+
+    if (_has_error && _error.isEmpty()) {
+        _error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_STORESESS_EXPORTPROC_ERROR3), "Failed to write the file!");
+        if (!reason.isEmpty())
+            _error += "\n" + reason;
+    }
+
+    // With a part of the data, it would look like a good file.
+    if (_canceled || _has_error)
+        QFile::remove(_file_name);
+
     g_hash_table_destroy(params);
     if (filenameGVariant != NULL)
         g_variant_unref(filenameGVariant);
+    if (typeGVariant != NULL)
+        g_variant_unref(typeGVariant);
 
     progress_updated();
+}
+
+// Passes a packet to the output module, and writes the text that it makes of it to the file.
+void StoreSession::export_packet(struct sr_output *output, struct sr_datafeed_packet *packet, QTextStream &out)
+{
+    GString *data_out = NULL;
+    const int ret = _outModule->receive(output, packet, &data_out);
+
+    if (data_out) {
+        out << QString::fromUtf8(data_out->str);
+        g_string_free(data_out, TRUE);
+    }
+
+    if (ret != SR_OK || out.status() != QTextStream::Ok)
+        _has_error = true;
 }
 
  
@@ -1263,7 +1276,7 @@ bool StoreSession::decoders_gen(std::string &str)
         return false;
     QJsonDocument sessionDoc(dec_array);
     QString data = QString::fromUtf8(sessionDoc.toJson()); 
-    str = std::string(data.toLocal8Bit().data());
+    str = std::string(data.toUtf8().data());
     return true;
 }
 
@@ -1293,31 +1306,29 @@ bool StoreSession::gen_decoders_json(QJsonArray &array)
             }
 
             QJsonObject options_obj;
-            auto dec_binding = new prop::binding::DecoderOptions(stack, dec);
+            const auto &option_values = dec->options();
 
             for (GSList *l = d->options; l; l = l->next)
             {
                 const srd_decoder_option *const opt =
                     (srd_decoder_option*)l->data;
 
+                // Only options that were set have a value here.
+                const auto it = option_values.find(opt->id);
+                GVariant *const var = (it != option_values.end()) ? (*it).second : opt->def;
+
                 if (g_variant_is_of_type(opt->def, G_VARIANT_TYPE("d"))) {
-                    GVariant *const var = dec_binding->getter(opt->id);
                     if (var != NULL) {
                         options_obj[opt->id] = QJsonValue::fromVariant(g_variant_get_double(var));
-                        g_variant_unref(var);
                     }
                 } else if (g_variant_is_of_type(opt->def, G_VARIANT_TYPE("x"))) {
-                    GVariant *const var = dec_binding->getter(opt->id);
                     if (var != NULL) {
                         options_obj[opt->id] = QJsonValue::fromVariant(get_integer(var));
-                        g_variant_unref(var);
                     }
                 } else if (g_variant_is_of_type(opt->def, G_VARIANT_TYPE("s"))) {
-                    GVariant *const var = dec_binding->getter(opt->id);
                     if (var != NULL) {
                         const char *sz = g_variant_get_string(var, NULL);
                         options_obj[opt->id] = QJsonValue::fromVariant(QString(sz));
-                        g_variant_unref(var);
                     }
                 }else {
                     continue;
@@ -1356,6 +1367,40 @@ bool StoreSession::gen_decoders_json(QJsonArray &array)
     return true;
 }
 
+// Options of decoders that had another name in earlier versions, and in the files of these.
+static const struct {
+    const char *decoder;
+    const char *old_option;
+    const char *old_value;  // NULL: whatever it is.
+    const char *option;
+    const char *value;      // NULL: the old one.
+} renamed_options[] = {
+    // Up to version 1.3.1, when it was the direction to decode: TX for server to client.
+    // The UART decoder hands everything on as RX.
+    {"modbus", "channel", "TX", "scchannel", "RX"},
+    {"modbus", "channel", "TX", "cschannel", "TX"},
+    {"modbus", "channel", "RX", "scchannel", "TX"},
+    {"modbus", "channel", "RX", "cschannel", "RX"},
+    // Up to version 1.3.2.
+    {"rgb_led_ws281x", "colors", NULL, "default_color_order", NULL},
+    {"rgb_led_ws281x", "colors", NULL, "view_color_order", NULL},
+    // In version 1.2.2 only.
+    {"can", "nominal_bitrate", NULL, "bitrate", NULL},
+};
+
+static void convert_renamed_options(const char *decoder, QJsonObject &options)
+{
+    for (const auto &r : renamed_options) {
+        if (strcmp(r.decoder, decoder) != 0 || !options.contains(r.old_option) || options.contains(r.option))
+            continue;
+
+        const QJsonValue old_value = options.value(r.old_option);
+
+        if (r.old_value == NULL || old_value.toString() == r.old_value)
+            options.insert(r.option, r.value != NULL ? QJsonValue(QString(r.value)) : old_value);
+    }
+}
+
 bool StoreSession::load_decoders(dock::ProtocolDock *widget, QJsonArray &dec_array)
 {
     if (_session->get_device()->get_work_mode() != LOGIC)
@@ -1382,8 +1427,7 @@ bool StoreSession::load_decoders(dock::ProtocolDock *widget, QJsonArray &dec_arr
                 for(const QJsonValue &value : dec_obj["stacked decoders"].toArray()) {
                     QJsonObject stacked_obj = value.toObject();
 
-                    GSList *dl = g_slist_copy((GSList*)srd_decoder_list());
-                    for(; dl; dl = dl->next) {
+                    for(const GSList *dl = srd_decoder_list(); dl; dl = dl->next) {
                         const srd_decoder *const d = (srd_decoder*)dl->data;
                         assert(d);
 
@@ -1392,7 +1436,6 @@ bool StoreSession::load_decoders(dock::ProtocolDock *widget, QJsonArray &dec_arr
                             break;
                         }
                     }
-                    g_slist_free(dl);
                 }
         }
 
@@ -1485,6 +1528,8 @@ bool StoreSession::load_decoders(dock::ProtocolDock *widget, QJsonArray &dec_arr
                         }
                     }
                 }
+
+                convert_renamed_options(d->id, options_obj);
 
                 for (l = d->options; l; l = l->next) {
                     const srd_decoder_option *const opt = (srd_decoder_option*)l->data;
@@ -1625,6 +1670,17 @@ double StoreSession::get_integer(GVariant *var)
     return val;
 }
 
+// Appends a number if there is a file of this name. All files of a capture get the same time.
+static QString get_unused_name(const QString &name, const QString &suffix)
+{
+    QString unused_name = name;
+
+    for (int i = 2; QFile::exists(unused_name + "." + suffix); i++)
+        unused_name = name + "-" + QString::number(i);
+
+    return unused_name;
+}
+
 QString StoreSession::MakeSaveFile(bool bDlg)
 {
     QString default_name;
@@ -1651,16 +1707,20 @@ QString StoreSession::MakeSaveFile(bool bDlg)
 
     QString dateTimeString = Formatting::DateTimeToString(_session->get_session_time(), TimeStrigFormatType::TIME_STR_FORMAT_SHORT2);
     default_name += "-" + dateTimeString;
+    default_name = get_unused_name(default_name, "dsl");
 
     // Show the dialog
     if (bDlg)
     {
+        // Overwriting is confirmed later, when the name is complete.
         default_name = QFileDialog::getSaveFileName(
             NULL,
             L_S(STR_PAGE_MSG, S_ID(IDS_MSG_SAVE_FILE),"Save File"),
             default_name,
             //tr
-            "DSView Data (*.dsl)");
+            "DSView Data (*.dsl)",
+            NULL,
+            QFileDialog::DontConfirmOverwrite);
 
         if (default_name.isEmpty())
         {
@@ -1684,6 +1744,13 @@ QString StoreSession::MakeSaveFile(bool bDlg)
     }
     _file_name = default_name;
     return default_name;     
+}
+
+// The suffix in a format like "Comma-separated values (*.csv)".
+static QString get_format_suffix(const QString &format)
+{
+    QStringList list = format.split('.').last().split(')');
+    return list.first();
 }
 
 QString StoreSession::MakeExportFile(bool bDlg)
@@ -1730,14 +1797,18 @@ QString StoreSession::MakeExportFile(bool bDlg)
         selfilter.append(".csv");
     }
 
+    default_name = get_unused_name(default_name, get_format_suffix(selfilter));
+
     if (bDlg)
     {
+        // Overwriting is confirmed later, when the name is complete.
         default_name = QFileDialog::getSaveFileName(
             NULL,
             L_S(STR_PAGE_MSG, S_ID(IDS_MSG_EXPORT_DATA),"Export Data"),
             default_name,
             filter,
-            &selfilter);
+            &selfilter,
+            QFileDialog::DontConfirmOverwrite);
 
         if (default_name == "")
         {
@@ -1768,8 +1839,7 @@ QString StoreSession::MakeExportFile(bool bDlg)
         extName = filter;
     }
 
-    QStringList list = extName.split('.').last().split(')');
-    _suffix = list.first();
+    _suffix = get_format_suffix(extName);
 
     QFileInfo f(default_name);
     if(f.suffix().compare(_suffix)){

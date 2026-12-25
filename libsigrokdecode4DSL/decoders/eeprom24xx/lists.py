@@ -27,6 +27,8 @@
 # - page_wraparound: Whether writes wrap-around at page boundaries
 # - addr_bytes: number of EEPROM address bytes used
 # - addr_pins: number of address pins (A0/A1/A2) on this chip
+# - addr_pin_offset: number of the first address pin, 0 if missing. The bits of
+#   the control word below it are the upper bits of the word address.
 # - max_speed: max. supported I²C speed (in kHz)
 #
 chips = {
@@ -143,6 +145,7 @@ chips = {
         'page_wraparound': True,
         'addr_bytes': 2,
         'addr_pins': 2, # Pin A0 not connected
+        'addr_pin_offset': 1,
         'max_speed': 1000,
     },
 

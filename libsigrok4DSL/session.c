@@ -218,9 +218,10 @@ SR_PRIV int sr_session_run(void)
             }
         }
 	} else {
-		/* Real sources, use g_poll() main loop. */
+		/* Real sources, use g_poll() main loop. Without a descriptor to poll, the callback
+		 * waits for its events itself. */
         while (session->num_sources){
-			sr_session_iteration(TRUE);
+			sr_session_iteration(session->pollfds[0].fd >= 0);
 		}            
 	}
 
@@ -252,9 +253,9 @@ SR_PRIV int sr_session_stop(void)
 		return SR_ERR_BUG;
 	}
 
+    /* Also before sr_session_run(): that stops then as soon as the device is started. */
     g_mutex_lock(&session->stop_mutex);
-    if (session->running)
-        session->abort_session = TRUE;  
+    session->abort_session = TRUE;
     g_mutex_unlock(&session->stop_mutex);
 
 	return SR_OK;

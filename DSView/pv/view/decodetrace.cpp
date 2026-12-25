@@ -32,6 +32,7 @@
 #include <QDialogButtonBox>
 #include <QScrollArea>
 #include <QApplication>
+#include <QPointer>
 #include "decodetrace.h"
 #include "../sigsession.h"
 #include "../data/decoderstack.h"
@@ -268,7 +269,8 @@ void DecodeTrace::paint_mid(QPainter &p, int left, int right, QColor fore, QColo
                 (max_annWidth > 10 && (min_annWidth > 1 || samples_per_pixel < 50)) ||
                 (max_annWidth == 0 && samples_per_pixel < 10)) {
                 std::vector<Annotation*> annotations;
-                _decoder_stack->get_annotation_subset(annotations, row,
+                // The decode thread may clear the row while it is drawn.
+                const auto owner = _decoder_stack->get_annotation_subset(annotations, row,
                     start_sample, end_sample);
 
                 if (!annotations.empty()) {
@@ -393,13 +395,14 @@ void DecodeTrace::draw_annotation(const pv::data::decode::Annotation &a,
                         continue;
                     }
 
+                    const double mark_start = a.start_sample() / samples_per_pixel - pixels_offset;
                     const double mark_end = a.end_sample() / samples_per_pixel - pixels_offset;
 
                     for(auto s : _session->get_signals()) {
                         int binded_index = dec->binded_probe_index(probe);
                         if((s->get_index() == binded_index) && s->signal_type() == SR_CHANNEL_LOGIC) {
                             view::LogicSignal *logicSig = (view::LogicSignal*)s;
-                            logicSig->paint_mark(p, start, mark_end, type/100);
+                            logicSig->paint_mark(p, mark_start, mark_end, type/100);
                             break;
                         }
                     }
@@ -439,8 +442,9 @@ void DecodeTrace::draw_instant(const pv::data::decode::Annotation &a, QPainter &
 {
     (void)outline;
 
-	const QString text = a.annotations().empty() ?
-		QString() : a.annotations().back();
+	const std::vector<QString> annotations = a.annotations();
+	const QString text = annotations.empty() ?
+		QString() : annotations.back();
 //	const double w = min((double)p.boundingRect(QRectF(), 0, text).width(),
 //		0.0) + h;
     const double w = min(min_annWidth, (double)h);
@@ -608,21 +612,23 @@ void DecodeTrace::paint_type_options(QPainter &p, int right, const QPoint pt, QC
     int y = get_y();
     const QRectF group_index_rect = get_rect(CHNLREG, y, right);
     QString index_string;
-    int last_index;
     p.setPen(QPen(fore, 1, Qt::DashLine));
     p.drawLine(group_index_rect.bottomLeft(), group_index_rect.bottomRight());
     std::list<int>::iterator i = _index_list.begin();
-    last_index = (*i);
-    index_string = QString::number(last_index);
 
-    while (++i != _index_list.end()) {
-        if ((*i) == last_index + 1 && index_string.indexOf("-") < 3 && index_string.indexOf("-") > 0)
-            index_string.replace(QString::number(last_index), QString::number((*i)));
-        else if ((*i) == last_index + 1)
-            index_string = QString::number((*i)) + "-" + index_string;
-        else
-            index_string = QString::number((*i)) + "," + index_string;
-        last_index = (*i);
+    // From right to left, channels that follow each other as a range: 0,1,2,5 is "5,2-0".
+    while (i != _index_list.end()) {
+        const int first_index = (*i);
+        int last_index = first_index;
+
+        while (++i != _index_list.end() && (*i) == last_index + 1)
+            last_index = (*i);
+
+        if (!index_string.isEmpty())
+            index_string = "," + index_string;
+        if (last_index != first_index)
+            index_string = "-" + QString::number(first_index) + index_string;
+        index_string = QString::number(last_index) + index_string;
     }
     
     p.setPen(fore);
@@ -677,6 +683,7 @@ bool DecodeTrace::create_popup(bool isnew)
     
     int ret = false;  //setting have changed flag
     bool bOpenDlg = true;
+    QPointer<DecodeTrace> self(this);
 
     while (bOpenDlg)
     {
@@ -687,6 +694,10 @@ bool DecodeTrace::create_popup(bool isnew)
         dlg.load_options(this);
 
         int dlg_ret = dlg.exec();
+
+        // The device was changed meanwhile, which has deleted this trace.
+        if (self.isNull())
+            return false;
 
         if (QDialog::Accepted == dlg_ret)
         {
@@ -703,17 +714,6 @@ bool DecodeTrace::create_popup(bool isnew)
             }
 
             dlg.get_cursor_range(_decode_cursor1, _decode_cursor2);
-
-            // Reopen the dialog to select the required probes.
-            if (ret && _decoder_stack->check_required_probes() == false)
-            {
-                QString errMsg = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_DECODERSTACK_DECODE_WORK_ERROR),
-                            "One or more required channels have not been specified");
-                MsgBox::Show(errMsg);
-    
-                ret = false;
-                bOpenDlg = true;
-            }
         }
 
         if (dlg.is_reload_form()){

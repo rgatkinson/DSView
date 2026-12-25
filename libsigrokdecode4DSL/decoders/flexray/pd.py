@@ -39,6 +39,9 @@ class Const:
     cStaticSlotIDMax = 1023
     cVotingSamples = 5
 
+# Stands for a bit number that is not known yet. No frame has that many bits.
+NO_BIT = 1 << 30
+
 class SamplerateError(Exception):
     pass
 
@@ -150,8 +153,8 @@ class Decoder(srd.Decoder):
         self.rawbits = [] # All bits, including byte start sequence bits
         self.bits = [] # Only actual FlexRay frame bits (no byte start sequence bits)
         self.curbit = 0 # Current bit of FlexRay frame (bit 0 == FSS)
-        self.last_databit = 999 # Positive value that bitnum+x will never match
-        self.last_xmit_bit = 999 # Positive value that bitnum+x will never match
+        self.last_databit = NO_BIT
+        self.last_xmit_bit = NO_BIT
         self.ss_block = None
         self.ss_databytebits = []
         self.end_of_frame = False
@@ -382,7 +385,7 @@ class Decoder(srd.Decoder):
         elif bitnum > self.last_databit + 27:
             if self.dynamic_frame:
                 if fr_rx:
-                    if self.last_xmit_bit == 999:
+                    if self.last_xmit_bit == NO_BIT:
                         self.putb([19, ['Dynamic trailing sequence', 'DTS']])
                         self.last_xmit_bit = bitnum + 1
                         self.ss_block = self.samplenum

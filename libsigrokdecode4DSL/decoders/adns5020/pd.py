@@ -43,6 +43,9 @@ regs = {
     0x63: 'Motion_Burst',
 }
 
+class ChannelError(Exception):
+    pass
+
 class Decoder(srd.Decoder):
     api_version = 3
     id = 'adns5020'
@@ -86,21 +89,35 @@ class Decoder(srd.Decoder):
             # If we transition high mid-stream, toss out our data and restart.
             cs_old, cs_new = data[1:]
             if cs_old is not None and cs_old == 0 and cs_new == 1:
-                if len(self.mosi_bytes) not in [0, 2]:
+                if len(self.mosi_bytes) == 1:
                     self.put_warn([self.ss_cmd, es], 'Misplaced CS#!')
-                    self.mosi_bytes = []
+                self.mosi_bytes = []
             return
 
         # Don't care about anything else.
         if ptype != 'DATA':
             return
         mosi, miso = data[1:]
+        if mosi is None:
+            raise ChannelError('MOSI pin required.')
 
         self.ss, self.es = ss, es
 
         if len(self.mosi_bytes) == 0:
             self.ss_cmd = ss
         self.mosi_bytes.append(mosi)
+
+        # After Motion_Burst the chip sends the registers from Delta_X to
+        # Pixel_Sum in one go. CS# may end the burst before the last one.
+        if self.mosi_bytes[0] == 0x63:
+            n = len(self.mosi_bytes) - 1
+            if n == 0:
+                self.put(ss, es, self.out_ann, [0, [regs[0x63]]])
+            else:
+                self.put(ss, es, self.out_ann, [0, ['%s: {$}' % regs[2 + n], '@%02X' % mosi]])
+            if n == 7:
+                self.mosi_bytes = []
+            return
 
         # Writes/reads are mostly two transfers (burst mode is different).
         if len(self.mosi_bytes) != 2:

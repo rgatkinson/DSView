@@ -68,12 +68,12 @@ class Decoder(srd.Decoder):
     # desc:该通道的说明
     # 注意元组的最后的逗号不能少
     channels = (
-        {'id': 'c1', type:0, 'name': 'c1', 'desc': 'chan1-input'},
+        {'id': 'c1', 'type':0, 'name': 'c1', 'desc': 'chan1-input'},
     )
 
     # 可选通道，其它跟上面的一样
     optional_channels = (
-        {'id': 'c2', type:0, 'name': 'c2', 'desc': 'chan2-input'},
+        {'id': 'c2', 'type':0, 'name': 'c2', 'desc': 'chan2-input'},
     )
 
     # 提供给用户通过界面设置的参数，根据业务需要来定义

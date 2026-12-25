@@ -183,10 +183,12 @@ class Decoder(srd.Decoder):
             self.bitcount += 1
             return
 
-        d = self.databyte
+        d = pdata = self.databyte
         if self.state == 'FIND ADDRESS':
             # The READ/WRITE bit is only in address bytes, not data bytes.
             self.wr = 0 if (self.databyte & 1) else 1
+            # Stacked decoders always get the address without this bit.
+            pdata = d >> 1
             if self.options['address_format'] == 'shifted':
                 d = d >> 1
 
@@ -207,17 +209,17 @@ class Decoder(srd.Decoder):
         self.ss, self.es = self.ss_byte, self.samplenum + self.bitwidth
 
         self.putp(['BITS', self.bits])
-        self.putp([cmd, d])
+        self.putp([cmd, pdata])
 
         self.putb([bin_class, bytes([d])])
 
-        for bit in self.bits:
+        for bit in reversed(self.bits):
             self.put(bit[1], bit[2], self.out_ann, [5, ['%d' % bit[0]]])
 
         if cmd.startswith('ADDRESS'):
             self.ss, self.es = self.samplenum, self.samplenum + self.bitwidth
             w = ['Write', 'Wr', 'W'] if self.wr else ['Read', 'Rd', 'R']
-            self.putx([0, w])
+            self.putx([proto[cmd][0], w])
             self.ss, self.es = self.ss_byte, self.samplenum
 
         self.putx([proto[cmd][0], ['%s: {$}' % proto[cmd][1], '%s: {$}' % proto[cmd][2], '{$}', d]])

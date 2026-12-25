@@ -308,7 +308,17 @@ public:
      * untils
      */
     double index2pixel(uint64_t index, bool has_hoff = true);
+
+    /**
+     * The sample at a position. The trigger offset counts only while the device is stopped,
+     * as in the painting of the cursors: it changes with every frame, and they stand still.
+     */
     uint64_t pixel2index(double pixel);
+
+    /**
+     * The nearest position in the area that shows the waveforms.
+     */
+    int limit_to_view(int x);
 
     int get_cursor_index_by_key(uint64_t key);
 
@@ -352,6 +362,7 @@ private:
 	void update_scroll();
     void update_margins();   
     void set_scale(double scale);
+    void update_dso_scale();
 
     void clear();
     void reconstruct();  
@@ -427,7 +438,6 @@ public:
     void show_wait_trigger();
     void set_device();
     void set_receive_len(uint64_t len);
-    int  get_body_width();
     int  get_body_height();
 
 private:
@@ -456,6 +466,7 @@ private:
 
     /// The pixels offset of the left edge of the view
     int64_t     _offset;
+    double      _offset_rest;   // less than a pixel, see update_dso_scale()
     int64_t     _preOffset;
     int         _spanY;
     int         _signalHeight;

@@ -179,6 +179,8 @@ class Decoder(srd.Decoder):
     def decode(self):
         if not self.samplerate:
             raise SamplerateError('Cannot decode without samplerate.')
+        # The levels before the first transition.
+        (self.oldclk, self.oldsig) = self.wait()
         while True:
             # Wait for a transition on CLK and/or SIG.
             (clk, sig) = self.wait([{0: 'e'}, {1: 'e'}])

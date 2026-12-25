@@ -22,6 +22,9 @@
 
 import sigrokdecode as srd
 
+class ChannelError(Exception):
+    pass
+
 class Decoder(srd.Decoder):
     api_version = 3
     id = 'ssi32'
@@ -72,24 +75,33 @@ class Decoder(srd.Decoder):
         # Only first byte should have ACK data, other 3 bytes are reserved.
         self.es_cmd = self.es_array[0]
         self.putx([1, ['> ACK:0x%02x' % (self.mosi_bytes[0])]])
-        self.putx([3, ['< ACK:0x%02x' % (self.miso_bytes[0])]])
+        if self.miso_bytes[0] is not None:
+            self.putx([3, ['< ACK:0x%02x' % (self.miso_bytes[0])]])
 
     def handle_ctrl(self):
         mosi = miso = ''
+        # The bytes are None if MISO is not connected.
+        has_miso = self.miso_bytes[0] is not None
         self.tx_size = self.mosi_bytes[2]
-        self.rx_size = self.miso_bytes[2]
+        self.rx_size = self.miso_bytes[2] if has_miso else 0
 
         if self.tx_size > 0:
             mosi = ', DATA:0x' + ''.join(format(x, '02x') for x in self.mosi_bytes[4:self.tx_size + 4])
         if self.rx_size > 0:
             miso = ', DATA:0x' + ''.join(format(x, '02x') for x in self.miso_bytes[4:self.rx_size + 4])
 
-        self.es_cmd = self.es_array[self.tx_size + 3]
+        # The size bytes come from the wire and can be larger than the message.
+        last = len(self.es_array) - 1
+
+        self.es_cmd = self.es_array[min(self.tx_size + 3, last)]
         self.putx([0, ['> CTRL:0x%02x, LUN:0x%02x, SIZE:0x%02x, CRC:0x%02x%s'
                    % (self.mosi_bytes[0], self.mosi_bytes[1],
                       self.mosi_bytes[2], self.mosi_bytes[3], mosi)]])
 
-        self.es_cmd = self.es_array[self.rx_size + 3]
+        if not has_miso:
+            return
+
+        self.es_cmd = self.es_array[min(self.rx_size + 3, last)]
         self.putx([2, ['< CTRL:0x%02x, LUN:0x%02x, SIZE:0x%02x, CRC:0x%02x%s'
                    % (self.miso_bytes[0], self.miso_bytes[1],
                       self.miso_bytes[2], self.miso_bytes[3], miso)]])
@@ -104,6 +116,8 @@ class Decoder(srd.Decoder):
         if ptype != 'DATA':
             return
         mosi, miso = data[1:]
+        if mosi is None:
+            raise ChannelError('MOSI pin required.')
 
         self.ss, self.es = ss, es
 
@@ -120,7 +134,8 @@ class Decoder(srd.Decoder):
             self.handle_ack()
             self.reset_data()
         else:
-            if len(self.mosi_bytes) < self.options['msgsize']:
+            # A message has at least the 4 bytes of the header.
+            if len(self.mosi_bytes) < max(4, self.options['msgsize']):
                 return
 
             self.handle_ctrl()

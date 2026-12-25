@@ -25,7 +25,8 @@ import re
 exc_names = [
     'No exception', 'IRQ1', 'IRQ2', 'IRQ3', 'IRQ4', 'IRQ5', 'IRQ6', 'IRQ7',
     'IRQ0', 'UsageFault', 'NMI', 'SVC', 'DebugMon', 'MemManage', 'PendSV',
-    'SysTick', 'Reserved', 'Reset', 'BusFault', 'Reserved', 'Reserved'
+    'SysTick', 'Reserved', 'Reset', 'Reserved', 'HardFault', 'Reserved',
+    'BusFault', 'Reserved', 'Reserved'
 ]
 
 for i in range(8, 496):
@@ -62,7 +63,7 @@ def parse_exc_info(bytes_):
         excv = (excv & 0x7F) | ((excv & 0x3F80) << 7)
 
     ns = excv & 1
-    exc = ((excv >> 1) & 0x0F) | ((excv >> 7) & 0x1F0)
+    exc = ((excv >> 1) & 0x0F) | ((excv >> 3) & 0x1F0)
     cancel = (excv >> 5) & 1
     altisa = (excv >> 6) & 1
     hyp = (excv >> 12) & 1
@@ -108,14 +109,15 @@ def parse_branch_addr(bytes_, ref_addr, cpu_state, branch_enc):
         else:
             raise NotImplementedError('Unhandled branch byte 4: 0x%02x' % bytes_[4])
 
-    # Shift the address according to current CPU state.
+    # Shift the address according to current CPU state. In a full address the
+    # bit above the address bits is a marker for the CPU state.
     if cpu_state == 'arm':
-        addr = (addr & 0xFFFFFFFE) << 1
+        addr = (addr & 0x7FFFFFFE) << 1
         addr_bits += 1
     elif cpu_state == 'thumb':
         addr = addr & 0xFFFFFFFE
     elif cpu_state == 'jazelle':
-        addr = (addr & 0xFFFFFFFFE) >> 1
+        addr = (addr & 0x1FFFFFFFE) >> 1
         addr_bits -= 1
     else:
         raise NotImplementedError('Unhandled state: ' + cpu_state)
@@ -207,15 +209,15 @@ class Decoder(srd.Decoder):
 
         try:
             disasm = subprocess.check_output(opts)
-        except subprocess.CalledProcessError:
+        except (OSError, subprocess.CalledProcessError):
             return
 
         disasm = disasm.decode('utf-8', 'replace')
 
-        instpat = re.compile('\s*([0-9a-fA-F]+):\t+([0-9a-fA-F ]+)\t+([a-zA-Z][^;]+)\s*;?.*')
-        branchpat = re.compile('(b|bl|b..|bl..|cbnz|cbz)(?:\.[wn])?\s+(?:r[0-9]+,\s*)?([0-9a-fA-F]+)')
-        filepat = re.compile('[^\s]+[/\\\\]([a-zA-Z0-9._-]+:[0-9]+)(?:\s.*)?')
-        funcpat = re.compile('[0-9a-fA-F]+\s*<([^>]+)>:.*')
+        instpat = re.compile(r'\s*([0-9a-fA-F]+):\t+([0-9a-fA-F ]+)\t+([a-zA-Z][^;]+)\s*;?.*')
+        branchpat = re.compile(r'(b|bl|b..|bl..|cbnz|cbz)(?:\.[wn])?\s+(?:r[0-9]+,\s*)?([0-9a-fA-F]+)')
+        filepat = re.compile(r'[^\s]+[/\\]([a-zA-Z0-9._-]+:[0-9]+)(?:\s.*)?')
+        funcpat = re.compile(r'[0-9a-fA-F]+\s*<([^>]+)>:.*')
 
         prev_src = ''
         prev_file = ''
@@ -279,7 +281,7 @@ class Decoder(srd.Decoder):
         instructions.
         '''
 
-        if len(exec_status) == 0:
+        if len(exec_status) == 0 or self.current_pc is None:
             return
 
         tdelta = max(1, (self.prevsample - self.startsample) / len(exec_status))
@@ -418,7 +420,7 @@ class Decoder(srd.Decoder):
         thumb = addr & 1
         addr &= 0xFFFFFFFE
 
-        if reasoncode == 0 and self.current_pc != addr:
+        if reasoncode == 0 and self.current_pc not in (None, addr):
             self.put(self.startsample, self.prevsample, self.out_ann,
                      [0, ['WARN: Unexpected PC change 0x%08x -> 0x%08x' % \
                      (self.current_pc, addr)]])
@@ -484,13 +486,22 @@ class Decoder(srd.Decoder):
         if buf[-1] & 0x80 != 0x00:
             return None # Not complete yet.
 
-        brinfo = parse_branch_addr(buf, self.last_branch, self.cpu_state,
-                                   self.options['branch_enc'])
+        try:
+            brinfo = parse_branch_addr(buf, self.last_branch, self.cpu_state,
+                                       self.options['branch_enc'])
+        except NotImplementedError:
+            # A damaged packet. The PC is unknown until the next full address.
+            self.flush_current_loc()
+            self.flush_current_func()
+            self.current_pc = None
+            return self.fallback(buf)
 
         if brinfo is None:
             return None # Not complete yet.
 
         addr, addrlen, cpu_state, exc_info = brinfo
+        if self.current_pc is None and addrlen < 5:
+            return self.fallback(buf) # The upper bits are missing.
         self.last_branch = addr
         self.current_pc = addr
 
@@ -523,6 +534,10 @@ class Decoder(srd.Decoder):
 
         return [annidx, ['Branch to 0x%08x%s' % (addr, txt),
                          'B 0x%08x%s' % (addr, txt)]]
+
+    def end(self):
+        self.flush_current_loc()
+        self.flush_current_func()
 
     def decode(self, ss, es, data):
         ptype, rxtx, pdata = data

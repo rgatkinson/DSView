@@ -81,6 +81,7 @@ namespace pv
 
             double hori_knob(int dir);           
             double get_hori_res();          
+            uint64_t get_sample_count();
             void update_device_list();          
             void reload(); 
             void update_view_status();
@@ -114,7 +115,7 @@ namespace pv
             void update_sample_rate_selector();
            
             void update_sample_rate_selector_value();
-            void update_sample_count_selector();
+            void update_sample_count_selector(bool from_device);
             void update_sample_count_selector_value();         
             void setting_adj();
             void enable_toggle(bool enable);
@@ -166,11 +167,14 @@ namespace pv
             QAction             *_action_loop;
         
             DeviceAgent         *_device_agent;
-            ds_device_handle    _last_device_handle;
             ds_device_handle    _next_switch_device;
             int                 _last_device_index;
             bool                _is_run_as_instant;
             view::View          *_view;
+
+            // The duration that the user chose last, or that the device has. It is longer than
+            // the one shown if the present sample rate doesn't allow so much.
+            double              _wanted_duration;
 
             bool                _updating_sample_rate;
             bool                _updating_sample_count;

@@ -24,6 +24,9 @@
 
 import sigrokdecode as srd
 
+class ChannelError(Exception):
+    pass
+
 class Decoder(srd.Decoder):
     api_version = 3
     id = 'rfm12'
@@ -52,8 +55,7 @@ class Decoder(srd.Decoder):
         self.reset()
 
     def reset(self):
-        self.mosi_bytes, self.miso_bytes = [], []
-        self.mosi_bits, self.miso_bits = [], []
+        self.reset_buffers()
         self.row_pos = [0, 0, 0]
 
         self.ann_to_row = [0, 0, 0, 1, 1, 2]
@@ -68,6 +70,10 @@ class Decoder(srd.Decoder):
         self.last_afc = 0xF7
         self.last_transceiver = 0x00
         self.last_pll = 0x77
+
+    def reset_buffers(self):
+        self.mosi_bytes, self.miso_bytes = [], []
+        self.mosi_bits, self.miso_bits = [], []
 
     def advance_ann(self, ann, length):
         row = self.ann_to_row[ann]
@@ -133,6 +139,8 @@ class Decoder(srd.Decoder):
         self.putx(1, 2, ['Frequency: ' + f, f])
         if cmd[1] & 0x30 != self.last_config & 0x30:
             self.putx(5, 2, ['Changed', '~'])
+        else:
+            self.advance_ann(5, 2)
 
         c = '%.1fpF' % (8.5 + (cmd[1] & 0xF) * 0.5)
         self.putx(1, 4, ['Capacitance: ' + c, c])
@@ -163,7 +171,7 @@ class Decoder(srd.Decoder):
 
     def handle_frequency_setting_cmd(self, cmd, ret):
         self.putx(0, 4, ['Frequency setting', 'Frequency'])
-        f = ((cmd[1] & 0xF) << 8) + cmd[2]
+        f = ((cmd[0] & 0xF) << 8) + cmd[1]
         self.putx(0, 12, ['F = %3.4f' % f])
         self.row_pos[2] -= 4
         if self.last_freq != f:
@@ -182,7 +190,7 @@ class Decoder(srd.Decoder):
 
     def handle_receiver_control_cmd(self, cmd, ret):
         self.putx(0, 5, ['Receiver control command'])
-        s = 'interrupt input' if (cmd[0] & 0x04) else 'VDI output'
+        s = 'VDI output' if (cmd[0] & 0x04) else 'interrupt input'
         self.putx(0, 1, ['pin16 = ' + s])
         VDI_NAMES = ['Fast', 'Medium', 'Slow', 'Always on']
         vdi_speed = VDI_NAMES[cmd[0] & 0x3]
@@ -230,12 +238,13 @@ class Decoder(srd.Decoder):
         else:
             self.advance_ann(5, 1)
 
-        if cmd[1] & 0x04:
-            fifo_fill = 'Always'
-        elif cmd[1] & 0x02:
-            fifo_fill = 'After synchron pattern'
-        else:
+        # Bit 1 enables the FIFO fill, bit 2 is its start condition.
+        if not cmd[1] & 0x02:
             fifo_fill = 'Never'
+        elif cmd[1] & 0x04:
+            fifo_fill = 'Always'
+        else:
+            fifo_fill = 'After synchron pattern'
         self.putx(0, 2, ['FIFO fill: %s' % fifo_fill])
         if (cmd[1] & 0x06) != (self.last_fifo_and_reset & 0x06):
             self.putx(5, 2, ['Changing', '~'])
@@ -253,14 +262,15 @@ class Decoder(srd.Decoder):
 
     def handle_synchron_pattern_cmd(self, cmd, ret):
         self.putx(0, 8, ['Synchron pattern command'])
-        if self.last_fifo_and_reset & 0x08:
-            self.putx(0, 8, ['Pattern: 0x2D%02X' % pattern])
+        if self.last_fifo_and_reset & 0x08: # One byte, without 0x2D.
+            self.putx(0, 8, ['Pattern: {$}', '@%02X' % cmd[1]])
         else:
-            self.putx(0, 8, ['Pattern: {$}', '@%02X' % pattern])
+            self.putx(0, 8, ['Pattern: 0x2D%02X' % cmd[1]])
 
     def handle_fifo_read_cmd(self, cmd, ret):
         self.putx(0, 8, ['FIFO read command', 'FIFO read'])
-        self.putx(3, 8, ['Data: {$}', '@%02X' % ret[1]])
+        if ret[1] is not None: # MISO is optional.
+            self.putx(3, 8, ['Data: {$}', '@%02X' % ret[1]])
 
     def handle_afc_cmd(self, cmd, ret):
         self.putx(0, 8, ['AFC command'])
@@ -299,7 +309,7 @@ class Decoder(srd.Decoder):
 
     def handle_transceiver_control_cmd(self, cmd, ret):
         self.putx(0, 8, ['Transceiver control command'])
-        self.putx(0, 4, ['FSK frequency delta: %dkHz' % (15 * ((cmd[1] & 0xF0) >> 4))])
+        self.putx(0, 4, ['FSK frequency delta: %dkHz' % (15 * (((cmd[1] & 0xF0) >> 4) + 1))])
         if cmd[1] & 0xF0 != self.last_transceiver & 0xF0:
             self.putx(5, 4, ['Changing', '~'])
         else:
@@ -308,7 +318,7 @@ class Decoder(srd.Decoder):
         POWERS = [0, -2.5, -5, -7.5, -10, -12.5, -15, -17.5]
         self.advance_ann(0, 1)
         self.advance_ann(5, 1)
-        self.putx(0,3, ['Relative power: %dB' % (cmd[1] & 0x07)])
+        self.putx(0,3, ['Relative power: %.1fdB' % POWERS[cmd[1] & 0x07]])
         if (cmd[1] & 0x07) != (self.last_transceiver & 0x07):
             self.putx(5, 3, ['Changing', '~'])
         else:
@@ -324,6 +334,7 @@ class Decoder(srd.Decoder):
         NAMES = [['Delay in phase detector', 'dly'], ['Disable dithering', 'ddit']]
         self.describe_bits((cmd[1] & 0xC) >> 2, NAMES)
         self.describe_changed_bits((cmd[1] & 0xC) >> 2, (self.last_pll & 0xC) >> 2, NAMES)
+        self.advance_ann(0, 1)
         s = '256kbps, high' if (cmd[1] & 0x01) else '86.2kbps, low'
         self.putx(0, 1, ['Max bit rate: %s noise' % s])
 
@@ -363,6 +374,8 @@ class Decoder(srd.Decoder):
         self.putx(0, 8, ['Status read command', 'Status'])
         NAMES = ['RGIT/FFIT', 'POR', 'RGUR/FFOV', 'WKUP', 'EXT', 'LBD',
                  'FFEM', 'RSSI/ATS', 'DQD', 'CRL', 'ATGL']
+        if ret[0] is None: # MISO is optional.
+            return
         status = (ret[0] << 3) + (ret[1] >> 5)
         self.row_pos[1] -= 8
         self.row_pos[2] -= 8
@@ -467,11 +480,15 @@ class Decoder(srd.Decoder):
             self.handle_status_read_cmd(cmd, ret)
         else:
             c = '%02x %02x' % tuple(cmd)
-            r = '%02x %02x' % tuple(ret)
+            r = '%02x %02x' % tuple(ret) if ret[0] is not None else 'unknown'
             self.putx(0, 16, ['Unknown command: %s (reply: %s)!' % (c, r)])
 
     def decode(self, ss, es, data):
         ptype, mosi, miso = data
+
+        # Each command has its own CS# frame. Don't pair bytes of two frames.
+        if ptype == 'CS-CHANGE':
+            self.reset_buffers()
 
         # For now, only use DATA and BITS packets.
         if ptype not in ('DATA', 'BITS'):
@@ -486,6 +503,9 @@ class Decoder(srd.Decoder):
                 self.miso_bits.extend(reversed(miso))
             return
 
+        if mosi is None:
+            raise ChannelError('MOSI pin required.')
+
         # Append new bytes.
         self.mosi_bytes.append(mosi)
         self.miso_bytes.append(miso)
@@ -496,7 +516,7 @@ class Decoder(srd.Decoder):
 
         self.row_pos = [0, 8, 8]
 
-        self.handle_cmd(self.mosi_bytes, self.miso_bytes)
-
-        self.mosi_bytes, self.miso_bytes = [], []
-        self.mosi_bits, self.miso_bits = [], []
+        try:
+            self.handle_cmd(self.mosi_bytes, self.miso_bytes)
+        finally:
+            self.reset_buffers()

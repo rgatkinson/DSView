@@ -144,15 +144,16 @@ void DsoSnapshot::first_payload(const sr_datafeed_dso &dso, uint64_t total_sampl
         }
     }
 
-    assert(channel_num != 0);
-
     _instant = instant;
-    bool isOk = true;
 
-    if (total_sample_count != _total_sample_count
+    // These numbers can come from a damaged file.
+    bool isOk = total_sample_count < SIZE_MAX
+        && channel_num > 0 && channel_num <= countof(_envelope_levels);
+
+    if (isOk && (total_sample_count != _total_sample_count
         || channel_num != _channel_num
         || channel_changed
-        || isFile){
+        || isFile)){
         
         std::lock_guard<std::mutex> lock(_mutex);
 
@@ -229,6 +230,8 @@ void DsoSnapshot::append_payload(const sr_datafeed_dso &dso)
         // Generate the first mip-map from the data
         if (_envelope_en)
             append_payload_to_envelope_levels(dso.samplerate_tog);
+        else
+            _envelope_done = false;
     }
 }
 
@@ -244,10 +247,10 @@ void DsoSnapshot::append_data(void *data, uint64_t samples, bool instant)
         _sample_count += samples;
     }
     else {
+        if (samples > _total_sample_count)
+            samples = _total_sample_count;
         _sample_count = samples;
     }
-
-    assert(_sample_count <= _total_sample_count);
      
     for (unsigned int ch = 0; ch < _channel_num; ch++)
     {
@@ -284,10 +287,10 @@ const uint8_t *DsoSnapshot::get_samples(int64_t start_sample, int64_t end_sample
     std::lock_guard<std::mutex> lock(_mutex);
 
 	assert(start_sample >= 0);
-    assert(start_sample < (int64_t)_sample_count);
-	assert(end_sample >= 0);
-    assert(end_sample < (int64_t)_sample_count);
 	assert(start_sample <= end_sample);
+    // The caller took the end from an earlier sample count, and a shorter frame may have come
+    // since. The buffer keeps the older samples behind its end.
+    assert(end_sample < (int64_t)_total_sample_count);
 
     int order = get_ch_order(ch_index);
 

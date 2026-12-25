@@ -28,6 +28,10 @@ from .lists import *
 
 WORD_SIZE = 8
 
+def signed(value, bits):
+    '''Interpret 'value' as a two's complement number of 'bits' bits.'''
+    return value if value < (1 << (bits - 1)) else value - (1 << bits)
+
 class Channel():
     MISO, MOSI = range(2)
 
@@ -66,6 +70,9 @@ class Bit():
 Ann = SrdIntEnum.from_str('Ann', 'READ WRITE MB REG_ADDRESS REG_DATA WARNING')
 
 St = SrdIntEnum.from_str('St', 'IDLE ADDRESS_BYTE DATA')
+
+class ChannelError(Exception):
+    pass
 
 class Decoder(srd.Decoder):
     api_version = 3
@@ -160,23 +167,26 @@ class Decoder(srd.Decoder):
             data <<= 8
             self.data |= data
             self.put(self.start_index, self.es, self.out_ann,
-                [Ann.REG_DATA, ['%s: 0x%04X' % (axis, self.data), str(data)]])
+                [Ann.REG_DATA, ['%s: 0x%04X' % (axis, self.data), str(signed(self.data, 16))]])
             self.data = -1
         else:
             self.putx([Ann.REG_DATA, [str(data)]])
+
+    def handle_reg_0x00(self, data):
+        self.putx([Ann.REG_DATA, [str(data)]])
 
     def handle_reg_0x1d(self, data):
         self.handle_reg_with_scaling_factor(data, 62.5, 'Threshold', 'g',
             error_messages['undesirable'])
 
     def handle_reg_0x1e(self, data):
-        self.handle_reg_with_scaling_factor(data, 15.6, 'OFSX', 'g', None)
+        self.handle_reg_with_scaling_factor(signed(data, 8), 15.6, 'OFSX', 'g', None)
 
     def handle_reg_0x1f(self, data):
-        self.handle_reg_with_scaling_factor(data, 15.6, 'OFSY', 'g', None)
+        self.handle_reg_with_scaling_factor(signed(data, 8), 15.6, 'OFSY', 'g', None)
 
     def handle_reg_0x20(self, data):
-        self.handle_reg_with_scaling_factor(data, 15.6, 'OFSZ', 'g', None)
+        self.handle_reg_with_scaling_factor(signed(data, 8), 15.6, 'OFSZ', 'g', None)
 
     def handle_reg_0x21(self, data):
         self.handle_reg_with_scaling_factor(data, 0.625, 'Duration', 's',
@@ -363,11 +373,11 @@ class Decoder(srd.Decoder):
 
         mosi_bit, miso_bit = 0, 0
         if self.miso is not None:
-            if len(self.mosi) < 0:
+            if len(self.miso) < 0:
                 raise Exception('No available data')
             miso_bit = self.miso.pop(0)
-        if self.miso is not None:
-            if len(self.miso) < 0:
+        if self.mosi is not None:
+            if len(self.mosi) < 0:
                 raise Exception('No available data')
             mosi_bit = self.mosi.pop(0)
 
@@ -387,13 +397,14 @@ class Decoder(srd.Decoder):
                 self.state = St.IDLE
 
         elif ptype == 'BITS':
-            if data[1] is not None:
-                self.mosi = list(reversed(data[1]))
-            if data[2] is not None:
-                self.miso = list(reversed(data[2]))
+            # A line that is not connected has no bits.
+            self.mosi = list(reversed(data[1])) if data[1] is not None else None
+            self.miso = list(reversed(data[2])) if data[2] is not None else None
 
             if self.mosi is None and self.miso is None:
                 return
+            if self.mosi is None:
+                raise ChannelError('MOSI pin required.')
 
             if self.state == St.ADDRESS_BYTE:
                 # OPERATION BIT
@@ -420,7 +431,10 @@ class Decoder(srd.Decoder):
                 self.state = St.DATA
 
             elif self.state == St.DATA:
-                self.reg.extend(self.mosi if self.operation == Operation.WRITE else self.miso)
+                bits = self.mosi if self.operation == Operation.WRITE else self.miso
+                if bits is None:
+                    return
+                self.reg.extend(bits)
 
                 self.mosi, self.miso = [], []
                 if self.ss == -1:
@@ -444,7 +458,7 @@ class Decoder(srd.Decoder):
                     if self.address in [0x32, 0x34, 0x36]:
                         self.start_index = self.ss
 
-                    if 0x1D > self.address >= 0x00:
+                    if 0x1D > self.address > 0x00:
                         self.put(self.ss, reg_bit[2], self.out_ann, [Ann.REG_ADDRESS, [str(self.address)]])
                         self.put(self.ss, reg_bit[2], self.out_ann, [Ann.REG_DATA, [str(reg_value)]])
                     else:

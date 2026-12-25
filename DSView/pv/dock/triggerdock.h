@@ -38,6 +38,7 @@
 #include <QHBoxLayout>
 #include <QScrollArea>
 #include <vector>
+#include <stdint.h>
 #include "../ui/dscombobox.h"
 #include "../interface/icallbacks.h"
 #include "../ui/uimanager.h"
@@ -65,7 +66,9 @@ public:
     QJsonObject get_session();
     void set_session(QJsonObject ses);
 
-    void device_updated();
+    // sample_count: the length of the next capture, as chosen in the toolbar. The device gets
+    // it only at Start. With 0, the range of the trigger position stays as it is.
+    void device_updated(uint64_t sample_count = 0);
 
     void try_commit_trigger();
 
@@ -75,6 +78,9 @@ private:
 
     void setup_adv_tab();
     void lineEdit_highlight(PopupLineEdit *dst);
+    void complete_value(PopupLineEdit *edit);
+    void complete_values();
+    void end_input();
 
       /*
      * commit trigger setting

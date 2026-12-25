@@ -34,7 +34,8 @@ zero length packet, but this would require knowledge about the max packet
 size of an endpoint.
 
 All INTERRUPT requests are treated as BULK requests, as on the link layer
-both are identical.
+both are identical. ISOCHRONOUS transactions have no handshake; each of them
+is shown as a BULK request of its own.
 
 The PCAP binary output contains 'SUBMIT' and 'COMPLETE' records. For
 CONTROL request, the SUBMIT contains the SETUP request, the data is

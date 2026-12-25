@@ -229,11 +229,11 @@ class Decoder(srd.Decoder):
         self.cycle_type = fields['CT_DR'][self.oldlad]
         self.direction = fields['CT_DR_WR'][self.oldlad]
 
+        self.es_block = self.samplenum
         # TODO: Warning/error on invalid cycle types.
-        if self.cycle_type == 'Reserved':
+        if self.cycle_type == 'Reserved / not allowed':
             self.putb([0, ['Invalid cycle type (%s)' % self.oldlad_bits]])
 
-        self.es_block = self.samplenum
         self.putb([2, ['Cycle type: %s' % self.cycle_type]])
         self.ss_block = self.samplenum
 
@@ -244,8 +244,7 @@ class Decoder(srd.Decoder):
     def handle_get_fw_idsel(self):
         # LAD[3:0]: IDSEL field (1 clock cycle).
         self.es_block = self.samplenum
-        s = 'IDSEL: 0x%%0%dx' % self.oldlad
-        self.putb([3, [s % self.oldlad]])
+        self.putb([3, ['IDSEL: 0x%x' % self.oldlad]])
         self.ss_block = self.samplenum
 
         self.state = 'GET FW ADDR'
@@ -279,8 +278,7 @@ class Decoder(srd.Decoder):
     def handle_get_fw_msize(self):
         # LAD[3:0]: MSIZE field (1 clock cycle).
         self.es_block = self.samplenum
-        s = 'MSIZE: 0x%%0%dx' % self.oldlad
-        self.putb([3, [s % self.oldlad]])
+        self.putb([3, ['MSIZE: 0x%x' % self.oldlad]])
         self.ss_block = self.samplenum
         self.msize = self.oldlad
 
@@ -291,7 +289,7 @@ class Decoder(srd.Decoder):
             self.cur_nibble = 0
         else:
             self.state = 'GET TAR'
-            self.tar_count = 0
+            self.tarcount = 0
 
     def handle_get_addr(self):
         # LAD[3:0]: ADDR field (4/8/0 clock cycles).
@@ -328,7 +326,7 @@ class Decoder(srd.Decoder):
             self.cycle_count = 0
         else:
             self.state = 'GET TAR'
-            self.tar_count = 0
+            self.tarcount = 0
 
     def handle_get_tar(self):
         # LAD[3:0]: First TAR (turn-around) field (2 clock cycles).
@@ -350,6 +348,7 @@ class Decoder(srd.Decoder):
             return
 
         self.tarcount = 0
+        self.synccount = 0
         self.state = 'GET SYNC'
 
     def handle_get_sync(self, lframe):
@@ -380,6 +379,8 @@ class Decoder(srd.Decoder):
                 self.cur_nibble = 0
             else:
                 self.state = 'GET DATA'
+        else:
+            self.synccount += 1
 
     def handle_get_timeout(self):
         # LFRAME#: tie low (4 clock cycles).
@@ -438,7 +439,7 @@ class Decoder(srd.Decoder):
 
         self.es_block = self.samplenum
         s = 'DATA: 0x%%0%dx' % data_nibbles
-        self.putb([3, [s % self.dataword]])
+        self.putb([7, [s % self.dataword]])
         self.ss_block = self.samplenum
 
         self.cycle_count = 0
@@ -468,7 +469,7 @@ class Decoder(srd.Decoder):
         self.cycle_count = 0
         self.state = 'GET TAR2'
 
-    def handle_get_tar2(self):
+    def handle_get_tar2(self, lframe):
         # LAD[3:0]: Second TAR field (2 clock cycles).
 
         self.es_block = self.samplenum
@@ -488,7 +489,8 @@ class Decoder(srd.Decoder):
             return
 
         self.tarcount = 0
-        self.state = 'IDLE'
+        # The next cycle can start without an idle clock in between.
+        self.state = 'GET START' if lframe == 0 else 'IDLE'
 
     def decode(self):
         while True:
@@ -505,9 +507,12 @@ class Decoder(srd.Decoder):
 
             # TODO: Only memory read/write is currently supported/tested.
 
-            # Detect host cycle abort requests
-            if (lframe == 0) and (self.oldlframe == 0):
+            # Detect host cycle abort requests. The START field of a cycle can
+            # also take multiple clocks, but then LAD[3:0] is not 1111.
+            if (lframe == 0) and (self.oldlframe == 0) and \
+                    (self.state != 'GET START' or lad == 0b1111):
                 self.state = 'GET TIMEOUT'
+                self.tarcount = 0
 
             # State machine
             if self.state == 'IDLE':
@@ -541,7 +546,7 @@ class Decoder(srd.Decoder):
             elif self.state == 'GET DATA':
                 self.handle_get_data()
             elif self.state == 'GET TAR2':
-                self.handle_get_tar2()
+                self.handle_get_tar2(lframe)
 
             self.oldlframe = lframe
             self.oldlad = lad

@@ -27,6 +27,9 @@ from .lists import *
 
 TX, RX = range(2)
 
+class ChannelError(Exception):
+    pass
+
 class Decoder(srd.Decoder):
     api_version = 3
     id = 'mrf24j40'
@@ -105,7 +108,7 @@ class Decoder(srd.Decoder):
                 [idx, ['%s frame: %s' % (xmitdir, frame)]])
             self.framecache[rxtx] = []
         if write:
-            self.putx([1, ['%s: {$}' % (reg_desc, '@%02X' % self.mosi_bytes[1])]])
+            self.putx([1, ['%s: {$}' % reg_desc, '@%02X' % self.mosi_bytes[1]]])
         else:
             self.putx([0, ['%s: {$}' % reg_desc, '@%02X' % self.miso_bytes[1]]])
             numretries = (self.miso_bytes[1] & 0xc0) >> 6
@@ -170,6 +173,8 @@ class Decoder(srd.Decoder):
         if ptype != 'DATA':
             return
         mosi, miso = data[1:]
+        if mosi is None:
+            raise ChannelError('MOSI pin required.')
 
         self.ss, self.es = ss, es
 

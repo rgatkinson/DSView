@@ -288,7 +288,7 @@ void LogicSignal::paint_type_options(QPainter &p, int right, const QPoint pt, QC
                edgeTrig_rect.right() - 5, edgeTrig_rect.bottom() - 5);
 }
 
-bool LogicSignal::measure(const QPointF &p, uint64_t &index0, uint64_t &index1, uint64_t &index2)
+bool LogicSignal::measure(const QPointF &p, uint64_t &index0, uint64_t &index1, uint64_t &index2, bool *width_known)
 {
     const float gap = abs(p.y() - get_y());
     if (gap < get_totalHeight() * 0.5) {
@@ -315,6 +315,9 @@ bool LogicSignal::measure(const QPointF &p, uint64_t &index0, uint64_t &index1, 
                 index0 = 0;
         }
 
+        // The first sample is no edge.
+        const bool have_edge0 = (index0 != 0);
+
         sample = _data->get_sample(index, get_index());
         index++;
         if (_data->get_nxt_edge(index, sample, end, 1, get_index())){
@@ -325,16 +328,20 @@ bool LogicSignal::measure(const QPointF &p, uint64_t &index0, uint64_t &index1, 
                 return false;
             index1 = end + 1;
             index2 = 0;
+            if (width_known != NULL)
+                *width_known = false;
             return true;
         }
 
         sample = _data->get_sample(index, get_index());
         index++;
-        if (_data->get_nxt_edge(index, sample, end, 1, get_index()))
+        if (have_edge0 && _data->get_nxt_edge(index, sample, end, 1, get_index()))
             index2 = index;
         else
-            index2 = end + 1;
+            index2 = 0;
 
+        if (width_known != NULL)
+            *width_known = have_edge0;
         return true;
     }
     return false;
@@ -395,49 +402,7 @@ bool LogicSignal::is_by_edge(const QPointF &p, uint64_t &index, int radius)
 
 bool LogicSignal::edge(const QPointF &p, uint64_t &index, int radius)
 {
-    uint64_t pre_index, nxt_index;
-    const float gap = abs(p.y() - get_y());
-
-    if (gap < get_totalHeight() * 0.5) {
-        if (_data->empty() || !_data->has_data(_probe->index))
-            return false;
-
-        const uint64_t end = _data->get_ring_sample_count() - 1;
-        const double pos = _data->samplerate() * _view->scale() * (_view->offset() + p.x());
-        index = floor(pos + 0.5);
-        if (index > end)
-            return false;
-
-        bool sample = _data->get_sample(index, get_index());
-        if (index == 0)
-            pre_index = index;
-        else {
-            index--;
-            if (_data->get_pre_edge(index, sample, 1, get_index()))
-                pre_index = index;
-            else
-                pre_index = 0;
-        }
-
-        sample = _data->get_sample(index, get_index());
-        index++;
-        if (_data->get_nxt_edge(index, sample, end, 1, get_index()))
-            nxt_index = index;
-        else
-            nxt_index = 0;
-
-        if (pre_index == 0 || nxt_index == 0)
-            return false;
-
-        if (pos - pre_index > nxt_index - pos)
-            index = nxt_index;
-        else
-            index = pre_index;
-
-        if (radius > abs((index-pos) / _view->scale() / _data->samplerate()))
-            return true;
-    }
-    return false;
+    return is_by_edge(p, index, radius);
 }
 
 bool LogicSignal::edges(const QPointF &p, uint64_t start, uint64_t &rising, uint64_t &falling)

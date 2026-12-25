@@ -138,7 +138,8 @@ class Decoder(srd.Decoder):
         return h
 
     def wav_sample(self, sample):
-        return struct.pack('<I', self.data)
+        # The WAV file has 32 bits per sample, it gets the upper ones of longer words.
+        return struct.pack('<I', sample >> max(0, self.wordlength - 32))
 
     def decode(self):
         left_high = (self.options['ws_polarity'] == 'left-high')

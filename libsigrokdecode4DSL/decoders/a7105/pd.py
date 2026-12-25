@@ -193,9 +193,9 @@ class Decoder(srd.Decoder):
         '''
         
         if b == 0x05:
-            return ('W_TX_FIFO', None, 1, 32)
+            return ('W_TX_FIFO', None, 1, 64)
         elif b == 0x45:
-            return ('R_RX_FIFO', None, 1, 32)            
+            return ('R_RX_FIFO', None, 1, 64)
         if b == 0x06:
             return ('W_ID', None, 1, 4)
         elif b == 0x46:

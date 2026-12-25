@@ -279,7 +279,11 @@ public:
 
     virtual bool mouse_press(int right, const QPoint pt);
 
-    virtual bool mouse_wheel(int right, const QPoint pt, const int shift);
+    /**
+     * @param shift How far the wheel was turned. A notch is 1.5; touchpads and
+     *  high-resolution wheels send parts of it.
+     */
+    virtual bool mouse_wheel(int right, const QPoint pt, const double shift);
 
     inline int signal_type(){
         return get_type();
@@ -311,6 +315,11 @@ protected:
      * @param point the mouse point.
      */
     virtual void paint_type_options(QPainter &p, int right, const QPoint pt, QColor fore);
+
+    /**
+     * Draws a waveform from point to point, with the painter's pen.
+     */
+    static void draw_polyline(QPainter &p, const QPointF *points, int count);
 
 private:
 

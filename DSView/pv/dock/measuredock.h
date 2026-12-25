@@ -36,6 +36,7 @@
 #include <QHBoxLayout>
 #include <QScrollArea>
 #include <vector>
+#include <stdint.h>
 
 #include "../ui/dscombobox.h"
 #include "../interface/icallbacks.h"
@@ -60,9 +61,9 @@ struct cursor_row_info
     QPushButton     *end_bt;
     QLabel          *r_label;
     QComboBox       *box;
-    int             cursor1;
-    int             cursor2;
-    int             channelIndex;
+    uint64_t        cursor1; // The key of the cursor, or 0.
+    uint64_t        cursor2;
+    int             channelIndex; // The number of the channel, or -1.
 };
 
 struct cursor_opt_info
@@ -115,6 +116,7 @@ private:
     void adjusLabelSize();
     void adjust_form_size(QWidget *wid);
     row_list_item* get_mode_rows();
+    int update_cursor_btn(QPushButton *btn, uint64_t &key);
 
 private slots:
     void goto_cursor();

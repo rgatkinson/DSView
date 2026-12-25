@@ -630,7 +630,7 @@ drum_kit = {
     1:   'GM Standard Kit',
     9:   'GS Room Kit',
     17:  'GS Power Kit',
-    25:  'GS Power Kit',
+    25:  'GS Electronic Kit',
     26:  'GS TR-808 Kit',
     33:  'GS Jazz Kit',
     41:  'GS Brush Kit',

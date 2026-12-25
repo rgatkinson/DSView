@@ -100,6 +100,10 @@ static const uint8_t zero_big_addr = 0x20;
 SR_PRIV struct sr_dev_driver DSCope_driver_info;
 static struct sr_dev_driver *di = &DSCope_driver_info;
 
+/* For the state of the calibration: the collect thread goes through its steps, while the user
+ * may end it at any time. */
+static GMutex zero_mutex;
+
 static uint16_t get_default_preoff(const struct sr_dev_inst *sdi, const struct sr_channel* ch)
 {
     int i;
@@ -115,6 +119,19 @@ static uint16_t get_default_preoff(const struct sr_dev_inst *sdi, const struct s
     }
 
     return 0;
+}
+
+/**
+ * The size of the stored calibration of a channel. The last two gains in it belong to branches
+ * that only the HMCAD1511 has. The other devices have the shorter record that all versions of
+ * the program read and write.
+ */
+static uint8_t get_zero_info_size(const struct DSL_context *devc)
+{
+    if (devc->profile->dev_caps.feature_caps & CAPS_FEATURE_HMCAD1511)
+        return sizeof(struct cmd_zero_info);
+    else
+        return offsetof(struct cmd_zero_info, comb_fgain2_code);
 }
 
 static struct DSL_context *DSCope_dev_new(const struct DSL_profile *prof)
@@ -336,7 +353,6 @@ static GSList *scan(GSList *options)
             sdi->priv = devc;
             sdi->driver = di;
             sdi->dev_type = DEV_TYPE_USB;
-            sdi->handle = (ds_device_handle)device_handle;
 
             /* Fill in probelist according to this device's profile. */
             if (dsl_setup_probes(sdi, channel_modes[devc->ch_mode].num) != SR_OK){
@@ -346,7 +362,7 @@ static GSList *scan(GSList *options)
             }
 
             usb_dev_info = sr_usb_dev_inst_new(bus, address);
-            usb_dev_info->usb_dev = device_handle;
+            usb_dev_info->usb_dev = libusb_ref_device(device_handle);
             sdi->conn = usb_dev_info;
             sdi->status = SR_ST_INACTIVE;   
 
@@ -369,19 +385,16 @@ static GSList *scan(GSList *options)
             if (ezusb_upload_firmware(device_handle, USB_CONFIGURATION,  firmware) != SR_OK){
                 sr_err("Firmware upload failed for device %s", prof->model);
             }
+            else{
+                sr_usb_device_renumerates(device_handle);
+                sr_info("Waitting for device reconnect, name:\"%s\"", prof->model);
+            }
 
             g_free(firmware);
-            
-            libusb_unref_device(device_handle);
-#ifdef _WIN32
-            libusb_unref_device(device_handle);
-#endif
-
-            sr_info("Waitting for device reconnect, name:\"%s\"", prof->model);            
 		}
 	}
 
-	libusb_free_device_list(devlist, 0);
+	libusb_free_device_list(devlist, 1);
 
     if (conn_devices){
         g_slist_free_full(conn_devices, (GDestroyNotify)sr_usb_dev_inst_free);
@@ -430,7 +443,7 @@ static uint64_t dso_offset(const struct sr_dev_inst *sdi, const struct sr_channe
     struct DSL_context *devc = sdi->priv;
     const double offset_mid = (1 << (ch->bits - 1));
     const double offset_max = ((1 << ch->bits) - 1.0);
-    const uint64_t offset = devc->zero ? ch->zero_offset : ch->offset;
+    const uint64_t offset = dsl_is_calibrating(sdi) ? ch->zero_offset : ch->offset;
     double comb_off = (devc->profile->dev_caps.feature_caps & CAPS_FEATURE_HMCAD1511) ? 0.57 / (pow(10, 24.0*ch->comb_comp/20/4096) - 1) :
                                                                                         2.0 / (pow(10, 24.0*ch->comb_comp/20/4096) - 1);
 //    const double comb_compensate = ((devc->profile->dev_caps.feature_caps & CAPS_FEATURE_HMCAD1511) &&
@@ -485,7 +498,7 @@ static uint64_t dso_cmd_gen(const struct sr_dev_inst *sdi, struct sr_channel* ch
         }
 
         cmd += ch->index << ch_bit;
-        if (devc->zero || ch->coupling == SR_DC_COUPLING)
+        if (dsl_is_calibrating(sdi) || ch->coupling == SR_DC_COUPLING)
             cmd += 0x100;
         else if (ch->coupling == SR_GND_COUPLING)
             cmd &= 0xFFFFFDFF;
@@ -508,7 +521,7 @@ static uint64_t dso_cmd_gen(const struct sr_dev_inst *sdi, struct sr_channel* ch
         break;
     case SR_CONF_SAMPLERATE:
         cmd += 0x18;
-        uint32_t divider = devc->zero ? 0x1 : (uint32_t)ceil(channel_modes[devc->ch_mode].max_samplerate * 1.0 / devc->cur_samplerate / dsl_en_ch_num(sdi));
+        uint32_t divider = dsl_is_calibrating(sdi) ? 0x1 : (uint32_t)ceil(channel_modes[devc->ch_mode].max_samplerate * 1.0 / devc->cur_samplerate / dsl_en_ch_num(sdi));
         cmd += divider << 8;
         break;
     case SR_CONF_HORIZ_TRIGGERPOS:
@@ -521,7 +534,7 @@ static uint64_t dso_cmd_gen(const struct sr_dev_inst *sdi, struct sr_channel* ch
         break;
     case SR_CONF_TRIGGER_SOURCE:
         cmd += 0x30;
-        cmd += devc->zero ? 0x0 : devc->trigger_source << 8;
+        cmd += dsl_is_calibrating(sdi) ? 0x0 : devc->trigger_source << 8;
         break;
     case SR_CONF_TRIGGER_VALUE:
         cmd += 0x38;
@@ -618,75 +631,74 @@ static gboolean dso_load_eep(struct sr_dev_inst *sdi, struct sr_channel *probe, 
 
     devc = sdi->priv;
     struct cmd_zero_info zero_info;
-    uint8_t dst_addr = (zero_base_addr +
-                        probe->index * (sizeof(struct cmd_zero_info) + sizeof(struct cmd_vga_info)));
-    zero_info.zero_addr = dst_addr;
+    const uint8_t info_size = get_zero_info_size(devc);
+    const uint8_t dst_addr = (zero_base_addr +
+                              probe->index * (info_size + sizeof(struct cmd_vga_info)));
+    /* The address at its start tells that there is a record. It must come from the device. */
+    memset(&zero_info, 0, sizeof(struct cmd_zero_info));
     if (devc->profile->dev_caps.feature_caps & CAPS_FEATURE_SEEP)
-        real_zero_addr = zero_info.zero_addr;
+        real_zero_addr = dst_addr;
     else if (devc->profile->dev_caps.feature_caps & CAPS_FEATURE_FLASH)
         real_zero_addr = probe->index * DSO_ZERO_PAGE;
     else
-        real_zero_addr = (zero_big_addr << 8) + zero_info.zero_addr;
-    if ((ret = dsl_rd_nvm(sdi, (unsigned char *)&zero_info, real_zero_addr, sizeof(struct cmd_zero_info))) != SR_OK) {
+        real_zero_addr = (zero_big_addr << 8) + dst_addr;
+    if ((ret = dsl_rd_nvm(sdi, (unsigned char *)&zero_info, real_zero_addr, info_size)) != SR_OK) {
         return FALSE;
         sr_err("%s: Send Get Zero command failed!", __func__);
-    } else {
-        if (zero_info.zero_addr == dst_addr) {
-            uint8_t* preoff_ptr = &zero_info.zero_addr + 1;
-             for (i = 0; probe->vga_ptr && (probe->vga_ptr+i)->id; i++) {
-                 (probe->vga_ptr+i)->preoff = (*(preoff_ptr + 2*i+1) << 8) + *(preoff_ptr + 2*i);
-             }
-             if (i != 0) {
-                 probe->comb_diff_top = *(preoff_ptr + 2*i);
-                 probe->comb_diff_bom = *(preoff_ptr + 2*i + 1);
-                 probe->vpos_trans = *(preoff_ptr + 2*i + 2) + (*(preoff_ptr + 2*i + 3) << 8);
-                 probe->comb_comp = *(preoff_ptr + 2*i + 4);
-                 probe->digi_fgain = *(preoff_ptr + 2*i + 5) + (*(preoff_ptr + 2*i + 6) << 8);
-                 probe->cali_fgain0 = dsl_adc_code2fgain(*(preoff_ptr + 2*i + 7));
-                 probe->cali_fgain1 = dsl_adc_code2fgain(*(preoff_ptr + 2*i + 8));
-                 probe->cali_fgain2 = dsl_adc_code2fgain(*(preoff_ptr + 2*i + 9));
-                 probe->cali_fgain3 = dsl_adc_code2fgain(*(preoff_ptr + 2*i + 10));
-                 probe->cali_comb_fgain0 = dsl_adc_code2fgain(*(preoff_ptr + 2*i + 11));
-                 probe->cali_comb_fgain1 = dsl_adc_code2fgain(*(preoff_ptr + 2*i + 12));
-                 probe->cali_comb_fgain2 = dsl_adc_code2fgain(*(preoff_ptr + 2*i + 13));
-                 probe->cali_comb_fgain3 = dsl_adc_code2fgain(*(preoff_ptr + 2*i + 14));
-
-                 if (!fpga_done) {
-                     const double slope = (probe->comb_diff_bom - probe->comb_diff_top)/(2.0*255.0);
-                     for (i = 0; i < 256; i++) {
-                         ret = dsl_wr_reg(sdi, COMB_ADDR + probe->index*2, i);
-                         int value = i+i*slope+probe->comb_diff_top*0.5+0.5;
-                         value = (value < 0) ? 0 :
-                                 (value > 255) ? 255 : value;
-                         ret = dsl_wr_reg(sdi, COMB_ADDR + probe->index*2 + 1, value);
-                     }
-                 }
-             }
-        } else {
-            return FALSE;
-        }
     }
 
     struct cmd_vga_info vga_info;
-    vga_info.vga_addr = dst_addr + sizeof(struct cmd_zero_info);
+    const uint8_t vga_addr = dst_addr + info_size;
+    memset(&vga_info, 0, sizeof(struct cmd_vga_info));
     if (devc ->profile->dev_caps.feature_caps & CAPS_FEATURE_SEEP)
-        real_zero_addr = vga_info.vga_addr;
+        real_zero_addr = vga_addr;
     else if (devc->profile->dev_caps.feature_caps & CAPS_FEATURE_FLASH)
         real_zero_addr = probe->index * DSO_ZERO_PAGE + 1;
     else
-        real_zero_addr = (zero_big_addr << 8) + vga_info.vga_addr;
+        real_zero_addr = (zero_big_addr << 8) + vga_addr;
     if ((ret = dsl_rd_nvm(sdi, (unsigned char *)&vga_info, real_zero_addr, sizeof(struct cmd_vga_info))) != SR_OK) {
         return FALSE;
         sr_err("%s: Send Get Zero command failed!", __func__);
-    } else {
-        if (vga_info.vga_addr == dst_addr + sizeof(struct cmd_zero_info)) {
-            uint16_t* vgain_ptr = &vga_info.vga0;
-            for (i = 0; probe->vga_ptr && (probe->vga_ptr+i)->id; i++) {
-                (probe->vga_ptr+i)->vgain = *(vgain_ptr + i) << 8;
+    }
+
+    /* Only both together make a calibration. */
+    if (zero_info.zero_addr != dst_addr || vga_info.vga_addr != vga_addr)
+        return FALSE;
+
+    uint8_t* preoff_ptr = &zero_info.zero_addr + 1;
+    for (i = 0; probe->vga_ptr && (probe->vga_ptr+i)->id; i++) {
+        (probe->vga_ptr+i)->preoff = (*(preoff_ptr + 2*i+1) << 8) + *(preoff_ptr + 2*i);
+    }
+    if (i != 0) {
+        probe->comb_diff_top = *(preoff_ptr + 2*i);
+        probe->comb_diff_bom = *(preoff_ptr + 2*i + 1);
+        probe->vpos_trans = *(preoff_ptr + 2*i + 2) + (*(preoff_ptr + 2*i + 3) << 8);
+        probe->comb_comp = *(preoff_ptr + 2*i + 4);
+        probe->digi_fgain = *(preoff_ptr + 2*i + 5) + (*(preoff_ptr + 2*i + 6) << 8);
+        probe->cali_fgain0 = dsl_adc_code2fgain(*(preoff_ptr + 2*i + 7));
+        probe->cali_fgain1 = dsl_adc_code2fgain(*(preoff_ptr + 2*i + 8));
+        probe->cali_fgain2 = dsl_adc_code2fgain(*(preoff_ptr + 2*i + 9));
+        probe->cali_fgain3 = dsl_adc_code2fgain(*(preoff_ptr + 2*i + 10));
+        probe->cali_comb_fgain0 = dsl_adc_code2fgain(*(preoff_ptr + 2*i + 11));
+        probe->cali_comb_fgain1 = dsl_adc_code2fgain(*(preoff_ptr + 2*i + 12));
+        probe->cali_comb_fgain2 = dsl_adc_code2fgain(*(preoff_ptr + 2*i + 13));
+        probe->cali_comb_fgain3 = dsl_adc_code2fgain(*(preoff_ptr + 2*i + 14));
+
+        if (!fpga_done) {
+            const double slope = (probe->comb_diff_bom - probe->comb_diff_top)/(2.0*255.0);
+            for (i = 0; i < 256; i++) {
+                ret = dsl_wr_reg(sdi, COMB_ADDR + probe->index*2, i);
+                int value = i+i*slope+probe->comb_diff_top*0.5+0.5;
+                value = (value < 0) ? 0 :
+                        (value > 255) ? 255 : value;
+                ret = dsl_wr_reg(sdi, COMB_ADDR + probe->index*2 + 1, value);
             }
-        } else {
-            return FALSE;
         }
+    }
+
+    uint16_t* vgain_ptr = &vga_info.vga0;
+    for (i = 0; probe->vga_ptr && (probe->vga_ptr+i)->id; i++) {
+        (probe->vga_ptr+i)->vgain = *(vgain_ptr + i) << 8;
     }
 
     return TRUE;
@@ -732,6 +744,23 @@ static int dso_zero(const struct sr_dev_inst *sdi, gboolean reset)
     double acc_max_skew;
 
     if (reset) {
+        /* The last stage has changed what the inputs are connected to. */
+        if (mid_zero_done && sdi->status == SR_ST_ACTIVE) {
+            usb = sdi->conn;
+            hdl = usb->devhdl;
+            ret = dsl_wr_reg(sdi, COMB_ADDR+6, 0b0011);
+            wr_cmd.header.dest = DSL_CTL_DSO_EN0;
+            wr_cmd.data[0] = bmCH_CH0;
+            wr_cmd.header.size = 1;
+            ret = command_ctl_wr(hdl, wr_cmd);
+            wr_cmd.header.dest = DSL_CTL_DSO_EN1;
+            wr_cmd.data[0] = bmCH_CH1;
+            wr_cmd.header.size = 1;
+            ret = command_ctl_wr(hdl, wr_cmd);
+        }
+        devc->zero_branch = FALSE;
+        devc->zero_comb_fgain = FALSE;
+        devc->zero_comb = FALSE;
         warm_done = FALSE;
         trans_fix_done = FALSE;
         mid_zero_done = FALSE;
@@ -807,7 +836,7 @@ static int dso_zero(const struct sr_dev_inst *sdi, gboolean reset)
                         if (fabs(margin[probe->index]) > margin_pass) {
                             margin[probe->index] = margin[probe->index] > 0 ? ceil(margin[probe->index]) : floor(margin[probe->index]);
                             probe->vpos_trans = min(probe->vpos_trans - margin[probe->index], max_trans);
-                            ret = dsl_wr_dso(sdi, dso_cmd_gen(sdi, probe0, SR_CONF_PROBE_OFFSET));
+                            ret = dsl_wr_dso(sdi, dso_cmd_gen(sdi, probe, SR_CONF_PROBE_OFFSET));
                         } else {
                             margin[probe->index] = 0;
                         }
@@ -1079,6 +1108,29 @@ static int dso_zero(const struct sr_dev_inst *sdi, gboolean reset)
             dso_init(sdi);
         }
     }
+
+    return ret;
+}
+
+/**
+ * Connect a channel's input for the data acquisition mode.
+ */
+static int daq_switch_channel_on(const struct sr_dev_inst *sdi, struct sr_channel *ch)
+{
+    struct sr_usb_dev_inst *usb = sdi->conn;
+    struct ctl_wr_cmd wr_cmd;
+    int ret;
+
+    ret = dsl_wr_dso(sdi, dso_cmd_gen(sdi, ch, SR_CONF_PROBE_EN));
+    if (ch->index == 0) {
+        wr_cmd.header.dest = DSL_CTL_DSO_EN0;
+        wr_cmd.data[0] = bmCH_CH0;
+    } else {
+        wr_cmd.header.dest = DSL_CTL_DSO_EN1;
+        wr_cmd.data[0] = bmCH_CH1;
+    }
+    wr_cmd.header.size = 1;
+    ret = command_ctl_wr(usb->devhdl, wr_cmd);
 
     return ret;
 }
@@ -1472,16 +1524,7 @@ static int config_set(int id, GVariant *data, struct sr_dev_inst *sdi,
                 devc->limit_samples = devc->profile->dev_caps.dso_depth / dsl_en_ch_num(sdi);
             }
         } else if (sdi->mode == ANALOG) {
-            ret = dsl_wr_dso(sdi, dso_cmd_gen(sdi, ch, SR_CONF_PROBE_EN));
-            if (ch->index == 0) {
-                wr_cmd.header.dest = DSL_CTL_DSO_EN0;
-                wr_cmd.data[0] = bmCH_CH0;
-            } else {
-                wr_cmd.header.dest = DSL_CTL_DSO_EN1;
-                wr_cmd.data[0] = bmCH_CH1;
-            }
-            wr_cmd.header.size = 1;
-            ret = command_ctl_wr(hdl, wr_cmd);
+            ret = daq_switch_channel_on(sdi, ch);
         }
         if (ret == SR_OK)
             sr_dbg("%s: setting ENABLE of channel %d to %d",
@@ -1528,6 +1571,7 @@ static int config_set(int id, GVariant *data, struct sr_dev_inst *sdi,
             sr_dbg("%s: setting DSO Trigger Source to %d failed",
                 __func__, devc->trigger_source);
     } else if (id == SR_CONF_ZERO) {
+        g_mutex_lock(&zero_mutex);
         devc->zero = g_variant_get_boolean(data);
         if (devc->zero) {
             devc->zero_stage = -1;
@@ -1557,6 +1601,7 @@ static int config_set(int id, GVariant *data, struct sr_dev_inst *sdi,
         } else {
             dso_zero(sdi, TRUE);
         }
+        g_mutex_unlock(&zero_mutex);
     } else if (id == SR_CONF_ZERO_DEFAULT) {
         unsigned int i, j;
         for(l = sdi->channels; l; l = l->next) {
@@ -1603,10 +1648,12 @@ static int config_set(int id, GVariant *data, struct sr_dev_inst *sdi,
         GSList *l;
         struct cmd_zero_info zero_info;
         struct cmd_vga_info vga_info;
+        const uint8_t info_size = get_zero_info_size(devc);
+        int first_ret = SR_OK;
         for(l = sdi->channels; l; l = l->next) {
             struct sr_channel *probe = (struct sr_channel *)l->data;
             zero_info.zero_addr = zero_base_addr +
-                                  probe->index * (sizeof(struct cmd_zero_info) + sizeof(struct cmd_vga_info));
+                                  probe->index * (info_size + sizeof(struct cmd_vga_info));
             int i;
             uint16_t real_zero_addr;
             uint8_t *preoff_ptr = &zero_info.zero_addr + 1;
@@ -1631,7 +1678,7 @@ static int config_set(int id, GVariant *data, struct sr_dev_inst *sdi,
                 *(preoff_ptr+2*i+13) = dsl_adc_fgain2code(probe->cali_comb_fgain2);
                 *(preoff_ptr+2*i+14) = dsl_adc_fgain2code(probe->cali_comb_fgain3);
 
-                vga_info.vga_addr = zero_info.zero_addr + sizeof(struct cmd_zero_info);
+                vga_info.vga_addr = zero_info.zero_addr + info_size;
                 uint16_t *vgain_ptr = &vga_info.vga0;
                 for (i=0; probe->vga_ptr && (probe->vga_ptr+i)->id; i++){
                     *(vgain_ptr+i) = (probe->vga_ptr+i)->vgain >> 8;
@@ -1644,7 +1691,7 @@ static int config_set(int id, GVariant *data, struct sr_dev_inst *sdi,
                         real_zero_addr = probe->index * DSO_ZERO_PAGE;
                     else
                         real_zero_addr = (zero_big_addr << 8) + zero_info.zero_addr;
-                    ret = dsl_wr_nvm(sdi, (unsigned char *)&zero_info, real_zero_addr, sizeof(struct cmd_zero_info));
+                    ret = dsl_wr_nvm(sdi, (unsigned char *)&zero_info, real_zero_addr, info_size);
                 }
                 if (ret == SR_OK) {
                     if (devc->profile->dev_caps.feature_caps & CAPS_FEATURE_SEEP)
@@ -1655,6 +1702,8 @@ static int config_set(int id, GVariant *data, struct sr_dev_inst *sdi,
                         real_zero_addr = (zero_big_addr << 8) + vga_info.vga_addr;
                     ret = dsl_wr_nvm(sdi, (unsigned char *)&vga_info, real_zero_addr, sizeof(struct cmd_vga_info));
                 }
+                if (first_ret == SR_OK)
+                    first_ret = ret;
                 ret = dsl_wr_reg(sdi, CTR0_ADDR, bmNONE);
 
                 if (!(devc->profile->dev_caps.feature_caps & CAPS_FEATURE_HMCAD1511)) {
@@ -1669,6 +1718,7 @@ static int config_set(int id, GVariant *data, struct sr_dev_inst *sdi,
                 }
             }
         }
+        ret = first_ret; // whether the calibration is stored
     } else if (id == SR_CONF_VOCM) {
         const uint8_t vocm = g_variant_get_byte(data);
         ret = dsl_wr_reg(sdi, COMB_ADDR+4, vocm);
@@ -1871,6 +1921,8 @@ static int dev_open(struct sr_dev_inst *sdi)
                 dsl_config_adc(sdi, adc_power_down);
             }
             dso_init(sdi);
+            if (devc->bw_limit == BW_20M)
+                dsl_wr_reg(sdi, CTR0_ADDR, bmBW20M_SET);
         }
     }
 
@@ -1917,7 +1969,6 @@ static int receive_data(int fd, int revents, const struct sr_dev_inst *sdi)
     struct sr_usb_dev_inst *usb;
     int ret;
 
-    (void)fd;
     (void)revents;
 
     drvc = di->priv;
@@ -1925,6 +1976,8 @@ static int receive_data(int fd, int revents, const struct sr_dev_inst *sdi)
     usb = sdi->conn;
 
     tv.tv_sec = tv.tv_usec = 0;
+    if (fd == DSL_NO_USB_FD)
+        tv.tv_usec = DSL_USB_EVENT_WAIT * 1000;
     libusb_handle_events_timeout_completed(drvc->sr_ctx->libusb_ctx, &tv, &completed);
 
     if (devc->trf_completed)
@@ -1932,9 +1985,11 @@ static int receive_data(int fd, int revents, const struct sr_dev_inst *sdi)
     else
         devc->empty_poll_count++;
 
-    if (devc->zero && devc->trf_completed) {
+    g_mutex_lock(&zero_mutex);
+    if (dsl_is_calibrating(sdi) && devc->trf_completed) {
         dso_zero(sdi, FALSE);
     }
+    g_mutex_unlock(&zero_mutex);
     if (devc->tune && devc->trf_completed) {
         dso_tune(sdi);
     }
@@ -1967,8 +2022,6 @@ static int dev_acquisition_start(struct sr_dev_inst *sdi, void *cb_data)
     struct DSL_context *devc;
     struct sr_usb_dev_inst *usb;
     struct drv_context *drvc;
-    const struct libusb_pollfd **lupfd;
-	unsigned int i;
     int ret;
     struct ctl_wr_cmd wr_cmd;
     GSList *l;
@@ -1999,6 +2052,7 @@ static int dev_acquisition_start(struct sr_dev_inst *sdi, void *cb_data)
     devc->mstatus.captured_cnt3 = 0;
     devc->mstatus.trig_hit = 0;
     devc->overflow = FALSE;
+    devc->incomplete = FALSE;
     devc->instant_tail_bytes = dsl_header_size(devc);
 
 	/* Configures devc->trigger_* and devc->sample_wide */
@@ -2048,16 +2102,20 @@ static int dev_acquisition_start(struct sr_dev_inst *sdi, void *cb_data)
         return ret;
     }
 
-    if (devc->zero && devc->zero_stage == -1) {
+    g_mutex_lock(&zero_mutex);
+    if (devc->zero && sdi->mode == DSO && devc->zero_stage == -1) {
         // initialize before Auto Calibration
-        if ((ret = dso_init(sdi)) != SR_OK) {
-            sr_err("%s: DSO zero initialization failed!", __func__);
-            return ret;
-        }
-        devc->zero_stage = 0;
+        devc->zero_stage = 0; // so that dso_init() sends the settings for it
         devc->zero_comb_fgain = FALSE;
         devc->zero_branch = FALSE;
+        if ((ret = dso_init(sdi)) != SR_OK) {
+            sr_err("%s: DSO zero initialization failed!", __func__);
+            devc->zero_stage = -1;
+            g_mutex_unlock(&zero_mutex);
+            return ret;
+        }
     }
+    g_mutex_unlock(&zero_mutex);
 
     /*
      * settings must be updated before acquisition
@@ -2077,6 +2135,13 @@ static int dev_acquisition_start(struct sr_dev_inst *sdi, void *cb_data)
             if (ret != SR_OK)
                 sr_err("%s: Set OFFSET of channel %d command failed!", __func__, probe->index);
             probe->hw_offset = probe->offset;
+
+            /* The oscilloscope mode may have switched it off. */
+            if (sdi->mode == ANALOG && probe->enabled) {
+                ret = daq_switch_channel_on(sdi, probe);
+                if (ret != SR_OK)
+                    sr_err("%s: Switch on channel %d command failed!", __func__, probe->index);
+            }
         }
     }
 
@@ -2084,39 +2149,31 @@ static int dev_acquisition_start(struct sr_dev_inst *sdi, void *cb_data)
     if ((ret = dsl_start_transfers(devc->cb_data)) != SR_OK) {
         sr_err("%s: Could not submit usb transfer"
                "(%d)%d", __func__, ret, errno);
+        dsl_cancel_transfers(devc, drvc->sr_ctx->libusb_ctx);
         return ret;
     }
 
     /* setup callback function for data transfer */
-    lupfd = libusb_get_pollfds(drvc->sr_ctx->libusb_ctx);
-    for (i = 0; lupfd[i]; i++);
-
-    if (!(devc->usbfd = g_try_malloc0(sizeof(struct libusb_pollfd) * (i + 1)))){
-        sr_err("%s,ERROR:failed to alloc memory.", __func__);
-    	return SR_ERR;
+    if ((ret = dsl_add_sources(sdi, drvc->sr_ctx->libusb_ctx, receive_data)) != SR_OK) {
+        dsl_cancel_transfers(devc, drvc->sr_ctx->libusb_ctx);
+        return ret;
     }
-
-    for (i = 0; lupfd[i]; i++) {
-        sr_source_add(lupfd[i]->fd, lupfd[i]->events,
-                  dsl_get_timeout(sdi), receive_data, sdi);
-        devc->usbfd[i] = lupfd[i]->fd;
-    }
-
-    devc->usbfd[i] = -1;
-    g_free(lupfd);
 
     wr_cmd.header.dest = DSL_CTL_START;
     wr_cmd.header.size = 0;
     if ((ret = command_ctl_wr(usb->devhdl, wr_cmd)) != SR_OK) {
-        devc->status = DSL_ERROR;
-        devc->abort = TRUE;
+        remove_sources(devc);
+        dsl_cancel_transfers(devc, drvc->sr_ctx->libusb_ctx);
         return ret;
     }
-    devc->status = DSL_START;
+    /* The first transfer may be back already. */
+    g_atomic_int_compare_and_exchange(&devc->status, DSL_INIT, DSL_START);
 
 	/* Send header packet to the session bus. */
     //std_session_send_df_header(cb_data, LOG_PREFIX);
     std_session_send_df_header(sdi, LOG_PREFIX);
+
+    dsl_acquisition_started(devc);
 
     return SR_OK;
 }

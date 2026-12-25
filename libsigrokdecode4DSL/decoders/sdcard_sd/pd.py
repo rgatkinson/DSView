@@ -134,7 +134,10 @@ class Decoder(srd.Decoder):
         self.putt([r, ['Response: %s' % r.name.split('_')[1]]])
 
     def cmd_name(self, cmd):
-        c = acmd_names if self.is_acmd else cmd_names
+        # A response has the name of the command that it answers. There is
+        # no ACMD55, it is CMD55 in ACMD mode, too.
+        is_acmd = self.is_acmd if self.is_from_host() else self.last_cmd >= Ann.ACMD0
+        c = acmd_names if is_acmd and cmd != 55 else cmd_names
         return c.get(cmd, 'Unknown')
 
     def get_token_bits(self, cmd_pin, n):
@@ -212,6 +215,8 @@ class Decoder(srd.Decoder):
         self.handle_common_token_fields()
 
         # Handle command.
+        if self.cmd == 55:
+            self.is_acmd = False
         s = 'ACMD' if self.is_acmd else 'CMD'
         self.cmd_str = '%s%d (%s)' % (s, self.cmd, self.cmd_name(self.cmd))
         if hasattr(self, 'handle_%s%d' % (s.lower(), self.cmd)):
@@ -246,7 +251,7 @@ class Decoder(srd.Decoder):
     def handle_cmd7(self):
         # CMD7 (SELECT/DESELECT_CARD) -> R1b
         self.putc('Select / deselect card')
-        self.token, self.state = [], St.GET_RESPONSE_R6
+        self.token, self.state = [], St.GET_RESPONSE_R1B
 
     def handle_cmd8(self):
         # CMD8 (SEND_IF_COND) -> R7
@@ -294,13 +299,13 @@ class Decoder(srd.Decoder):
 
     def handle_acmd6(self):
         # ACMD6 (SET_BUS_WIDTH) -> R1
-        self.putc('Read SD config register (SCR)')
+        self.putc('Set the data bus width')
         self.token, self.state = [], St.GET_RESPONSE_R1
 
     def handle_acmd13(self):
         # ACMD13 (SD_STATUS) -> R1
         self.puta(0, 31, [Ann.DECODED_F, ['Stuff bits', 'Stuff', 'SB', 'S']])
-        self.putc('Set SD status')
+        self.putc('Send SD status')
         self.token, self.state = [], St.GET_RESPONSE_R1
 
     def handle_acmd41(self):
@@ -382,13 +387,23 @@ class Decoder(srd.Decoder):
         self.putf(57, 57, [Ann.R_CSD_WRITE_BLK_MISALIGN, ['Write block misalignment', 'WRITE_BLK_MISALIGN']])
         self.putf(58, 58, [Ann.R_CSD_READ_BLK_MISALIGN, ['Read block misalignment', 'READ_BLK_MISALIGN']])
         self.putf(59, 59, [Ann.R_CSD_DSR_IMP, ['DSR implemented', 'DSR_IMP']])
-        self.putf(60, 61, [Ann.R_CSD_RSVD, ['Reserved', 'RSVD', 'R']])
-        self.putf(62, 73, [Ann.R_CSD_C_SIZE, ['Device size', 'C_SIZE']])
-        self.putf(74, 76, [Ann.R_CSD_VDD_R_CURR_MIN, ['Max. read current @VDD min', 'VDD_R_CURR_MIN']])
-        self.putf(77, 79, [Ann.R_CSD_VDD_R_CURR_MAX, ['Max. read current @VDD max', 'VDD_R_CURR_MAX']])
-        self.putf(80, 82, [Ann.R_CSD_VDD_W_CURR_MIN, ['Max. write current @VDD min', 'VDD_W_CURR_MIN']])
-        self.putf(83, 85, [Ann.R_CSD_VDD_W_CURR_MAX, ['Max. write current @VDD max', 'VDD_W_CURR_MAX']])
-        self.putf(86, 88, [Ann.R_CSD_C_SIZE_MULT, ['Device size multiplier', 'C_SIZE_MULT']])
+        if (self.token[8].bit, self.token[9].bit) == (0, 1):
+            # CSD version 2.0: SDHC and SDXC cards.
+            self.putf(60, 65, [Ann.R_CSD_RSVD, ['Reserved', 'RSVD', 'R']])
+            self.putf(66, 87, [Ann.R_CSD_C_SIZE, ['Device size', 'C_SIZE']])
+            self.putf(88, 88, [Ann.R_CSD_RSVD, ['Reserved', 'RSVD', 'R']])
+        elif (self.token[8].bit, self.token[9].bit) == (1, 0):
+            # CSD version 3.0: SDUC cards.
+            self.putf(60, 87, [Ann.R_CSD_C_SIZE, ['Device size', 'C_SIZE']])
+            self.putf(88, 88, [Ann.R_CSD_RSVD, ['Reserved', 'RSVD', 'R']])
+        else:
+            self.putf(60, 61, [Ann.R_CSD_RSVD, ['Reserved', 'RSVD', 'R']])
+            self.putf(62, 73, [Ann.R_CSD_C_SIZE, ['Device size', 'C_SIZE']])
+            self.putf(74, 76, [Ann.R_CSD_VDD_R_CURR_MIN, ['Max. read current @VDD min', 'VDD_R_CURR_MIN']])
+            self.putf(77, 79, [Ann.R_CSD_VDD_R_CURR_MAX, ['Max. read current @VDD max', 'VDD_R_CURR_MAX']])
+            self.putf(80, 82, [Ann.R_CSD_VDD_W_CURR_MIN, ['Max. write current @VDD min', 'VDD_W_CURR_MIN']])
+            self.putf(83, 85, [Ann.R_CSD_VDD_W_CURR_MAX, ['Max. write current @VDD max', 'VDD_W_CURR_MAX']])
+            self.putf(86, 88, [Ann.R_CSD_C_SIZE_MULT, ['Device size multiplier', 'C_SIZE_MULT']])
         self.putf(89, 89, [Ann.R_CSD_ERASE_BLK_EN, ['Erase single block enable', 'ERASE_BLK_EN']])
         self.putf(90, 96, [Ann.R_CSD_SECTOR_SIZE, ['Erase sector size', 'SECTOR_SIZE']])
         self.putf(97, 103, [Ann.R_CSD_WP_GRP_SIZE, ['Write protect group size', 'WP_GRP_SIZE']])
@@ -438,6 +453,7 @@ class Decoder(srd.Decoder):
         self.handle_common_token_fields()
         self.puta(0, 31, [Ann.DECODED_F, ['Card status', 'Status', 'S']])
         self.putr(Ann.RESPONSE_R1B)
+        self.handle_reg_status()
         self.token, self.state = [], St.GET_COMMAND_TOKEN
 
     def handle_response_r2(self, cmd_pin):

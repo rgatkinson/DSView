@@ -96,10 +96,10 @@ class Decoder(srd.Decoder):
         self.putb(self.bits[5], [4, ['Toggle: %d' % self.bits[5][3]]])
 
     def handle_package(self):
+        if len(self.bits) <= 6:
+            return
         # Sync and start bits have to be 1.
         if self.bits[0][3] == 0 or self.bits[1][3] == 0:
-            return
-        if len(self.bits) <= 6:
             return
 
         if self.mode == 0 and len(self.bits) == 22: # Mode 0 standard
@@ -160,6 +160,7 @@ class Decoder(srd.Decoder):
             if len(self.deltas) < 2:
                 continue
 
+            num_bits = len(self.bits)
             if self.deltas[-2:] == [6, 2]:
                 self.state = 'SYNC'
                 num_edges = 0
@@ -193,7 +194,8 @@ class Decoder(srd.Decoder):
                     self.putb(self.bits[-1], [0, ['%d' % value]]) # Add bit.
 
             if len(self.bits) > 0:
-                self.handle_bit()
+                if len(self.bits) != num_bits: # Not every edge adds a bit.
+                    self.handle_bit()
                 if self.state == 'IDLE':
                     self.handle_package()
 

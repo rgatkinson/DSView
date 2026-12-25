@@ -81,7 +81,7 @@ class Decoder(srd.Decoder):
         self.mod_str2 = ['Direct', 'PSK1', 'PSK2', 'PSK3', 'FSK1', 'FSK2',
                          'FSK1a', 'FSK2a']
         self.pskcf_str = ['RF/2', 'RF/4', 'RF/8', 'Reserved']
-        self.em4100_decode1_partial = 0
+        self.em4100_decode1_partial = None # Set if block 1 was seen.
 
     def metadata(self, key, value):
         if key == srd.SRD_CONF_SAMPLERATE:
@@ -158,11 +158,11 @@ class Decoder(srd.Decoder):
                  self.out_ann, [10, ['Partial nibble']])
 
     def em4100_decode2(self, idx):
-        if self.em4100_decode1_partial != 0:
+        if self.em4100_decode1_partial is not None:
             bits = self.em4100_decode1_partial + self.bits_pos[idx][0]
             self.put(self.bits_pos[idx][1], self.bits_pos[idx][2],
                      self.out_ann, [10, ['%X' % bits]])
-            self.em4100_decode1_partial = 0
+            self.em4100_decode1_partial = None
         else:
             self.put(self.bits_pos[idx][1], self.bits_pos[idx][2],
                      self.out_ann, [10, ['Partial nibble']])
@@ -261,17 +261,24 @@ class Decoder(srd.Decoder):
         if not self.samplerate:
             raise SamplerateError('Cannot decode without samplerate.')
 
-        self.last_samplenum = 0
+        # The first sample is not sample 0 if only a region is decoded.
+        self.wait()
+
+        self.last_samplenum = self.samplenum
         self.lastlast_samplenum = 0
         self.last_edge = 0
         self.oldpl = 0
         self.oldpp = 0
-        self.oldsamplenum = 0
+        self.oldsamplenum = self.samplenum
         self.last_bit_pos = 0
         self.old_gap_start = 0
         self.old_gap_end = 0
         self.gap_detected = 0
         self.bit_nr = 0
+
+        # A region can start in the middle of the start gap. Only a part of the
+        # gap is seen then, but that is still longer than a period of the carrier.
+        startgap = self.startgap if self.samplenum == 0 else 2 * self.field_clock
 
         while True:
             (pin,) = self.wait({0: 'e'})
@@ -293,11 +300,13 @@ class Decoder(srd.Decoder):
                     self.put_fields()
 
             if self.state == 'START_GAP':
-                if pl > self.startgap:
+                if pl > startgap:
                     self.gap_detected = 1
                     self.put(self.last_samplenum, self.samplenum,
                              self.out_ann, [1, ['Start gap']])
                     self.state = 'WRITE_GAP'
+                    # There is no bit before the start gap.
+                    self.old_gap_end = self.last_samplenum
 
             if self.gap_detected == 1:
                 self.gap_detected = 0
@@ -320,6 +329,7 @@ class Decoder(srd.Decoder):
                 self.old_gap_start = self.last_samplenum
                 self.old_gap_end = self.samplenum
 
+            startgap = self.startgap
             self.oldpl = pl
             self.oldpp = pp
             self.oldsamplenum = self.samplenum

@@ -43,6 +43,12 @@ struct srd_session {
 
     /* List of frontend callbacks to receive decoder output. */
     GSList *callbacks;
+
+    /*
+     * The first error of a decoder that could not be returned at once,
+     * srd_session_start() or srd_session_end() returns it.
+     */
+    char *error;
 };
 
 /**
@@ -135,6 +141,7 @@ enum srd_output_type {
 	SRD_OUTPUT_PYTHON,
 	SRD_OUTPUT_BINARY,
 	SRD_OUTPUT_META,
+	SRD_OUTPUT_LOGIC,
 };
 
 enum srd_configkey {
@@ -312,7 +319,7 @@ struct srd_decoder_inst {
     /** First entry of wait(). */
     gboolean first_pos;
 
-    /** skip zero flag. */
+    /** Indicates whether one of the conditions has a skip of zero samples. */
     gboolean skip_zero;
 
 	/** Indicates the current state of the decoder stack. */

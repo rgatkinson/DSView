@@ -93,7 +93,14 @@ public:
 	 **/
     void paint_mid(QPainter &p, int left, int right, QColor fore, QColor back);
 
-    bool measure(const QPointF &p, uint64_t &index0, uint64_t &index1, uint64_t &index2);
+    /**
+     * Finds the last edge up to the position, and the next two.
+     * @param index0 the first sample, if there is no edge before the position.
+     * @param index1 the end of the data, if there is no edge behind the position.
+     * @param index2 0, if the three edges are not all there.
+     * @param width_known set to false if index0 or index1 is no edge.
+     **/
+    bool measure(const QPointF &p, uint64_t &index0, uint64_t &index1, uint64_t &index2, bool *width_known = NULL);
 
     bool is_by_edge(const QPointF &p, uint64_t &index, int radius);
 

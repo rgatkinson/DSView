@@ -138,8 +138,8 @@ XMIT_TECH = [
     '1310 nm FP',
     '1310 nm DFB',
     '1550 nm DFB',
-    '1310 nm EML'
-    '1550 nm EML'
+    '1310 nm EML',
+    '1550 nm EML',
     'copper',
 ]
 

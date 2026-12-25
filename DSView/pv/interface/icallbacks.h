@@ -89,8 +89,9 @@ public:
 #define DSV_MSG_DATA_POOL_CHANGED       6013
 
 #define DSV_MSG_TRIG_NEXT_COLLECT       7001
-#define DSV_MSG_SAVE_COMPLETE           7002
+#define DSV_MSG_SAVE_COMPLETE           7002 //The capture is in a file.
 #define DSV_MSG_STORE_CONF_PREV         7003
+#define DSV_MSG_SAVE_NOT_DONE           7004 //Cancelled, failed, or it was an export.
 
 #define DSV_MSG_CLEAR_DECODE_DATA       8001
 

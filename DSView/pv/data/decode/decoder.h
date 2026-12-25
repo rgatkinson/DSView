@@ -29,6 +29,7 @@
 #include <sstream>
 #include <iostream>
 #include <vector>  
+#include <mutex>
 #include <glib.h>
 
 struct srd_decoder;
@@ -62,6 +63,7 @@ public:
     }
 
     inline bool have_probes(){
+        std::lock_guard<std::mutex> lock(_mutex);
         return _probes.size() > 0;
     }
 
@@ -111,9 +113,12 @@ public:
 
 private:
 	const srd_decoder *const _decoder;
+
+    // For commit() in the GUI thread and the reading of _probes and _options in the decode thread.
+    std::mutex  _mutex;
  
     std::map<const srd_channel*, int>   _probes;
-	std::map<std::string, GVariant*>    _options;
+	std::map<std::string, GVariant*>    _options; //with a reference to each value, like _options_back
     std::map<const srd_channel*, int>   _probes_back;
     std::map<std::string, GVariant*>    _options_back;
 

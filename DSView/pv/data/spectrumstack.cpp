@@ -61,6 +61,10 @@ void SpectrumStack::clear()
 
 void SpectrumStack::init()
 {
+    std::lock_guard<std::mutex> lock(_mutex);
+
+    // There is no result until the next calc_fft(). The vectors must keep their size for it.
+    _spectrum_state = Init;
 }
 
 int SpectrumStack::get_index()
@@ -75,10 +79,16 @@ uint64_t SpectrumStack::get_sample_num()
 
 void SpectrumStack::set_sample_num(uint64_t num)
 {
+    std::lock_guard<std::mutex> lock(_mutex);
+
+    _spectrum_state = Init;
     _sample_num = num;
     _xn.resize(_sample_num);
     _xk.resize(_sample_num);
     _power_spectrum.resize(_sample_num/2+1);
+
+    if (_fft_plan)
+        fftw_destroy_plan(_fft_plan);
     _fft_plan = fftw_plan_r2r_1d(_sample_num, _xn.data(), _xk.data(),
                                  FFTW_R2HC, FFTW_ESTIMATE);
 }
@@ -90,6 +100,7 @@ int SpectrumStack::get_windows_index()
 
 void SpectrumStack::set_windows_index(int index)
 {
+    std::lock_guard<std::mutex> lock(_mutex);
     _windows_index = index;
 }
 
@@ -110,11 +121,14 @@ int SpectrumStack::get_sample_interval()
 
 void SpectrumStack::set_sample_interval(int interval)
 {
+    std::lock_guard<std::mutex> lock(_mutex);
     _sample_interval = interval;
 }
 
 const std::vector<double> SpectrumStack::get_fft_spectrum()
 {
+    std::lock_guard<std::mutex> lock(_mutex);
+
     std::vector<double> empty;
     if (_spectrum_state == Stopped)
         return _power_spectrum;
@@ -124,6 +138,8 @@ const std::vector<double> SpectrumStack::get_fft_spectrum()
 
 double SpectrumStack::get_fft_spectrum(uint64_t index)
 {
+    std::lock_guard<std::mutex> lock(_mutex);
+
     double ret = -1;
     if (_spectrum_state == Stopped && index < _power_spectrum.size())
         ret = _power_spectrum[index];
@@ -133,6 +149,9 @@ double SpectrumStack::get_fft_spectrum(uint64_t index)
 
 void SpectrumStack::calc_fft()
 {
+    // It runs in the collect thread, while the GUI thread may change the settings.
+    std::lock_guard<std::mutex> lock(_mutex);
+
     _spectrum_state = Running;
     // Get the dso data
     pv::data::DsoSnapshot *data = NULL;
@@ -148,7 +167,8 @@ void SpectrumStack::calc_fft()
         }
     }
 
-    if (data == NULL || data->empty())
+    // The channel can have been switched on after the capture.
+    if (data == NULL || data->empty() || !data->has_data(_index))
         return;
 
     if (data->get_sample_count() < _sample_num * _sample_interval)
@@ -161,8 +181,8 @@ void SpectrumStack::calc_fft()
 
     // prepare _xn data
     const int offset = dsoSig->get_hw_offset();
-    const double vscale = dsoSig->get_vDialValue() * dsoSig->get_factor() * DS_CONF_DSO_VDIVS / (1000*255.0);
-    const uint16_t step = _sample_interval;
+    const double vscale = dsoSig->get_capture_vdiv() * dsoSig->get_factor() * DS_CONF_DSO_VDIVS / (1000 * (dsoSig->get_ref_max() - dsoSig->get_ref_min()));
+    const uint64_t step = _sample_interval;
     const uint8_t *const samples = data->get_samples(0, _sample_num*_sample_interval-1, _index);
     double wsum = 0;
     

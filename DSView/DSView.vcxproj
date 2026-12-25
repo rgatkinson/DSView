@@ -300,7 +300,8 @@
     <ClInclude Include="pv\winnativewidget.h" />
     <ClInclude Include="pv\wintaskbarbutton.h" />
   </ItemGroup>
-  <!-- Resources, for rcc: the icons, the styles and the translations of Qt's own texts. -->
+  <!-- Resources, for rcc: the icons, the styles and the translations of the texts in tr(),
+       Qt's (qt_25.qm) and DSView's (my_25.qm). DSView's other texts are in lang\. -->
   <ItemGroup>
     <CustomBuild Include="DSView.qrc">
       <FileType>Document</FileType>

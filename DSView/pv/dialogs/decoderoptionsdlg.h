@@ -24,6 +24,7 @@
 
 #include <QObject>
 #include <QWidget>
+#include <list>
 #include <vector>
 #include <QString>
 
@@ -67,6 +68,7 @@ private:
 		const DsComboBox *_combo;
         const pv::data::decode::Decoder *_decoder;
 		const srd_channel *_pdch;
+		bool _required;
 	};
 
 public:
@@ -105,7 +107,7 @@ private:
             QWidget *parent, QFormLayout *form);
 
     void commit_probes();    
-    void commit_decoder_probes(data::decode::Decoder *dec);
+    void commit_decoder_probes(data::decode::Decoder *dec, std::list<int> &index_list);
     void update_decode_range(); 
  
 private slots:
@@ -120,6 +122,8 @@ private:
     view::DecodeTrace   *_trace;
     uint64_t     _cursor1; //cursor key
     uint64_t     _cursor2;
+    uint64_t     _decode_start;
+    uint64_t     _decode_end;
     int          _contentHeight;
     
     std::vector<ProbeSelector> _probe_selectors;

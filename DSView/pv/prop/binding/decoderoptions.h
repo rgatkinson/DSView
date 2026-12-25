@@ -24,6 +24,8 @@
 
 #include "binding.h"
 #include <QFont>
+#include <map>
+#include <string>
 
 #include "../property.h"
 
@@ -47,9 +49,14 @@ public:
 	DecoderOptions(pv::data::DecoderStack *decoder_stack,
 		pv::data::decode::Decoder* decoder);
 
+	~DecoderOptions();
+
     GVariant* getter(const char *id);
 
+    // Keeps the value here, the decoder gets it from apply_changes().
     void setter(const char *id, GVariant *value);
+
+    void apply_changes();
 
 private:
 	static Property* bind_enum(const QString &name,
@@ -60,6 +67,7 @@ private:
 
 private:
 	pv::data::decode::Decoder 	*_decoder;
+	std::map<std::string, GVariant*> _changes;
 };
 
 } // binding

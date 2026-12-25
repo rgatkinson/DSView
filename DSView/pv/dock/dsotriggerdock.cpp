@@ -408,9 +408,17 @@ void DsoTriggerDock::update_view()
     if (_session->get_device()->get_config_byte(
                                             SR_CONF_HORIZ_TRIGGERPOS, pos)) {
         _position_slider->setValue(pos);
+        // The slider reports only a change, and it is at 1 from the start.
+        _position_spinBox->setValue(_position_slider->value());
     }
 
+    // A settings file can hold a source or a slope that does not exist. Then the default takes
+    // its place, here and in the device.
     if (_session->get_device()->get_config_byte(SR_CONF_TRIGGER_SOURCE, src)) {
+        if (_source_group->button(src) == NULL) {
+            src = DSO_TRIGGER_AUTO;
+            _session->get_device()->set_config_byte(SR_CONF_TRIGGER_SOURCE, src);
+        }
         _source_group->button(src)->setChecked(true);
     }
 
@@ -439,6 +447,10 @@ void DsoTriggerDock::update_view()
     ret = _session->get_device()->get_config_byte(
                                                 SR_CONF_TRIGGER_SLOPE, slope);
     if (ret) {
+        if (_type_group->button(slope) == NULL) {
+            slope = DSO_TRIGGER_RISING;
+            _session->get_device()->set_config_byte(SR_CONF_TRIGGER_SLOPE, slope);
+        }
         _type_group->button(slope)->setChecked(true);
     }
 
@@ -459,10 +471,14 @@ void DsoTriggerDock::update_view()
             }
         }
 
-        if (_holdoff_comboBox->currentData().toDouble() == 1000000000)
+        if (_holdoff_comboBox->currentData().toDouble() == 1000000000){
             _holdoff_slider->setRange(0, 10);
-        else 
+            _holdoff_spinBox->setRange(0, 10);
+        }
+        else{
             _holdoff_slider->setRange(0, 999);
+            _holdoff_spinBox->setRange(0, 999);
+        }
         
         auto v1 = holdoff * 10.0 / _holdoff_comboBox->currentData().toDouble();
         _holdoff_spinBox->setValue(v1);

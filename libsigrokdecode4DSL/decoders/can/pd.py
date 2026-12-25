@@ -131,6 +131,7 @@ class Decoder(srd.Decoder):
         self.frame_bytes = []
         self.rtr_type = None
         self.rtr = None
+        self.stuff_error = False
 
     # Poor man's clock synchronization. Use signal edges which change to
     # dominant state in rather simple ways. This naive approach is neither
@@ -157,12 +158,22 @@ class Decoder(srd.Decoder):
         last_6_bits = self.rawbits[-6:]
         if last_6_bits in ([1, 1, 1, 1, 1, 1], [0, 0, 0, 0, 0, 0]):
             self.putx([16, ['Stuff Error' ,'Error','E']])
+            self.stuff_error = True
         if last_6_bits not in ([0, 0, 0, 0, 0, 1], [1, 1, 1, 1, 1, 0]):
             return False
 
         # Stuff bit. Keep it in self.rawbits, but drop it from self.bits.
         self.bits.pop() # Drop last bit.
         return True
+
+    # Nodes that see an error break the frame off with six equal bits, nothing
+    # else of it comes then. The next frame, often a new attempt, starts after
+    # 11 recessive bits: the error delimiter has 8, the intermission 3.
+    def give_up_frame(self):
+        # If the six bits were recessive, they are the first ones of the 11.
+        self.ss_recessive = self.samplenum - self.sample_point - 5 * self.bit_width
+        self.reset_variables()
+        self.state = 'WAIT IDLE'
 
     def is_valid_crc(self, crc_bits):
         return True # TODO
@@ -257,7 +268,6 @@ class Decoder(srd.Decoder):
             self.last_databit = self.dlc_start + 3 + (dlc2len(self.dlc) * 8)
             #if rtr == remote then dlc = 0
             if self.dlc != 0 and self.rtr_type == 'remote':
-                self.putb([16, ['Data length code (DLC) != 0 is not allowed']])
                 self.dlc = 0
                 self.last_databit = self.dlc_start + 3 + (dlc2len(self.dlc) * 8)
             #if dlc > 8 then dlc = 8
@@ -394,6 +404,10 @@ class Decoder(srd.Decoder):
         else:
             self.putx([17, [str(can_rx)]])
 
+        if self.stuff_error:
+            self.give_up_frame()
+            return
+
         # Bit 0: Start of frame (SOF) bit
         if bitnum == 0:
             self.ss_packet = self.samplenum
@@ -457,6 +471,17 @@ class Decoder(srd.Decoder):
                 self.sof = self.samplenum
                 self.dom_edge_seen(force = True)
                 self.state = 'GET BITS'
+            elif self.state == 'WAIT IDLE':
+                # Look for a dominant state after 11 recessive bits, or half a
+                # bit less, since no two clocks are quite the same.
+                if can_rx == 0:
+                    (can_rx,) = self.wait({0: 'h'})
+                    self.ss_recessive = self.samplenum
+                (can_rx,) = self.wait({0: 'f'})
+                if self.samplenum - self.ss_recessive >= 10.5 * self.bit_width:
+                    self.sof = self.samplenum
+                    self.dom_edge_seen(force = True)
+                    self.state = 'GET BITS'
             elif self.state == 'GET BITS':
                 # Wait until we're in the correct bit/sampling position.
                 pos = self.get_sample_point(self.curbit)

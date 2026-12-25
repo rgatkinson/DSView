@@ -22,6 +22,10 @@
 from . import irmp_library
 import sigrokdecode as srd
 
+# This decoder is nothing without the IRMP library. If it can't be loaded, the
+# exception keeps the decoder out of the list that is offered to the user.
+irmp_library.IrmpLibrary()
+
 class SamplerateError(Exception):
     pass
 
@@ -63,8 +67,9 @@ class Decoder(srd.Decoder):
         cmd = data['command']
         repeat = data['repeat']
         release = data['release']
-        ss = data['start'] * self.rate_factor
-        es = data['end'] * self.rate_factor
+        # The library counts from the first sample that it got.
+        ss = self.first_samplenum + data['start'] * self.rate_factor
+        es = self.first_samplenum + data['end'] * self.rate_factor
 
         # Prepare display texts for several zoom levels.
         # Implementor's note: Keep list lengths for flags aligned during
@@ -128,6 +133,7 @@ class Decoder(srd.Decoder):
         active = 0 if self.options['polarity'] == 'active-low' else 1
 
         ir, = self.wait()
+        self.first_samplenum = self.samplenum
         with self.irmp:
             self.irmp.reset_state()
             while True:

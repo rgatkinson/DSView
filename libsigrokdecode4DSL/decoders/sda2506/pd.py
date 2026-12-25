@@ -103,8 +103,10 @@ class Decoder(srd.Decoder):
             elif (self.matched & (0b1 << 0)) and ce == 0 and clk == 0:
                 # Falling clk edge and data mode.
                 bitstart = self.samplenum
-                (clk, d, ce) = self.wait([{'skip': int(2.5 * (1e6 / self.samplerate))}, {0: 'r'}, {2: 'e'}]) # Wait 25 us for data ready.
-                if (self.matched & (0b1 << 2)) and not (self.matched & 0b011):
+                # Wait 2.5 us for data ready, but at least one sample.
+                (clk, d, ce) = self.wait([{'skip': max(1, int(self.samplerate * 2.5e-6))}, {0: 'r'}, {2: 'e'}])
+                if (self.matched & (0b1 << 0)) and not (self.matched & 0b110):
+                    # The bit lasts until the next rising clk edge.
                     self.wait([{0: 'r'}, {2: 'e'}])
                 if len(self.databits) == 0:
                     self.datastart = bitstart

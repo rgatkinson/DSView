@@ -21,6 +21,9 @@ import sigrokdecode as srd
 
 input_voltage_format = ['%.6fV', '%.2fV']
 
+class ChannelError(Exception):
+    pass
+
 class Decoder(srd.Decoder):
     api_version = 3
     id = 'ltc242x'
@@ -48,6 +51,7 @@ class Decoder(srd.Decoder):
 
     def reset(self):
         self.data = 0
+        self.bitcount = 0
         self.ss, self.es = 0, 0
 
     def start(self):
@@ -56,7 +60,7 @@ class Decoder(srd.Decoder):
     def handle_input_voltage(self, data):
         input_voltage = data & 0x3FFFFF
         input_voltage = -(2**21 - input_voltage)
-        input_voltage = (input_voltage / 0xfffff) * self.options['vref']
+        input_voltage = (input_voltage / 0x100000) * self.options['vref']
         ann = []
         for format in input_voltage_format:
             ann.append(format % input_voltage)
@@ -72,14 +76,26 @@ class Decoder(srd.Decoder):
             if cs_old is not None and cs_old == 0 and cs_new == 1:
                 self.es = es
                 self.data >>= 1
-                self.handle_input_voltage(self.data)
+                # A result has 24 bits and begins with a 0. With fewer the host
+                # only polled for the end of the conversion, or gave up the
+                # transfer. While a conversion runs, before or after the result,
+                # the chip sends ones.
+                while self.bitcount >= 24:
+                    if not self.data & (1 << (self.bitcount - 1)):
+                        self.handle_input_voltage(self.data >> (self.bitcount - 24))
+                        break
+                    self.bitcount -= 1
 
                 self.data = 0
-            elif cs_old is not None and cs_old == 1 and cs_new == 0:
+                self.bitcount = 0
+            elif cs_new == 0:
                 self.ss = ss
 
         elif ptype == 'BITS':
             miso = data[2]
+            if miso is None:
+                raise ChannelError('MISO pin required.')
+            self.bitcount += len(miso)
             for bit in reversed(miso):
                 self.data = self.data | bit[0]
 

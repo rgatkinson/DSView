@@ -48,6 +48,10 @@ namespace pv {
 
 class SigSession;
 
+namespace data {
+    class LogicSnapshot;
+}
+
 namespace view {
     class View;
 }
@@ -82,6 +86,9 @@ public slots:
     void on_next();
     void on_set();
     void on_progress_cancel();
+
+private:
+    bool check_pattern(data::LogicSnapshot *snapshot, bool &has_edge);
 
 private:
     SigSession *_session;

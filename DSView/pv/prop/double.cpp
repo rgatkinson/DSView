@@ -64,12 +64,7 @@ QWidget* Double::get_widget(QWidget *parent, bool auto_commit)
 	if (_step)
 		_spin_box->setSingleStep(*_step);
 
-	GVariant *const value = _getter ? _getter() : NULL;
-
-	if (value) {
-		_spin_box->setValue(g_variant_get_double(value));
-		g_variant_unref(value);
-	}
+	update_widget();
 
     if (auto_commit) {
         connect(_spin_box, SIGNAL(valueChanged(double)),
@@ -77,6 +72,19 @@ QWidget* Double::get_widget(QWidget *parent, bool auto_commit)
     }
 
 	return _spin_box;
+}
+
+void Double::update_widget()
+{
+	if (!_spin_box)
+		return;
+
+	GVariant *const value = _getter ? _getter() : NULL;
+
+	if (value) {
+		_spin_box->setValue(g_variant_get_double(value));
+		g_variant_unref(value);
+	}
 }
 
 void Double::commit()

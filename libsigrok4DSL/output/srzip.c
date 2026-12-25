@@ -75,6 +75,8 @@ static int init(struct sr_output *o, GHashTable *options)
 static int add_file_from_buffer(zipFile zipArchive, zip_fileinfo *zi, const char *innerFile, 
 			const char *buffer, unsigned int buferSize)
 {
+    int ret, close_ret;
+
     assert(buffer);
     assert(innerFile);
     assert(zipArchive);
@@ -85,36 +87,49 @@ static int add_file_from_buffer(zipFile zipArchive, zip_fileinfo *zi, const char
         level = Z_DEFAULT_COMPRESSION;
     }
 
-    zipOpenNewFileInZip(zipArchive,innerFile,zi,
+    ret = zipOpenNewFileInZip(zipArchive,innerFile,zi,
                                 NULL,0,NULL,0,NULL ,
                                 Z_DEFLATED,
                                 level);
 
-    zipWriteInFileInZip(zipArchive, buffer, (unsigned int)buferSize);
+    if (ret == ZIP_OK){
+        /* Closing succeeds even if the data could not be written. */
+        ret = zipWriteInFileInZip(zipArchive, buffer, (unsigned int)buferSize);
+        close_ret = zipCloseFileInZip(zipArchive);
+        if (ret == ZIP_OK)
+            ret = close_ret;
+    }
 
-    zipCloseFileInZip(zipArchive);
+    if (ret != ZIP_OK){
+        sr_err("Failed to write \"%s\" to the archive, error:%d", innerFile, ret);
+        return SR_ERR;
+    }
 
-    return 0;
+    return SR_OK;
 }
 
 /*
  add meta file to archive
 */
-static void save_meta_file(const struct sr_output *o)
+static int save_meta_file(const struct sr_output *o)
 {
 	struct out_context *outc;
 	char *metabuf;
 	gsize metalen;
+	int ret;
 
 	outc = o->priv;
+	ret = SR_OK;
 
 	if (outc->meta != NULL && outc->zipArchive != NULL){
 		metabuf = g_key_file_to_data(outc->meta, &metalen, NULL);
-		add_file_from_buffer(outc->zipArchive, &outc->zi, "metadata", metabuf, metalen);
+		ret = add_file_from_buffer(outc->zipArchive, &outc->zi, "metadata", metabuf, metalen);
 		g_free(metabuf); 
 		g_key_file_free(outc->meta);
 		outc->meta = NULL;
 	}
+
+	return ret;
 }
 
 /*
@@ -171,7 +186,8 @@ static int create_archive(const struct sr_output *o)
 
 	/* "version" */
 	version[0] = '2';	
-	add_file_from_buffer(outc->zipArchive, zi, "version", version, 1);
+	if (add_file_from_buffer(outc->zipArchive, zi, "version", version, 1) != SR_OK)
+		return SR_ERR;
 
 	/* init "metadata" */
 	meta = g_key_file_new();
@@ -203,6 +219,9 @@ static int create_archive(const struct sr_output *o)
 	g_key_file_set_string(meta, devgroup, "samplerate", s);
 	g_free(s);
 
+	/* To a reader, "probeN" is bit N - 1 of a sample, whichever channel that is here. */
+	ch_nr = 0;
+
 	for (l = o->sdi->channels; l; l = l->next) {
 		ch = l->data;
 
@@ -211,7 +230,7 @@ static int create_archive(const struct sr_output *o)
 		}
 
 		s = NULL;
-		ch_nr = ch->index + 1;
+		ch_nr++;
 		s = g_strdup_printf("probe%zu", ch_nr);
 
 		if (s) {
@@ -242,17 +261,16 @@ static int append_archive_data(const struct sr_output *o, const char *buf,
 	if (outc->meta != NULL) { 
 		/* Add unitsize field. */
 		g_key_file_set_integer(outc->meta, "device 1", "unitsize", unitsize);
-		save_meta_file(o);
+		if (save_meta_file(o) != SR_OK)
+			return SR_ERR;
 		outc->meta = NULL;
 	} 
 
 	outc->chunk_index++;
-	snprintf(chunkname, 19, "logic-1-%d", (short)outc->chunk_index);
+	snprintf(chunkname, sizeof(chunkname), "logic-1-%d", outc->chunk_index);
 
-	add_file_from_buffer(outc->zipArchive, &outc->zi, 
+	return add_file_from_buffer(outc->zipArchive, &outc->zi,
 			(const char*)chunkname, buf, length);
-
-	return SR_OK;
 }
 
 static int receive(const struct sr_output *o, const struct sr_datafeed_packet *packet,
@@ -288,6 +306,8 @@ static int receive(const struct sr_output *o, const struct sr_datafeed_packet *p
 		}
 		logic = packet->payload;
 		ret = append_archive_data(o, logic->data, logic->unitsize, logic->length);
+		if (ret != SR_OK)
+			return ret;
 		break;
 	}
 
@@ -297,19 +317,22 @@ static int receive(const struct sr_output *o, const struct sr_datafeed_packet *p
 static int cleanup(struct sr_output *o)
 {
 	struct out_context *outc;
+	int ret;
 
 	outc = o->priv;
+	ret = SR_OK;
 
 	if (outc->zipArchive != NULL){
-		save_meta_file(o);
-		zipClose(outc->zipArchive, NULL);
+		ret = save_meta_file(o);
+		if (zipClose(outc->zipArchive, NULL) != ZIP_OK)
+			ret = SR_ERR;
 	}
 
 	g_free(outc->filename);
 	g_free(outc);
 	o->priv = NULL;
 
-	return SR_OK;
+	return ret;
 }
 
 static struct sr_option options[] = {

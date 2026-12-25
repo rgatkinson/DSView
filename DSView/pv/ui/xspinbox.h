@@ -41,6 +41,10 @@ public:
     XDoubleSpinBox(QWidget *parent);
     ~XDoubleSpinBox();
 
+    QValidator::State validate(QString &input, int &pos) const override;
+    double valueFromText(const QString &text) const override;
+    void fixup(QString &input) const override;
+
 protected:
     QString textFromValue(double val) const override;
 };

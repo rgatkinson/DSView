@@ -3,27 +3,40 @@
 
 usage: python make_python_zip.py <zip file>
 
-It packs the library of the Python that runs it. DSView.Deploy.targets runs it with the installed
-Python that DSView is built with, so that the modules are compiled for the right version.
+It packs the library of the Python that runs it. DSView.Deploy.targets runs it with the
+installed Python that DSView is built with, so that the modules are compiled for the right
+version.
 """
 
+import importlib.util
+import marshal
 import os
-import py_compile
+import struct
 import sys
 import sysconfig
-import tempfile
 import zipfile
 
 # Packages that no decoder can have a use for, in whatever package they are.
 LEFT_OUT = {"ensurepip", "idlelib", "lib2to3", "pydoc_data", "test", "tests", "tkinter", "turtledemo", "venv"}
 
 
+def compile_module(source, name):
+    """Returns the contents of the .pyc file for a module.
+
+    It is not written to a file: a virus scanner can keep a new file open for a moment, and
+    then it can't be replaced by the next one, or deleted."""
+    with open(source, "rb") as f:
+        text = f.read()
+    # The kind of .pyc file that names the time and the size of its source.
+    header = struct.pack("<LLL", 0, int(os.stat(source).st_mtime) & 0xFFFFFFFF, len(text) & 0xFFFFFFFF)
+    code = compile(text, name, "exec", dont_inherit=True)
+    return importlib.util.MAGIC_NUMBER + header + marshal.dumps(code)
+
+
 def make_zip(zip_path):
     library = sysconfig.get_path("stdlib")
     unfinished = zip_path + ".tmp"
-    with tempfile.TemporaryDirectory() as work, zipfile.ZipFile(unfinished, "w", zipfile.ZIP_DEFLATED) as z:
-        # Compile the modules here, not beside their sources, in the installed Python's folder.
-        compiled = os.path.join(work, "module.pyc")
+    with zipfile.ZipFile(unfinished, "w", zipfile.ZIP_DEFLATED) as z:
         for folder, subfolders, files in os.walk(library):
             is_package = lambda name: os.path.exists(os.path.join(folder, name, "__init__.py"))
             subfolders[:] = [s for s in sorted(subfolders) if s not in LEFT_OUT and is_package(s)]
@@ -31,8 +44,7 @@ def make_zip(zip_path):
                 if file.endswith(".py"):
                     source = os.path.join(folder, file)
                     module = os.path.relpath(source, library)
-                    py_compile.compile(source, compiled, dfile=module, doraise=True)
-                    z.write(compiled, module + "c")
+                    z.writestr(module + "c", compile_module(source, module))
     os.replace(unfinished, zip_path)
 
 

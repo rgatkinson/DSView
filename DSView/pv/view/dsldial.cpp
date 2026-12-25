@@ -43,6 +43,7 @@ dslDial::dslDial(const uint64_t div, const uint64_t step,
     _unit = unit;
     _sel = 0;
     _factor = 1;
+    _wheel_shift = 0;
 }
 
 dslDial::~dslDial()
@@ -92,14 +93,13 @@ void dslDial::paint(QPainter &p, QRectF dialRect, QColor dialColor, const QPoint
     auto factor = get_factor();
     auto value = _value[_sel];
     uint64_t displayValue = value  * factor;
-    uint64_t displayIndex = 0; 
+    int displayIndex = 0;
 
-    while(displayValue / _step >= 1) {
+    // The last unit takes all larger values: the factor can come from a file.
+    while(displayValue / _step >= 1 && displayIndex + 1 < _unit.count()) {
         displayValue = displayValue / _step; 
         displayIndex++;
     }
-
-    assert(displayIndex < _unit.count());
    
     pText = QString::number(displayValue) + _unit[displayIndex] + "/div";
 
@@ -182,13 +182,20 @@ uint64_t dslDial::get_value(uint64_t i)
 
 void dslDial::set_value(uint64_t value)
 {
-    assert(_value.contains(value));
-    _sel = _value.indexOf(value, 0);
+    // A value from a file may not be on the dial. The nearest one is the best there is.
+    _sel = 0;
+    for (uint64_t i = 1; i < _div; i++) {
+        const uint64_t cur_diff = value > _value[_sel] ? value - _value[_sel] : _value[_sel] - value;
+        const uint64_t diff = value > _value[i] ? value - _value[i] : _value[i] - value;
+        if (diff < cur_diff)
+            _sel = i;
+    }
 }
 
 void dslDial::set_factor(uint64_t factor)
 {   
-    assert(factor > 0);
+    if (factor == 0)
+        factor = 1;
     
     if (_factor != factor) {
         _factor = factor;
@@ -198,6 +205,23 @@ void dslDial::set_factor(uint64_t factor)
 uint64_t dslDial::get_factor()
 {
     return _factor;
+}
+
+int dslDial::wheel_step(double shift)
+{
+    // What is left of a turn in the other direction doesn't count.
+    if (_wheel_shift * shift < 0)
+        _wheel_shift = 0;
+
+    _wheel_shift += shift;
+
+    // A bit less than the 1.5 of a notch, as the sum of its parts is not exact.
+    if (_wheel_shift > -1.49 && _wheel_shift < 1.49)
+        return 0;
+
+    const int step = _wheel_shift > 0 ? 1 : -1;
+    _wheel_shift = 0;
+    return step;
 }
 
 } // namespace view

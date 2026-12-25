@@ -91,6 +91,7 @@ class Decoder(srd.Decoder):
         self.ss_block = None
         self.es_block = None
         self.done_break = False
+        self.no_stop_bit = False
 
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
@@ -119,7 +120,9 @@ class Decoder(srd.Decoder):
 
     def handle_break(self, value):
         if self.fsm.state not in (LinFsm.State.WaitForBreak, LinFsm.State.Error):
-            if self.wipe_break_null_byte(value):
+            self.wipe_break_null_byte(value)
+            # After a lone break, such as a wake-up signal, there is no header.
+            if len(self.lin_header):
                 self.fsm.transit(LinFsm.State.Checksum)
                 self.handle_checksum()
 
@@ -213,7 +216,11 @@ class Decoder(srd.Decoder):
         return (p0 << 0) | (p1 << 1)
 
     def end(self):
-        if self.done_break and len(self.lin_rsp):
+        # A null byte without a stop bit is from a break that has not ended yet.
+        last = self.lin_rsp or self.lin_header
+        if self.no_stop_bit and last and last[-1][2] == 0:
+            last.pop()
+        if self.done_break and len(self.lin_header):
             self.handle_checksum()
 
     def decode(self, ss, es, data):
@@ -224,6 +231,8 @@ class Decoder(srd.Decoder):
         # Ignore all UART packets except the actual data packets or BREAK.
         if ptype == 'BREAK':
             self.handle_break(pdata)
+        if ptype in ('DATA', 'INVALID STOPBIT', 'BREAK'):
+            self.no_stop_bit = (ptype == 'INVALID STOPBIT')
         if ptype != 'DATA':
             return
 

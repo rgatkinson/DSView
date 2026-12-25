@@ -42,7 +42,7 @@ class Decoder(srd.Decoder):
         self.reset()
 
     def reset(self):
-        self.state = 'IGNORE START REPEAT'
+        self.state = 'IDLE'
         self.data = []
 
     def start(self):
@@ -55,28 +55,38 @@ class Decoder(srd.Decoder):
     def decode(self, ss, es, data):
         cmd, databyte = data
 
-        # State machine.
-        if self.state == 'IGNORE START REPEAT':
-            if cmd != 'START REPEAT':
+        # State machine. The master writes the number of a register and, after a
+        # repeated start, reads its low byte, its high byte and a checksum.
+        if cmd == 'START' or (cmd == 'START REPEAT' and self.state != 'GET START REPEAT'):
+            self.state = 'GET ADDRESS WRITE'
+        elif self.state == 'GET ADDRESS WRITE':
+            if cmd != 'ADDRESS WRITE' or databyte != 0x5A:
                 return
-            self.state = 'IGNORE ADDRESS WRITE'
-        elif self.state == 'IGNORE ADDRESS WRITE':
-            if cmd != 'ADDRESS WRITE':
-                return
-            self.state = 'GET TEMPERATURE'
-        elif self.state == 'GET TEMPERATURE':
+            self.state = 'GET REGISTER'
+        elif self.state == 'GET REGISTER':
             if cmd != 'DATA WRITE':
                 return
-            if len(self.data) == 0:
-                self.data.append(databyte)
+            # Ambient temperature and the temperatures of object 1 and 2.
+            self.state = 'GET START REPEAT' if databyte in (0x06, 0x07, 0x08) else 'IDLE'
+        elif self.state == 'GET START REPEAT':
+            if cmd != 'START REPEAT':
+                return
+            self.state = 'GET ADDRESS READ'
+        elif self.state == 'GET ADDRESS READ':
+            if cmd != 'ADDRESS READ' or databyte != 0x5A:
+                return
+            self.data = []
+            self.state = 'GET TEMPERATURE'
+        elif self.state == 'GET TEMPERATURE':
+            if cmd != 'DATA READ':
+                return
+            self.data.append(databyte)
+            if len(self.data) == 1:
                 self.ss = ss
-            elif len(self.data) == 1:
-                self.data.append(databyte)
-                self.es = es
             else:
+                self.es = es
                 kelvin = (self.data[0] | (self.data[1] << 8)) * 0.02
                 celsius = kelvin - 273.15
                 self.putx([0, ['Temperature: %3.2f °C' % celsius]])
                 self.putx([1, ['Temperature: %3.2f K' % kelvin]])
-                self.state = 'IGNORE START REPEAT'
-                self.data = []
+                self.state = 'IDLE'

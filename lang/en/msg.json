@@ -52,6 +52,10 @@
         "text": "Open file error!"
     },
     {
+        "id": "IDS_MSG_WRITE_FILE_ERROR",
+        "text": "Write file error!"
+    },
+    {
         "id": "IDS_MSG_PROFILE_NOT_COMPATIBLE",
         "text": "Session is not compatible with current device or mode!"
     },
@@ -101,7 +105,7 @@
     },
     {
         "id": "IDS_MSG_SET_DEF_CAL_SETTING",
-        "text": "All calibration settings will be saved as default!"
+        "text": "All calibration settings will become the default values!"
     },
     {
         "id": "IDS_MSG_ALL_CHANNEL_DISABLE",
@@ -152,12 +156,20 @@
         "text": "No Sample data!"
     },
     {
+        "id": "IDS_MSG_FFT_TOO_FEW_SAMPLES",
+        "text": "Too few samples for an FFT!"
+    },
+    {
         "id": "IDS_MSG_SEARCH_AT_START",
         "text": "Search cursor at the start position!"
     },
     {
         "id": "IDS_MSG_PATTERN_NOT_FOUND",
         "text": "Pattern not found!"
+    },
+    {
+        "id": "IDS_MSG_NO_SEARCH_PATTERN",
+        "text": "Set a pattern to search for first!"
     },
     {
         "id": "IDS_MSG_SEARCH_AT_END",
@@ -184,6 +196,10 @@
         "text": "Not Show Again"
     },
     {
+        "id": "IDS_MSG_NOT_SHOW_IN_SESSION",
+        "text": "Not Again in This Session"
+    },
+    {
         "id": "IDS_MSG_CLEAR_TRIG",
         "text": "Clear Trig"
     },
@@ -198,6 +214,18 @@
     {
         "id": "IDS_MSG_FAIL_TO_LOAD",
         "text": "Failed to load"
+    },
+    {
+        "id": "IDS_MSG_FAIL_TO_SAVE",
+        "text": "Failed to save"
+    },
+    {
+        "id": "IDS_MSG_APPLICATION_ERROR",
+        "text": "Application Error"
+    },
+    {
+        "id": "IDS_MSG_UNEXPECTED_ERROR",
+        "text": "An unexpected error occurred"
     },
     {
         "id": "IDS_MSG_HARDWARE_ERROR",
@@ -300,8 +328,16 @@
         "text": "buffer malloc failed."
     },
     {
+        "id": "IDS_MSG_STORESESS_EXPORTPROC_ERROR3",
+        "text": "Failed to write the file!"
+    },
+    {
         "id": "IDS_MSG_SAVE_FILE",
         "text": "Save File"
+    },
+    {
+        "id": "IDS_MSG_FILE_OVERWRITE",
+        "text": "The file already exists. Overwrite it?"
     },
     {
         "id": "IDS_MSG_EXPORT_DATA",
@@ -398,5 +434,21 @@
     {
         "id": "IDS_MSG_FILE_SAMPLERATE_ERROR",
         "text": "The sample rate in the file is not valid!"
+    },
+    {
+        "id": "IDS_MSG_USB_INIT_ERROR",
+        "text": "USB initialization failed, no device can be used! Files and the demo device still work."
+    },
+    {
+        "id": "IDS_MSG_DEVICE_NO_PERMISSION",
+        "text": "You have no permission to open the device!\nCopy DreamSourceLab.rules to /etc/udev/rules.d, or run \"make install\". Then replug the device."
+    },
+    {
+        "id": "IDS_MSG_DATA_INCOMPLETE_DET",
+        "text": "The USB connection failed, so the capture ended too early.\nThe data received before is kept. Please check the cable and the USB port!"
+    },
+    {
+        "id": "IDS_MSG_SAVE_CALIBRATION_FAILED",
+        "text": "Failed to save the calibration in the device!"
     }
 ]

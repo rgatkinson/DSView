@@ -68,7 +68,8 @@ class Decoder(srd.Decoder):
             a += (data[b].si << (len(data) - b - 1))
         self.put(data[0].ss, data[-1].es, self.out_ann,
                  [0, ['Address: 0x%04x' % a, 'Addr: 0x%04x' % a, '0x%04x' % a]])
-        self.put(data[0].ss, data[-1].es, self.out_binary, [0, bytes([a])])
+        self.put(data[0].ss, data[-1].es, self.out_binary,
+                 [0, a.to_bytes((len(data) + 7) // 8, byteorder='big')])
 
     def put_word(self, si, data):
         # Decode word (MSb first).
@@ -125,8 +126,9 @@ class Decoder(srd.Decoder):
             self.put_address(data[2:2 + self.addresssize])
             # Get word.
             if len(data) < 2 + self.addresssize + self.wordsize:
-                self.put(data[2 + self.addresssize].ss,
-                         data[len(data) - 1].ss,
+                # There may be no data bit at all after the address.
+                self.put(data[2 + self.addresssize - 1].es,
+                         data[len(data) - 1].es,
                          self.out_ann, [2, ['Not enough word bits']])
             else:
                 self.put_word(True, data[2 + self.addresssize:2 + self.addresssize + self.wordsize])
@@ -156,8 +158,8 @@ class Decoder(srd.Decoder):
                                             'Write all', 'WRAL']])
                 # Get word.
                 if len(data) < 2 + self.addresssize + self.wordsize:
-                    self.put(data[2 + self.addresssize].ss,
-                             data[len(data) - 1].ss,
+                    self.put(data[2 + self.addresssize - 1].es,
+                             data[len(data) - 1].es,
                              self.out_ann, [2, ['Not enough word bits']])
                 else:
                     self.put_word(True, data[2 + self.addresssize:2 + self.addresssize + self.wordsize])

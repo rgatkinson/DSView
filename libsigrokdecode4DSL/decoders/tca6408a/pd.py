@@ -100,6 +100,13 @@ class Decoder(srd.Decoder):
             self.putx([0, ['Polarity inversion register', 'Pol', 'P']])
         elif b == 3:
             self.putx([0, ['Configuration register', 'Conf', 'C']])
+        else:
+            self.putx([2, ['Warning: Unknown register 0x%02X' % b]])
+
+    def handle_reg(self, b):
+        handle_reg = getattr(self, 'handle_reg_0x%02x' % self.reg, None)
+        if handle_reg:
+            handle_reg(b)
 
     def check_correct_chip(self, addr):
         if addr not in (0x20, 0x21):
@@ -138,8 +145,7 @@ class Decoder(srd.Decoder):
                 return
             # Otherwise: Get data bytes until a STOP condition occurs.
             if cmd == 'DATA WRITE':
-                handle_reg = getattr(self, 'handle_reg_0x%02x' % self.reg)
-                handle_reg(databyte)
+                self.handle_reg(databyte)
             elif cmd == 'STOP':
                 self.state = 'IDLE'
                 self.chip = -1
@@ -151,7 +157,6 @@ class Decoder(srd.Decoder):
                 return
         elif self.state == 'READ IO REGS2':
             if cmd == 'DATA READ':
-                handle_reg = getattr(self, 'handle_reg_0x%02x' % self.reg)
-                handle_reg(databyte)
+                self.handle_reg(databyte)
             elif cmd == 'STOP':
                 self.state = 'IDLE'

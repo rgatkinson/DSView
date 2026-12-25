@@ -421,7 +421,6 @@ static GSList *scan(GSList *options)
             sdi->priv = devc;
             sdi->driver = di;
             sdi->dev_type = DEV_TYPE_USB;
-            sdi->handle = (ds_device_handle)device_handle;
     
             /* Fill in probelist according to this device's profile. */
             if (dsl_setup_probes(sdi, channel_modes[devc->ch_mode].num) != SR_OK){
@@ -431,7 +430,7 @@ static GSList *scan(GSList *options)
             }
            
             usb_dev_info = sr_usb_dev_inst_new(bus, address);
-            usb_dev_info->usb_dev = device_handle;
+            usb_dev_info->usb_dev = libusb_ref_device(device_handle);
             sdi->conn = usb_dev_info;
             sdi->status = SR_ST_INACTIVE; 
 
@@ -454,19 +453,16 @@ static GSList *scan(GSList *options)
             if (ezusb_upload_firmware(device_handle, USB_CONFIGURATION, firmware) != SR_OK){
                 sr_err("Firmware upload failed for device %s.", prof->model);
             }
+            else{
+                sr_usb_device_renumerates(device_handle);
+                sr_info("Waitting for device reconnect, name:\"%s\"", prof->model);
+            }
 
             g_free(firmware);
-
-            libusb_unref_device(device_handle);
-#ifdef _WIN32
-            libusb_unref_device(device_handle);
-#endif
-
-            sr_info("Waitting for device reconnect, name:\"%s\"", prof->model);
 		}
 	}
 
-	libusb_free_device_list(devlist, 0);
+	libusb_free_device_list(devlist, 1);
 
     if (conn_devices){
         g_slist_free_full(conn_devices, (GDestroyNotify)sr_usb_dev_inst_free);
@@ -1014,6 +1010,7 @@ static int config_set(int id, GVariant *data, struct sr_dev_inst *sdi,
             else if (nv == LO_OP_INTEST) {
                 devc->op_mode = LO_OP_INTEST;
                 devc->test_mode = SR_TEST_INTERNAL;
+                devc->rle_mode = FALSE; // not supported here, see SR_CONF_RLE_SUPPORT
                 devc->ch_mode = devc->profile->dev_caps.intest_channel;
                 devc->stream = !(devc->profile->dev_caps.feature_caps & CAPS_FEATURE_BUF);
             } 
@@ -1044,7 +1041,8 @@ static int config_set(int id, GVariant *data, struct sr_dev_inst *sdi,
         nv = g_variant_get_int16(data);
         if (sdi->mode == LOGIC) {
             for (i = 0; i < ARRAY_SIZE(channel_modes); i++) {
-                if (devc->profile->dev_caps.channels & (1 << i)) {
+                if (channel_modes[i].mode == LOGIC &&
+                    devc->profile->dev_caps.channels & (1 << i)) {
                     if ((int)channel_modes[i].id == nv) {
                         devc->ch_mode = (enum DSL_CHANNEL_ID)nv;
                         break;
@@ -1227,7 +1225,8 @@ static int config_list(int key, GVariant **data, const struct sr_dev_inst *sdi,
     case SR_CONF_CHANNEL_MODE: 
         num = 0;
         for (i = 0; i < ARRAY_SIZE(channel_modes); i++) {
-            if (channel_modes[i].stream == devc->stream && devc->profile->dev_caps.channels & (1 << i))
+            if (channel_modes[i].mode == LOGIC &&
+                channel_modes[i].stream == devc->stream && devc->profile->dev_caps.channels & (1 << i))
             {
                 if (devc->test_mode != SR_TEST_NONE && devc->profile->dev_caps.intest_channel != channel_modes[i].id)
                     continue;
@@ -1282,6 +1281,7 @@ static int dev_open(struct sr_dev_inst *sdi)
             sr_err("%s:%d, Failed to call dsl_wr_reg()!",
                         __func__, __LINE__);
             ds_set_last_error(SR_ERR_DEVICE_USB_IO_ERROR);
+            dsl_dev_close(sdi);
             return ret;
         }
 
@@ -1344,7 +1344,6 @@ static int receive_data(int fd, int revents, const struct sr_dev_inst *sdi)
     uint8_t hw_info;
     int ret;
 
-    (void)fd;
     (void)revents;
 
     drvc = di->priv;
@@ -1352,6 +1351,8 @@ static int receive_data(int fd, int revents, const struct sr_dev_inst *sdi)
     usb = sdi->conn;
 
     tv.tv_sec = tv.tv_usec = 0;
+    if (fd == DSL_NO_USB_FD)
+        tv.tv_usec = DSL_USB_EVENT_WAIT * 1000;
     libusb_handle_events_timeout_completed(drvc->sr_ctx->libusb_ctx, &tv, &completed);
 
     if (devc->trf_completed)
@@ -1410,8 +1411,6 @@ static int dev_acquisition_start(struct sr_dev_inst *sdi, void *cb_data)
     struct DSL_context *devc;
     struct sr_usb_dev_inst *usb;
     struct drv_context *drvc;
-    const struct libusb_pollfd **lupfd;
-	unsigned int i;
     int ret;
     struct ctl_wr_cmd wr_cmd;
 
@@ -1443,6 +1442,7 @@ static int dev_acquisition_start(struct sr_dev_inst *sdi, void *cb_data)
     devc->mstatus.captured_cnt3 = 0;
     devc->mstatus.trig_hit = 0;
     devc->overflow = FALSE;
+    devc->incomplete = FALSE;
 
 	/* Configures devc->trigger_* and devc->sample_wide */
     if (dsl_configure_probes(sdi) != SR_OK) {
@@ -1482,38 +1482,31 @@ static int dev_acquisition_start(struct sr_dev_inst *sdi, void *cb_data)
     if ((ret = dsl_start_transfers(devc->cb_data)) != SR_OK) {
         sr_err("%s: Could not submit usb transfer"
                "(%d)%d", __func__, ret, errno);
+        dsl_cancel_transfers(devc, drvc->sr_ctx->libusb_ctx);
         return ret;
     }
 
     /* setup callback function for data transfer */
-    lupfd = libusb_get_pollfds(drvc->sr_ctx->libusb_ctx);
-    for (i = 0; lupfd[i]; i++);
-
-    if (!(devc->usbfd = g_try_malloc0(sizeof(struct libusb_pollfd) * (i + 1)))){
-        sr_err("%s,ERROR:failed to alloc memory.", __func__);
-    	return SR_ERR;
+    if ((ret = dsl_add_sources(sdi, drvc->sr_ctx->libusb_ctx, receive_data)) != SR_OK) {
+        dsl_cancel_transfers(devc, drvc->sr_ctx->libusb_ctx);
+        return ret;
     }
-
-    for (i = 0; lupfd[i]; i++) {
-        sr_source_add(lupfd[i]->fd, lupfd[i]->events,
-                  dsl_get_timeout(sdi), receive_data, sdi);
-        devc->usbfd[i] = lupfd[i]->fd;
-    }
-    devc->usbfd[i] = -1;
-    g_free(lupfd);
 
     wr_cmd.header.dest = DSL_CTL_START;
     wr_cmd.header.size = 0;
     if ((ret = command_ctl_wr(usb->devhdl, wr_cmd)) != SR_OK) {
-        devc->status = DSL_ERROR;
-        devc->abort = TRUE;
+        remove_sources(devc);
+        dsl_cancel_transfers(devc, drvc->sr_ctx->libusb_ctx);
         return ret;
     }
-    devc->status = DSL_START;
+    /* The first transfer may be back already. */
+    g_atomic_int_compare_and_exchange(&devc->status, DSL_INIT, DSL_START);
 
 	/* Send header packet to the session bus. */
     //std_session_send_df_header(cb_data, LOG_PREFIX);
     std_session_send_df_header(sdi, LOG_PREFIX);
+
+    dsl_acquisition_started(devc);
 
     return SR_OK;
 }

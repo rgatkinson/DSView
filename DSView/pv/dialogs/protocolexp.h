@@ -29,23 +29,18 @@
 #include <QLabel>
 #include <QCheckBox> 
 #include <QString>
-#include <QTimer>
+#include <vector>
  
 #include "../prop/binding/deviceoptions.h"
 #include "../toolbars/titlebar.h"
 #include "dsdialog.h"
 #include "../ui/dscombobox.h"
 
+class QFile;
+
 namespace pv {
 
 class SigSession;
-
-namespace data {
-namespace decode {
-class Row;
-class Annotation;
-}
-}
 
 namespace dialogs {
 
@@ -54,23 +49,27 @@ class ProtocolExp : public DSDialog
     Q_OBJECT
 
 private:
+    struct ExportItem
+    {
+        uint64_t    start_sample;
+        QString     text;
+    };
+
     struct ExportRowInfo
     {
         QString title;
-        const data::decode::Row *row;
         int     row_index;
         uint64_t    read_index;
+        std::vector<ExportItem> items;
     };
 
 public:
     ProtocolExp(QWidget *parent, SigSession *session);
 
 protected:   
-    void save_proc();
-    static bool compare_ann_index(const data::decode::Annotation *a, 
-                    const data::decode::Annotation *b);
-
-    void closeSelf();
+    bool load_rows(std::vector<ExportRowInfo> &rows);
+    bool save_proc(QFile &file, std::vector<ExportRowInfo> &rows, double ns_per_sample);
+    static bool compare_ann_index(const ExportItem &a, const ExportItem &b);
 
 signals:
     void export_progress(int percent);
@@ -78,8 +77,6 @@ signals:
 private slots:
     void cancel_export();
     void onAccept();
-    void onReject();
-    void on_timeout();
 
 private:
     SigSession *_session;
@@ -92,10 +89,7 @@ private:
     QVBoxLayout *_layout;
     QDialogButtonBox _button_box;
 
-    bool _export_cancel;
-    QString     _fileName; 
-    QTimer      m_timer; 
-    bool        _bAbleClose;
+    volatile bool _export_cancel;
 };
 
 } // namespace dialogs

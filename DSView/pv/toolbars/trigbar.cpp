@@ -308,6 +308,7 @@ void TrigBar::on_actionLight_triggered()
 void TrigBar::on_actionLissajous_triggered()
 {
     pv::dialogs::LissajousOptions lissajous_dlg(_session, this);
+    connect(_session->device_event_object(), SIGNAL(device_updated()), &lissajous_dlg, SLOT(reject()));
     lissajous_dlg.exec();
 }
 

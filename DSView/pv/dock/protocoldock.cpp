@@ -37,11 +37,11 @@
 #include <QHeaderView>
 #include <QScrollBar>
 #include <QRegularExpression>
-#include <QFuture>
 #include <QProgressDialog>
-#include <QtConcurrent/QtConcurrent>
+#include <QCoreApplication>
 #include <QSizePolicy>
 #include <assert.h>
+#include <math.h>
 #include <map>
 #include <string> 
 #include <algorithm>
@@ -171,6 +171,7 @@ ProtocolDock::ProtocolDock(QWidget *parent, view::View &view, SigSession *sessio
 
     _table_view = new QTableView(bot_panel);
     _table_view->setModel(_session->get_decoder_model());
+    _model_proxy.setSourceModel(_session->get_decoder_model());
     _table_view->setAlternatingRowColors(true);
     _table_view->setShowGrid(false);
     _table_view->horizontalHeader()->setStretchLastSection(true);
@@ -478,8 +479,8 @@ void ProtocolDock::decoded_progress(int progress)
 
 void ProtocolDock::set_model()
 {
-    pv::dialogs::ProtocolList *protocollist_dlg = new pv::dialogs::ProtocolList(this, _session);
-    protocollist_dlg->exec();
+    pv::dialogs::ProtocolList protocollist_dlg(this, _session);
+    protocollist_dlg.exec();
     resize_table_view(_session->get_decoder_model());
     _model_proxy.setSourceModel(_session->get_decoder_model());
     search_done();
@@ -561,6 +562,13 @@ void ProtocolDock::item_clicked(const QModelIndex &index)
         _model_proxy.setSourceModel(decoder_model);
         search_done();
     }
+    find_search_index(index);
+}
+
+// Sets the position from which Previous and Next go on: at a row of the list, or between two
+// matches if that row is none.
+void ProtocolDock::find_search_index(const QModelIndex &index)
+{
     QModelIndex filterIndex = _model_proxy.mapFromSource(index);
     if (filterIndex.isValid()) {
         _cur_search_index = filterIndex.row();
@@ -612,8 +620,8 @@ void ProtocolDock::column_resize(int index, int old_size, int new_size)
 
 void ProtocolDock::export_table_view()
 {
-    pv::dialogs::ProtocolExp *protocolexp_dlg = new pv::dialogs::ProtocolExp(this, _session);
-    protocolexp_dlg->exec();
+    pv::dialogs::ProtocolExp protocolexp_dlg(this, _session);
+    protocolexp_dlg.exec();
 }
 
 void ProtocolDock::nav_table_view()
@@ -633,7 +641,7 @@ void ProtocolDock::nav_table_view()
                 break;
             }
         }
-        QModelIndex index = _model_proxy.mapToSource(_model_proxy.index(row_index, _model_proxy.filterKeyColumn()));
+        QModelIndex index = decoder_model->index(row_index, _model_proxy.filterKeyColumn());
 
         if(index.isValid()){         
 
@@ -643,6 +651,7 @@ void ProtocolDock::nav_table_view()
             {
                 _table_view->scrollTo(index);
                 _table_view->setCurrentIndex(index);
+                find_search_index(index);
 
                  const auto &decode_sigs = _session->get_decode_signals();
 
@@ -700,7 +709,7 @@ void ProtocolDock::search_pre()
             while(ann_valid && !ann.is_numberic());
 
             if (ann_valid){
-                QString source = ann.annotations().at(0);
+                QString source = ann.first_text();
                 if (source.contains(nxt))
                     i++;
                 else
@@ -775,7 +784,7 @@ void ProtocolDock::search_nxt()
             while(ann_valid && !ann.is_numberic());
 
             if (ann_valid){
-                QString source = ann.annotations().at(0);
+                QString source = ann.first_text();
                 if (source.contains(nxt))
                     i++;
                 else
@@ -801,12 +810,27 @@ void ProtocolDock::search_nxt()
 
 void ProtocolDock::search_done()
 {
+    pv::data::DecoderModel *decoder_model = _session->get_decoder_model();
+
+    // The column clicked last belongs to another decoder, which had more of them.
+    if (_model_proxy.filterKeyColumn() >= decoder_model->columnCount(QModelIndex()))
+        _model_proxy.setFilterKeyColumn(0);
+
     QString str = _ann_search_edit->text().trimmed();
     QRegularExpression rx("(-)");
     _str_list = str.split(rx);
+
+    // Without a model meanwhile, the proxy goes through all rows once. Otherwise it takes the
+    // rows that no longer match out of its list piece by piece: 10 s for a million rows, and the
+    // time grows with the square of their number.
+    _model_proxy.setSourceModel(NULL);
     _model_proxy.setFilterFixedString(_str_list.first());
+    _model_proxy.setSourceModel(decoder_model);
+
     if (_str_list.size() > 1)
         _matchs_label->setText("...");
+    else if (!decoder_model->getDecoderStack()) // The model has blank rows then.
+        _matchs_label->setText(QString::number(0));
     else
         _matchs_label->setText(QString::number(_model_proxy.rowCount()));
 }
@@ -829,10 +853,7 @@ void ProtocolDock::search_update()
         return;
 
     if (decoder_stack->list_annotation_size(_model_proxy.filterKeyColumn()) > ProgressRows) {
-        QFuture<void> future;
-        future = QtConcurrent::run([&]{
-            search_done();
-        });
+        // The search uses widgets and the model of the list, so it can't run in another thread.
         Qt::WindowFlags flags = Qt::CustomizeWindowHint;
         QProgressDialog dlg(L_S(STR_PAGE_DLG, S_ID(IDS_DLG_SEARCHING), "Searching..."),
                             L_S(STR_PAGE_DLG, S_ID(IDS_DLG_CANCEL), "Cancel"),0,0,this,flags);
@@ -840,16 +861,22 @@ void ProtocolDock::search_update()
         dlg.setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint | Qt::WindowSystemMenuHint |
                            Qt::WindowMinimizeButtonHint | Qt::WindowMaximizeButtonHint);
         dlg.setCancelButton(NULL);
+        dlg.show();
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents); // Paints it.
 
-        QFutureWatcher<void> watcher;
-        connect(&watcher,SIGNAL(finished()),&dlg,SLOT(cancel()));
-        watcher.setFuture(future);
-
-        dlg.exec();
+        search_done();
     } else {
         search_done();
     }
     _search_edited = false;
+
+    // The old position counts the matches of the old text. Go on from the current row.
+    QModelIndex index = _table_view->currentIndex();
+
+    if (index.isValid())
+        find_search_index(index);
+    else
+        _cur_search_index = -1;
 }
 
  //-------------------IProtocolItemLayerCallback
@@ -938,7 +965,7 @@ bool ProtocolDock::protocol_sort_callback(const DecoderInfoItem *o1, const Decod
     else if (*s2)
         return true;
 
-    return true;
+    return false;
 }
 
  QString ProtocolDock::parse_protocol_id(const char *id)
@@ -974,6 +1001,15 @@ bool ProtocolDock::protocol_sort_callback(const DecoderInfoItem *o1, const Decod
   int ProtocolDock::get_output_protocol_by_id(QString id)
   {
       int dex = 0;
+
+      // The decoder that has the name of the protocol comes first, such as 'jtag' before 'cjtag'.
+      int same_id_dex = get_protocol_index_by_id(id);
+      if (same_id_dex != -1)
+      {
+          srd_decoder *dec = (srd_decoder *)(_decoderInfoList[same_id_dex]->_data_handle);
+          if (dec->outputs && parse_protocol_id((char*)dec->outputs->data) == id)
+              return same_id_dex;
+      }
 
       for (auto info : _decoderInfoList)
       {

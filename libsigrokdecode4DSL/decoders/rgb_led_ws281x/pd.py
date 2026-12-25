@@ -75,6 +75,7 @@ class Decoder(srd.Decoder):
         self.bits = []
         self.bit_ = None
         self.colorsize = None
+        self.period = None
 
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
@@ -83,6 +84,8 @@ class Decoder(srd.Decoder):
     def metadata(self, key, value):
         if key == srd.SRD_CONF_SAMPLERATE:
             self.samplerate = value
+            # Bits that take longer than 3 us are followed by a pause.
+            self.max_period = 3e-6 * value
 
     def handle_bits(self, samplenum):
          if len(self.bits) == self.colorsize:
@@ -110,7 +113,7 @@ class Decoder(srd.Decoder):
                     elif i == 2:
                         view_val = default_val | view_val
                         
-                    self.put(self.ss_packet, samplenum, self.out_ann,[2, ['%s#%06x' % (self.options['view_color_order'] , view_val)]])
+                self.put(self.ss_packet, samplenum, self.out_ann,[2, ['%s#%06x' % (self.options['view_color_order'] , view_val)]])
 
             else:
                 for i in range(4):
@@ -134,7 +137,7 @@ class Decoder(srd.Decoder):
                     elif i == 3:
                         view_val = default_val | view_val
                         
-                    self.put(self.ss_packet, samplenum, self.out_ann,[2, ['%s#%08x' % (self.options['view_color_order'] , view_val)]])
+                self.put(self.ss_packet, samplenum, self.out_ann,[2, ['%s#%08x' % (self.options['view_color_order'] , view_val)]])
 
 
 
@@ -143,17 +146,23 @@ class Decoder(srd.Decoder):
 
     def check_bit_(self, samplenum):
         period = samplenum - self.ss
+        if period <= self.max_period:
+            self.period = period
+        elif self.period is not None:
+            # A pause follows. Go by the period of the bit before this one.
+            period = self.period
         tH_samples = self.es - self.ss
         tH = tH_samples / self.samplerate
         if tH >= 625e-9:
             self.bit_ = True
         else:
-            # Ideal duty for T0H: 33%, T1H: 66%.
-            self.bit_ = (tH_samples / period) > 0.5
+            # Ideal duty for T0H: 33%, T1H: 66%. SK6812: 25% and 50%.
+            self.bit_ = (tH_samples / period) > 0.41
 
     def end(self):
         if self.state == 'BIT FALLING':
-            self.check_bit_(self.last_samplenum)
+            # The capture may end before the last bit does.
+            self.check_bit_(self.ss + self.period if self.period else self.last_samplenum)
             self.put(self.ss, self.es, self.out_ann,
                         [0, ['%d' % self.bit_]])
             self.bits.append(self.bit_)

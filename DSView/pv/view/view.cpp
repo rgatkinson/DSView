@@ -88,6 +88,7 @@ View::View(SigSession *session, pv::toolbars::SamplingBar *sampling_bar, QWidget
     _maxscale(1e9),
     _minscale(1e-15),
 	_offset(0),
+    _offset_rest(0),
     _preOffset(0),
 	_updating_scroll(false),
     _trig_hoff(0),
@@ -338,13 +339,18 @@ void View::timebase_changed()
     }
 
     double scale = this->scale();
+    int64_t offset = this->offset();
     double hori_res = _sampling_bar->get_hori_res();
 
     if (hori_res > 0){
-        scale = _session->cur_view_time() / width;
+        scale = max(_session->cur_view_time() / width, _minscale);
+
+        // As in update_dso_scale().
+        if (_session->have_view_data())
+            offset = round(offset * (this->scale() / scale));
     }
 
-    set_scale_offset(scale, this->offset());
+    set_scale_offset(scale, offset);
 }
 
 void View::set_scale_offset(double scale, int64_t offset)
@@ -476,6 +482,8 @@ void View::show_search_cursor(bool show)
 
 void View::status_clear()
 {
+    // Ends the move for the waveform view, too.
+    _ruler->rel_grabbed_cursor();
     _time_viewport->clear_dso_xm();
     _time_viewport->clear_measure();
     _viewbottom->clear();
@@ -495,7 +503,8 @@ void View::frame_began()
 
 void View::receive_end()
 {
-    if (_device_agent->get_work_mode() == LOGIC) {
+    // Without data, the capture that ended was of another mode, which has been left since.
+    if (_device_agent->get_work_mode() == LOGIC && _session->have_view_data()) {
         bool rle = false;
         uint64_t actual_samples;
         bool ret;
@@ -530,8 +539,9 @@ void View::set_trig_cursor_posistion(uint64_t trig_pos)
     int width = get_view_width();
     assert(width > 0);
 
-    if (ds_trigger_get_en() ||
-        _device_agent->is_virtual() ||
+    // The demo device never triggers, whatever is set: its position is always 0.
+    if ((ds_trigger_get_en() && !_device_agent->is_demo()) ||
+        _device_agent->is_file() ||
         _device_agent->get_work_mode() == DSO) {
         _show_trig_cursor = true;
 
@@ -651,9 +661,7 @@ void View::update_scale_offset()
         _minscale = (1.0 / _session->cur_snap_samplerate()) / MaxPixelsPerSample;
     }
     else {
-        _scale = _session->cur_view_time() / width;     
-        _maxscale = 1e9;
-        _minscale = 1e-15;
+        update_dso_scale();
     }
 
     _scale = max(min(_scale, _maxscale), _minscale);
@@ -664,6 +672,26 @@ void View::update_scale_offset()
 
     _ruler->update();
     viewport_update();
+}
+
+// In oscilloscope mode the time base and the width of the view give the scale.
+void View::update_dso_scale()
+{
+    _maxscale = 1e9;
+    _minscale = 1e-15;
+
+    const double scale = max(min(_session->cur_view_time() / get_view_width(), _maxscale), _minscale);
+
+    if (_scale != scale && _session->have_view_data()) {
+        // The offset counts pixels: the waveform's left edge stays at its time. What the
+        // rounding cuts off goes into the next step, or a resize, in many small steps, would
+        // add it up.
+        const double exact = (_offset + _offset_rest) * (_scale / scale);
+        _offset = round(exact);
+        _offset_rest = exact - _offset;
+    }
+
+    _scale = scale;
 }
 
 void View::mode_changed()
@@ -686,6 +714,8 @@ void View::signals_changed(const Trace* eventTrace)
     std::vector<Trace*> decoder_traces;
 
     (void)eventTrace;
+
+    _header->drop_deleted_traces();
 
     get_traces(ALL_VIEW, traces);
 
@@ -921,14 +951,10 @@ void View::resizeEvent(QResizeEvent*)
     update_scroll();
     signals_changed(NULL);
 
-    if (_device_agent->get_work_mode() == DSO){
-        _scale = _session->cur_view_time() / width;
-    }
-
     if (_device_agent->get_work_mode() != DSO)
         _maxscale = _session->cur_sampletime() / (width * MaxViewRate);
     else
-        _maxscale = 1e9;
+        update_dso_scale();
 
     _scale = min(_scale, _maxscale);
 
@@ -954,6 +980,8 @@ void View::h_scroll_value_changed(int value)
         int64_t length = 0;
         int64_t offset = 0;
 		get_scroll_layout(length, offset);
+        // The same length as in update_scroll(), which sets the slider.
+        length = max(length - get_view_width(), (int64_t)0);
         _offset = floor(value * 1.0 / MaxScrollValue * length);
 	}
 
@@ -1065,6 +1093,10 @@ void View::del_cursor(Cursor* cursor)
 {
     assert(cursor);
 
+    // It may be following the mouse.
+    if (_ruler->get_grabbed_cursor() == cursor)
+        _ruler->rel_grabbed_cursor();
+
     get_cursorList().remove(cursor);
     delete cursor;
     make_cursors_order();
@@ -1076,6 +1108,8 @@ void View::clear_cursors()
 {
     auto &lst = get_cursorList();
     for (auto c : lst){
+        if (_ruler->get_grabbed_cursor() == c)
+            _ruler->rel_grabbed_cursor();
         delete c;
     }
 
@@ -1295,6 +1329,8 @@ void View::on_calibration_closed()
 
 void View::hide_calibration()
 {
+    // This comes before the device is closed.
+    pv::dialogs::DSDialog::wait_device_work();
     on_calibration_closed();
 }
 
@@ -1448,10 +1484,18 @@ uint64_t View::pixel2index(double pixel)
     const uint64_t rateValue = session().cur_snap_samplerate();
     const double scaleValue = scale();
     const int64_t offsetValue = offset();    
-    const double hoffValue = trig_hoff();
+    const double hoffValue = _session->is_stopped_status() ? trig_hoff() : 0;
  
     const double samples_per_pixel = rateValue * scaleValue;
-    const double index = (pixel + offsetValue) * samples_per_pixel - hoffValue;
+    double index = (pixel + offsetValue) * samples_per_pixel - hoffValue;
+
+    // Zoomed in, the view can end within the last sample, which would round up to one behind
+    // it. An oscilloscope's view can be longer than its capture.
+    if (_device_agent->get_work_mode() != DSO)
+        index = min(index, _session->cur_samplelimits() - 1.0);
+
+    // A negative number has no uint64_t: the conversion can give anything.
+    index = max(index, 0.0);
 
     const uint64_t sampleIndex = (uint64_t)std::round(index);
 
@@ -1459,6 +1503,12 @@ uint64_t View::pixel2index(double pixel)
 
     //const double samples_per_pixel = session().cur_snap_samplerate() * scale();
     //uint64_t index = (pixel + offset()) * samples_per_pixel - trig_hoff();
+}
+
+int View::limit_to_view(int x)
+{
+    const QRect rect = get_view_rect();
+    return max(rect.left(), min(x, rect.right()));
 }
 
 void View::set_receive_len(uint64_t len)
@@ -1523,13 +1573,6 @@ void View::auto_set_max_scale()
         _maxscale =  limitTime / (width * MaxViewRate);
         set_scale(_maxscale);
     }  
-}
-
-int  View::get_body_width()
-{
-    if (_time_viewport != NULL)
-        return _time_viewport->width();
-    return 0;
 }
 
 int  View::get_body_height()

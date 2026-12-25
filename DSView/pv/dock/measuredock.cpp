@@ -246,6 +246,8 @@ void MeasureDock::measure_updated()
 
 void MeasureDock::build_dist_pannel()
 {
+    _sel_btn = NULL;
+
     if (_dist_pannel != NULL){
         _dist_pannel->deleteLater();
         _dist_pannel = NULL;
@@ -319,14 +321,8 @@ void MeasureDock::build_dist_pannel()
         o.end_bt = e_btn;
         o.r_label = r_label;
 
-        if (o.cursor1 != -1){
-            o.start_bt->setText(QString::number(o.cursor1));
-            set_cursor_btn_color(o.start_bt);
-        }
-        if (o.cursor2 != -1){
-            o.end_bt->setText(QString::number(o.cursor2));
-            set_cursor_btn_color(o.end_bt);
-        }
+        update_cursor_btn(o.start_bt, o.cursor1);
+        update_cursor_btn(o.end_bt, o.cursor2);
 
         connect(del_btn, SIGNAL(clicked()), this, SLOT(del_dist_measure()));
         connect(s_btn, SIGNAL(clicked()), this, SLOT(popup_all_coursors()));
@@ -343,14 +339,14 @@ void MeasureDock::add_dist_measure()
     if (mode_rows->_dist_row_list.size() < Max_Measure_Limits)
     {
         cursor_row_info inf;
-        inf.cursor1 = -1;
-        inf.cursor2 = -1;
+        inf.cursor1 = 0;
+        inf.cursor2 = 0;
         inf.box = NULL;
         inf.del_bt = NULL;
         inf.start_bt = NULL;
         inf.end_bt = NULL;
         inf.r_label = NULL;
-        inf.channelIndex = 0;
+        inf.channelIndex = -1;
 
         mode_rows->_dist_row_list.push_back(inf);
 
@@ -379,6 +375,8 @@ void MeasureDock::del_dist_measure()
 
 void MeasureDock::build_edge_pannel()
 {
+    _sel_btn = NULL;
+
     if (_edge_pannel != NULL)
     {
         _edge_pannel->deleteLater();
@@ -430,9 +428,11 @@ void MeasureDock::build_edge_pannel()
         QComboBox *ch_cmb = create_probe_selector(row_widget);
         ch_cmb->setFixedWidth(50);
 
-        if (o.channelIndex < ch_cmb->count()){
-            ch_cmb->setCurrentIndex(o.channelIndex);
+        if (o.channelIndex == -1 && ch_cmb->count() > 0){
+            o.channelIndex = ch_cmb->currentText().toInt();
         }
+        // While the channel of the row is switched off, no entry is selected.
+        ch_cmb->setCurrentIndex(ch_cmb->findText(QString::number(o.channelIndex)));
 
         row_layout->addWidget(del_btn);
         row_layout->addSpacing(5);
@@ -466,14 +466,8 @@ void MeasureDock::build_edge_pannel()
         o.r_label = r_label;
         o.box = ch_cmb;
 
-        if (o.cursor1 != -1){
-            o.start_bt->setText(QString::number(o.cursor1));
-            set_cursor_btn_color(o.start_bt);
-        }
-        if (o.cursor2 != -1){
-            o.end_bt->setText(QString::number(o.cursor2));
-            set_cursor_btn_color(o.end_bt);
-        }
+        update_cursor_btn(o.start_bt, o.cursor1);
+        update_cursor_btn(o.end_bt, o.cursor2);
 
         connect(del_btn, SIGNAL(clicked()), this, SLOT(del_edge_measure()));
         connect(s_btn, SIGNAL(clicked()), this, SLOT(popup_all_coursors()));
@@ -489,11 +483,11 @@ void MeasureDock::on_edge_channel_selected()
     QComboBox *box = dynamic_cast<QComboBox*>(sender());
     auto mode_rows = get_mode_rows();
 
-    if (box != NULL && !_bSetting){        
+    if (box != NULL && !_bSetting && box->currentIndex() != -1){
         for (auto &o : mode_rows->_edge_row_list)
         {
             if (o.box == box){
-                o.channelIndex = box->currentIndex();
+                o.channelIndex = box->currentText().toInt();
                 break;
             }
         }
@@ -510,14 +504,14 @@ void MeasureDock::add_edge_measure()
     if (mode_rows->_edge_row_list.size() < Max_Measure_Limits)
     {
         cursor_row_info inf;
-        inf.cursor1 = -1;
-        inf.cursor2 = -1;
+        inf.cursor1 = 0;
+        inf.cursor2 = 0;
         inf.box = NULL;
         inf.del_bt = NULL;
         inf.start_bt = NULL;
         inf.end_bt = NULL;
         inf.r_label = NULL;
-        inf.channelIndex = 0;
+        inf.channelIndex = -1;
 
         mode_rows->_edge_row_list.push_back(inf);
         build_edge_pannel();
@@ -586,7 +580,10 @@ void MeasureDock::popup_all_coursors()
 
 void MeasureDock::set_sel_cursor()
 {
-    assert(_sel_btn);
+    // The rows were built anew while the window with the cursors was open.
+    if (_sel_btn == NULL)
+        return;
+
     QPushButton *sel_cursor_bt = qobject_cast<QPushButton *>(sender());
     int type = 0;
     cursor_row_info *inf = NULL;
@@ -614,16 +611,16 @@ void MeasureDock::set_sel_cursor()
         }
     } 
 
-    assert(inf);
+    Cursor *cursor = _view.get_cursor_by_index(sel_cursor_bt->text().toInt() - 1);
 
-    _sel_btn->setText(sel_cursor_bt->text());
-    set_cursor_btn_color(_sel_btn);
+    if (inf == NULL || cursor == NULL)
+        return;
 
     if (inf->start_bt == _sel_btn){
-        inf->cursor1 = sel_cursor_bt->text().toInt();
+        inf->cursor1 = cursor->get_key();
     }
     else if (inf->end_bt == _sel_btn){
-        inf->cursor2 = sel_cursor_bt->text().toInt();
+        inf->cursor2 = cursor->get_key();
     }
 
     if (type == 1)
@@ -634,10 +631,29 @@ void MeasureDock::set_sel_cursor()
     adjusLabelSize();
 }
 
+// Shows the present number of a row's cursor on its button: it changes when a cursor before it
+// is deleted. Returns the cursor's place in the list, or -1 if the row has none, or had one
+// that is deleted now.
+int MeasureDock::update_cursor_btn(QPushButton *btn, uint64_t &key)
+{
+    if (key == 0)
+        return -1;
+
+    const int index = _view.get_cursor_index_by_key(key);
+    const QString text = index != -1 ? QString::number(index + 1) : QString();
+
+    if (index == -1)
+        key = 0;
+
+    if (btn->text() != text){
+        btn->setText(text);
+        set_cursor_btn_color(btn);
+    }
+    return index;
+}
+
 void MeasureDock::update_dist()
 {
-    auto &cursor_list = _view.get_cursorList();
-
     QColor bkColor = AppConfig::Instance().GetStyleColor(); 
 
     auto mode_rows = get_mode_rows();
@@ -647,26 +663,16 @@ void MeasureDock::update_dist()
         if (inf.start_bt == NULL)
             break;
 
-        if (inf.cursor1 != -1) {
-            if (inf.cursor1 > (int)cursor_list.size()) {
-                inf.start_bt->setText("");
-                inf.cursor1 = -1;
-            }
-        }
+        const int index1 = update_cursor_btn(inf.start_bt, inf.cursor1);
         set_cursor_btn_color(inf.start_bt);
 
-        if (inf.cursor2 != -1) {
-            if (inf.cursor2 > (int)cursor_list.size()) {
-                inf.end_bt->setText("");                
-                inf.cursor2 = -1;
-            }
-        }
+        const int index2 = update_cursor_btn(inf.end_bt, inf.cursor2);
         set_cursor_btn_color(inf.end_bt);
 
-        if (inf.cursor1 != -1 && inf.cursor2 != -1) {
-            int64_t delta = _view.get_cursor_samples(inf.cursor1-1) -
-                            _view.get_cursor_samples(inf.cursor2-1);
-            QString delta_text = _view.get_cm_delta(inf.cursor1-1, inf.cursor2-1) +
+        if (index1 != -1 && index2 != -1) {
+            int64_t delta = _view.get_cursor_samples(index1) -
+                            _view.get_cursor_samples(index2);
+            QString delta_text = _view.get_cm_delta(index1, index2) +
                                  "/" + QString::number(delta);
             if (delta < 0)
                 delta_text.replace('+', '-');
@@ -680,7 +686,6 @@ void MeasureDock::update_dist()
 
 void MeasureDock::update_edge()
 { 
-    auto &cursor_list = _view.get_cursorList();
     auto mode_rows = get_mode_rows();
 
     for (auto &inf : mode_rows->_edge_row_list)
@@ -688,35 +693,23 @@ void MeasureDock::update_edge()
         if (inf.start_bt == NULL)
             break;
 
-        if (inf.cursor1 != -1) {
-            if (inf.cursor1 > (int)cursor_list.size()) {
-                inf.start_bt->setText("");
-                set_cursor_btn_color(inf.start_bt);
-                inf.cursor1 = -1;
-            }
-        }
-        if (inf.cursor2 != -1) {
-            if (inf.cursor2 > (int)cursor_list.size()) {
-                inf.end_bt->setText("");
-                set_cursor_btn_color(inf.end_bt);
-                inf.cursor2 = -1;
-            }
-        }
+        const int index1 = update_cursor_btn(inf.start_bt, inf.cursor1);
+        const int index2 = update_cursor_btn(inf.end_bt, inf.cursor2);
 
         bool mValid = false;
-        if (inf.cursor1 != -1 && inf.cursor2 != -1) {
+        if (index1 != -1 && index2 != -1) {
             uint64_t rising_edges;
             uint64_t falling_edges;
 
             for(auto s : _session->get_signals()) {
                 if (s->signal_type() == SR_CHANNEL_LOGIC
                         && s->enabled()
-                        && s->get_index() == inf.box->currentText().toInt())
+                        && s->get_index() == inf.channelIndex)
                   {
                     view::LogicSignal *logicSig = (view::LogicSignal*)s;
 
-                    if (logicSig->edges(_view.get_cursor_samples(inf.cursor2-1),
-                            _view.get_cursor_samples(inf.cursor1-1), rising_edges, falling_edges)) 
+                    if (logicSig->edges(_view.get_cursor_samples(index2),
+                            _view.get_cursor_samples(index1), rising_edges, falling_edges))
                     {
                         QString delta_text = QString::number(rising_edges) + "/" +
                                              QString::number(falling_edges) + "/" +

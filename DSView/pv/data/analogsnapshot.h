@@ -111,11 +111,15 @@ public:
 
     bool has_enabled_channel(int index);
 
+    // What the ends of the range stand for. The default map follows from the volts/div that the
+    // samples were taken with. A map that the user entered applies as it is now.
+    void get_value_map(const sr_channel *probe, double &map_min, double &map_max);
+
 private:
-    void append_data(void *data, uint64_t samples, uint16_t pitch);
+    uint64_t append_data(void *data, uint64_t samples, uint16_t pitch);
     void free_envelop();
 	void reallocate_envelope(Envelope &l);
-	void append_payload_to_envelope_levels();
+	void append_payload_to_envelope_levels(uint64_t new_samples);
     void free_data();
 
 private:

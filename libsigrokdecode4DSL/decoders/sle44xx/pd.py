@@ -487,6 +487,10 @@ class Decoder(srd.Decoder):
             {Pin.RST: 'l', Pin.IO: 'r'},
         ]
 
+        # It is not sample 0 if only a region is decoded.
+        self.wait()
+        ss_region = self.samplenum
+
         ss_reset = es_reset = ss_clk = es_clk = None
         while True:
 
@@ -503,7 +507,7 @@ class Decoder(srd.Decoder):
                 continue
             if self.check_bit(COND_RESET_STOP):
                 es_reset = self.samplenum
-                self.handle_reset(ss_reset or 0, es_reset, ss_clk and es_clk)
+                self.handle_reset(ss_reset or ss_region, es_reset, ss_clk and es_clk)
                 ss_reset = es_reset = ss_clk = es_clk = None
                 continue
             if self.check_bit(COND_RSTCLK_START):

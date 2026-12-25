@@ -55,6 +55,7 @@ void Snapshot::free_data()
     _capacity = 0;
     _sample_count = 0;
     _ch_index.clear();
+    _capture_vdiv.clear();
 }
 
 bool Snapshot::empty()
@@ -116,6 +117,23 @@ uint64_t Snapshot::ring_end()
 void Snapshot::capture_ended()
 {
     _last_ended = true;
+}
+
+void Snapshot::set_capture_vdiv(const GSList *channels)
+{
+    std::lock_guard<std::mutex> lock(_mutex);
+
+    for (const GSList *l = channels; l; l = l->next) {
+        const sr_channel *const probe = (const sr_channel*)l->data;
+        _capture_vdiv[probe->index] = probe->vdiv;
+    }
+}
+
+uint64_t Snapshot::get_capture_vdiv(const sr_channel *probe)
+{
+    std::lock_guard<std::mutex> lock(_mutex);
+    auto it = _capture_vdiv.find(probe->index);
+    return it != _capture_vdiv.end() ? it->second : probe->vdiv;
 }
 
 void Snapshot::set_samplerate(double samplerate)

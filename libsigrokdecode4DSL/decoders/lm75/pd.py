@@ -61,13 +61,21 @@ class Decoder(srd.Decoder):
         ('text', 'Human-readable text'),
         ('warnings', 'Human-readable warnings'),
     )
+    annotation_rows = (
+        ('temps-celsius', 'Temperature / °C', (0,)),
+        ('temps-kelvin', 'Temperature / K', (1,)),
+        ('texts-verbose', 'Text (verbose)', (2,)),
+        ('texts', 'Text', (3,)),
+        ('warnings', 'Warnings', (4,)),
+    )
 
     def __init__(self):
         self.reset()
 
     def reset(self):
         self.state = 'IDLE'
-        self.reg = 0x00 # Currently selected register
+        self.addr = None
+        self.regs = {} # Currently selected register of each slave
         self.databytes = []
 
     def start(self):
@@ -90,12 +98,17 @@ class Decoder(srd.Decoder):
             self.putx([4, [s % addr]])
 
     def output_temperature(self, s, rw):
-        # TODO: Support for resolutions other than 9 bit.
-        before, after = self.databytes[0], (self.databytes[1] >> 7) * 5
-        celsius = float('%d.%d' % (before, after))
+        # The value is a two's complement number in the upper bits. The bits
+        # below the sensor's resolution are undefined.
+        bits = self.options['resolution']
+        value = ((self.databytes[0] << 8) | self.databytes[1]) >> (16 - bits)
+        if value & (1 << (bits - 1)):
+            value -= 1 << bits
+        digits = bits - 8
+        celsius = value / (1 << digits)
         kelvin = celsius + 273.15
-        self.putb([0, ['%s: %.1f °C' % (s, celsius)]])
-        self.putb([1, ['%s: %.1f K' % (s, kelvin)]])
+        self.putb([0, ['%s: %.*f °C' % (s, digits, celsius)]])
+        self.putb([1, ['%s: %.*f K' % (s, digits, kelvin)]])
 
         # Warn about the temperature register (0x00) being read-only.
         if s == 'Temperature' and rw == 'WRITE':
@@ -126,12 +139,12 @@ class Decoder(srd.Decoder):
         s = 'SD = %d: %s\n' % (sd, tmp)
         s2 = 'SD = %s, ' % tmp
 
-        cmp_int = b & (1 << 1)
+        cmp_int = (b >> 1) & 1
         tmp = 'comparator' if (cmp_int == 0) else 'interrupt'
         s += 'CMP/INT = %d: %s mode\n' % (cmp_int, tmp)
         s2 += 'CMP/INT = %s, ' % tmp
 
-        pol = b & (1 << 2)
+        pol = (b >> 2) & 1
         tmp = 'low' if (pol == 0) else 'high'
         s += 'POL = %d: OS polarity is active-%s\n' % (pol, tmp)
         s2 += 'POL = active-%s, ' % tmp
@@ -157,6 +170,9 @@ class Decoder(srd.Decoder):
         # T_OS register (16 bits, read/write).
         self.handle_temperature_reg(b, 'T_OS trip temperature', rw)
 
+    def handle_reg_unknown(self, b, rw):
+        self.putx([3, ['Unknown register (0x%02X): 0x%02X' % (self.regs[self.addr], b)]])
+
     def decode(self, ss, es, data):
         cmd, databyte = data
 
@@ -164,19 +180,24 @@ class Decoder(srd.Decoder):
         self.ss, self.es = ss, es
 
         # State machine.
-        if self.state == 'IDLE':
-            # Wait for an I²C START condition.
-            if cmd != 'START':
-                return
+        if cmd in ('START', 'START REPEAT'):
+            self.databytes = []
             self.state = 'GET SLAVE ADDR'
         elif self.state == 'GET SLAVE ADDR':
             # Wait for an address read/write operation.
             if cmd in ('ADDRESS READ', 'ADDRESS WRITE'):
                 self.warn_upon_invalid_slave(databyte)
-                self.state = cmd[8:] + ' REGS' # READ REGS / WRITE REGS
+                self.addr = databyte
+                self.state = 'READ REGS' if cmd == 'ADDRESS READ' else 'GET REG ADDR'
+        elif self.state == 'GET REG ADDR':
+            # The first byte written selects the register, also for later reads.
+            if cmd == 'DATA WRITE':
+                self.regs[self.addr] = databyte
+                self.state = 'WRITE REGS'
         elif self.state in ('READ REGS', 'WRITE REGS'):
             if cmd in ('DATA READ', 'DATA WRITE'):
-                handle_reg = getattr(self, 'handle_reg_0x%02x' % self.reg)
+                handle_reg = getattr(self, 'handle_reg_0x%02x' % self.regs.get(self.addr, 0x00),
+                                     self.handle_reg_unknown)
                 handle_reg(databyte, cmd[5:]) # READ / WRITE
             elif cmd == 'STOP':
                 # TODO: Any output?

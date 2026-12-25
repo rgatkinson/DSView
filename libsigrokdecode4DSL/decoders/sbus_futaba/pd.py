@@ -88,6 +88,7 @@ class Decoder(srd.Decoder):
         self.sent_fields = 0
         self.msg_complete = False
         self.failed = None
+        self.es_data = None
 
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
@@ -266,9 +267,14 @@ class Decoder(srd.Decoder):
     def decode(self, ss, es, data):
         # Implementor's note: Expects DATA bits to arrive before FRAME
         # validity. Either of IDLE or BREAK terminates an SBUS message.
+        # Not every UART decoder sends IDLE. The bytes of a message follow
+        # each other closely, so a gap of more than three bytes is one, too.
         ptype, rxtx, pdata = data
         if ptype == 'DATA':
             _, bits = pdata
+            if self.es_data is not None and ss - self.es_data > 3 * (es - ss):
+                self.handle_idle(self.es_data, ss)
+            self.es_data = es
             self.handle_bits(ss, es, bits)
         elif ptype == 'FRAME':
             value, valid = pdata

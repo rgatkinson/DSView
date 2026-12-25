@@ -102,6 +102,10 @@ class Decoder(srd.Decoder):
         else:
             dead_count = 0
 
+        # It is not sample 0 if only a region is decoded.
+        self.wait()
+        first_sample = self.samplenum
+
         while True:
             self.wait(condition)
             now = self.samplenum
@@ -125,14 +129,14 @@ class Decoder(srd.Decoder):
             # before the first data edge, any arbitrary choice of where
             # to start the annotation is valid. One may choose to emit a
             # narrow annotation (where ss=es), or assume that the cycle
-            # which corresponds to the counter value started at sample
-            # number 0. We decided to go with the latter here, to avoid
+            # which corresponds to the counter value started at the first
+            # sample. We decided to go with the latter here, to avoid
             # narrow annotations (see bug #1210). None of this matters in
             # the presence of a RESET condition in the input stream.
             if edge_start is None:
-                edge_start = 0
+                edge_start = first_sample
             if word_start is None:
-                word_start = 0
+                word_start = first_sample
 
             edge_count += 1
             self.putc(ROW_EDGE, edge_start, ["{:d}".format(edge_count)])

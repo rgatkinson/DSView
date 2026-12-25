@@ -92,6 +92,9 @@ class Decoder(srd.Decoder):
         self.min = 0
         self.max = 0
 
+        # The R/W bit of the header byte, 'True' for reads.
+        self.is_read = False
+
         # Used to collect the bytes after the command byte
         # (and the start/end sample number).
         self.mb = []
@@ -109,6 +112,7 @@ class Decoder(srd.Decoder):
     def decode_command(self, pos, b):
         '''Decodes the command byte 'b' at position 'pos' and prepares
         the decoding of the following data bytes.'''
+        self.is_read = b & 0x80 == 0x80
         c = self.parse_command(b)
         if c is None:
             self.warn(pos, 'unknown command')
@@ -141,6 +145,7 @@ class Decoder(srd.Decoder):
         - additional data needed to dissect the following bytes
         - minimum number of following bytes
         - maximum number of following bytes (None for infinite)
+        or None if there is no such command.
         '''
 
         addr = b & 0x3F
@@ -154,14 +159,14 @@ class Decoder(srd.Decoder):
             if (b & 0xC0) == 0xC0:
                 return ('Burst read', addr, 1, 99999)
             else:
-                self.warn(pos, 'unknown address/command combination')
+                return None
         else:
             if (b & 0x40) == 0x00:
                 return ('Strobe', addr, 0, 0)
             if (b & 0xC0) == 0xC0:
-                return ('Status read', addr, 1, 99999)
+                return ('Status read', addr, 1, 1)
             else:
-                self.warn(pos, 'unknown address/command combination')
+                return None
 
     def decode_reg(self, pos, ann, regid, data):
         '''Decodes a register.
@@ -206,7 +211,7 @@ class Decoder(srd.Decoder):
         longtext_state = 'STATE is {}, '.format(status_reg_states[state])
         # bits 3:0 --> FIFO_BYTES_AVAILABLE
         fifo_bytes = status & 0x0F
-        if self.cmd in ('Single read', 'Status read', 'Burst read'):
+        if self.is_read:
             longtext_fifo = '{} bytes available in RX FIFO'.format(fifo_bytes)
         else:
             longtext_fifo = '{} bytes free in TX FIFO'.format(fifo_bytes)
@@ -266,7 +271,7 @@ class Decoder(srd.Decoder):
                     # Check if we got the minimum number of data bytes
                     # after the command byte.
                     if len(self.mb) < self.min:
-                        self.warn((ss, ss), 'missing data bytes')
+                        self.warn(Pos(ss, ss), 'missing data bytes')
                     elif self.mb:
                         self.finish_command(Pos(self.ss_mb, self.es_mb))
 
@@ -296,3 +301,10 @@ class Decoder(srd.Decoder):
                         self.ss_mb = ss
                     self.es_mb = es
                     self.mb.append(Data(mosi, miso))
+
+            # A strobe or a single access is complete now, and CS# may stay
+            # low for the next command. Only CS# ends a burst.
+            if self.cmd and len(self.mb) == self.max:
+                if self.mb:
+                    self.finish_command(Pos(self.ss_mb, self.es_mb))
+                self.next()

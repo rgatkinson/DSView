@@ -48,7 +48,10 @@ Packet:
 All bitstrings are a list consisting of two items. The first is a sequence
 of '1' and '0' characters (the right-most character is the LSB. Example:
 '01110001', where 1 is the LSB). The second item is a list of ss/es values
-for each bit that is in the bitstring.
+for each bit that is in the bitstring, in the same order.
+
+The bitstrings of a scan are sent once, when the state machine enters
+'UPDATE-DR' or 'UPDATE-IR', and before the 'NEW STATE' packet for that state.
 '''
 
 s = 'TEST-LOGIC-RESET RUN-TEST/IDLE \
@@ -121,6 +124,7 @@ class Decoder(srd.Decoder):
         self.saved_item = None
         self.first = True
         self.first_bit = True
+        self.bit_open = False
 
     def start(self):
         self.out_python = self.register(srd.OUTPUT_PYTHON)
@@ -137,6 +141,14 @@ class Decoder(srd.Decoder):
 
     def putp_bs(self, data):
         self.put(self.ss_bitstring, self.es_bitstring, self.out_python, data)
+
+    def clear_bits(self):
+        self.bits_tdi = []
+        self.bits_tdo = []
+        self.bits_samplenums_tdi = []
+        self.bits_samplenums_tdo = []
+        self.first_bit = True
+        self.bit_open = False
 
     def advance_state_machine(self, tms):
         self.oldstate = self.state
@@ -174,6 +186,7 @@ class Decoder(srd.Decoder):
                 # Because Nuclei cJTAG device asserts a reset during cJTAG
                 # online activating.
                 self.state = St.TEST_LOGIC_RESET
+                self.clear_bits()
             return
 
         # Intro "tree"
@@ -219,7 +232,8 @@ class Decoder(srd.Decoder):
         # Rising TCK edges always advance the state machine.
         self.advance_state_machine(tms)
 
-        if self.first:
+        first = self.first
+        if first:
             # Save the start sample and item for later (no output yet).
             self.ss_item = self.samplenum
             self.first = False
@@ -228,64 +242,82 @@ class Decoder(srd.Decoder):
             self.es_item = self.samplenum
             # Output the old state (from last rising TCK edge to current one).
             self.putx([jtag_states.index(self.oldstate.value), [self.oldstate.value]])
-            self.putp(['NEW STATE', self.state.value])
-
             self.putx([len(jtag_states) + cjtag_states.index(self.oldcjtagstate.value),
                       [self.oldcjtagstate.value]])
             if (self.oldcjtagstate.value.startswith('CJTAG_')):
                 self.putx([32, [str(self.oldtms)]])
         self.oldtms = tms
 
-        # Upon SHIFT-*/EXIT1-* collect the current TDI/TDO values.
+        # TDI and TDO are only known in OScan1 mode.
+        if tdi is not None:
+            self.handle_tdi_tdo(tdi, tdo)
+
+        # Stacked decoders evaluate a scan at UPDATE-*, so this comes last.
+        if not first:
+            self.putp(['NEW STATE', self.state.value])
+
+        self.ss_item = self.samplenum
+
+    def handle_tdi_tdo(self, tdi, tdo):
+        # Upon SHIFT-* collect the current TDI/TDO values. The next edge, in
+        # SHIFT-* or EXIT1-*, ends the bit. After PAUSE-* no bit is open.
         if self.oldstate.value.startswith('SHIFT-') or \
            self.oldstate.value.startswith('EXIT1-'):
             if self.first_bit:
                 self.ss_bitstring = self.samplenum
                 self.first_bit = False
-            else:
-                self.putx([28, [str(self.bits_tdi[0])]])
-                self.putx([29, [str(self.bits_tdo[0])]])
+            elif self.bit_open:
+                self.putx([28, [str(self.bits_tdi[-1])]])
+                self.putx([29, [str(self.bits_tdo[-1])]])
                 # Use self.samplenum as ES of the previous bit.
-                self.bits_samplenums_tdi[0][1] = self.samplenum
-                self.bits_samplenums_tdo[0][1] = self.samplenum
+                self.bits_samplenums_tdi[-1][1] = self.samplenum
+                self.bits_samplenums_tdo[-1][1] = self.samplenum
 
-            self.bits_tdi.insert(0, tdi)
-            self.bits_tdo.insert(0, tdo)
+            self.bit_open = self.oldstate.value.startswith('SHIFT-')
+            if self.bit_open:
+                self.bits_tdi.append(tdi)
+                self.bits_tdo.append(tdo)
 
-            # Use self.samplenum as SS of the current bit.
-            self.bits_samplenums_tdi.insert(0, [self.samplenum, -1])
-            self.bits_samplenums_tdo.insert(0, [self.samplenum, -1])
+                # Use self.samplenum as SS of the current bit.
+                self.bits_samplenums_tdi.append([self.samplenum, -1])
+                self.bits_samplenums_tdo.append([self.samplenum, -1])
 
         # Output all TDI/TDO bits if we just switched to UPDATE-*.
         if self.state.value.startswith('UPDATE-'):
 
             self.es_bitstring = self.samplenum
 
+            # The bits came LSB first, the bitstrings begin with the MSB.
+            self.bits_tdi.reverse()
+            self.bits_tdo.reverse()
+            self.bits_samplenums_tdi.reverse()
+            self.bits_samplenums_tdo.reverse()
+
             t = self.state.value[-2:] + ' TDI'
-            b = ''.join(map(str, self.bits_tdi[1:]))
+            b = ''.join(map(str, self.bits_tdi))
             b = ''.join(filter(lambda x: x in '01', b))
             h = ' (0x%x' % int('0b0' + b, 2) + ')'
-            s = t + ': ' + b + h + ', ' + str(len(self.bits_tdi[1:])) + ' bits'
+            s = t + ': ' + b + h + ', ' + str(len(self.bits_tdi)) + ' bits'
             self.putx_bs([30, [s]])
-            self.putp_bs([t, [b, self.bits_samplenums_tdi[1:]]])
+            if b: # Nothing for a scan without a bit.
+                self.putp_bs([t, [b, self.bits_samplenums_tdi]])
             self.bits_tdi = []
             self.bits_samplenums_tdi = []
 
             t = self.state.value[-2:] + ' TDO'
-            b = ''.join(map(str, self.bits_tdo[1:]))
+            b = ''.join(map(str, self.bits_tdo))
             b = ''.join(filter(lambda x: x in '01', b))
             h = ' (0x%x' % int('0b0' + b, 2) + ')'
-            s = t + ': ' + b + h + ', ' + str(len(self.bits_tdo[1:])) + ' bits'
+            s = t + ': ' + b + h + ', ' + str(len(self.bits_tdo)) + ' bits'
             self.putx_bs([31, [s]])
-            self.putp_bs([t, [b, self.bits_samplenums_tdo[1:]]])
+            if b:
+                self.putp_bs([t, [b, self.bits_samplenums_tdo]])
             self.bits_tdo = []
             self.bits_samplenums_tdo = []
 
             self.first_bit = True
 
             self.ss_bitstring = self.samplenum
-
-        self.ss_item = self.samplenum
 
     def handle_tmsc_edge(self):
         self.escape_edges += 1
@@ -295,7 +327,7 @@ class Decoder(srd.Decoder):
 
         if self.escape_edges >= 8:
             self.cjtagstate = CSt.FOUR_WIRE
-        if self.escape_edges == 6:
+        if self.escape_edges in (6, 7):
             self.cjtagstate = CSt.CJTAG_OAC
             self.oacp = 0
             self.oaclen = 12

@@ -46,6 +46,9 @@ class Binding
 public:
     Binding();
 
+    // Deletes the properties, but not their widgets, which belong to the form they are in.
+    virtual ~Binding();
+
     const std::vector<Property*>& properties();
 
     void commit();

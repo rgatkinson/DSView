@@ -31,6 +31,7 @@ class IrmpLibrary:
     '''
 
     __usable_instance = None
+    _inst = None
 
     class ResultData(ctypes.Structure):
         _fields_ = [

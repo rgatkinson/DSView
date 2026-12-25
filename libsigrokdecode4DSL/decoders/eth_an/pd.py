@@ -53,7 +53,7 @@ class Decoder(srd.Decoder):
     def reset(self):
         self.ss = self.es = 0
         self.pre_ss = self.pre_es = 0
-        self.last_vaild_ss = 0
+        self.last_vaild_ss = None   # Start of the last clock pulse, None after a data pulse
         self.samplerate = None
         self.samplenum = 0
         self.hex = 0
@@ -61,6 +61,8 @@ class Decoder(srd.Decoder):
         self.index = 0
         self.data_list = []
         self.state = 'base page'
+        self.message_code = None    # Code of the last message page
+        self.unformatted_pages = 0  # Different pages since that one
         
     def start(self):
         self.out_python = self.register(srd.OUTPUT_PYTHON)
@@ -90,21 +92,34 @@ class Decoder(srd.Decoder):
         self.wait({0: 'e'})
         self.es = self.samplenum
 
+        # Link pulses are at least 55us apart. What comes sooner is ringing or
+        # the data of a link that is up.
+        interval = float(self.ss - self.pre_ss)/self.samplerate
+        if self.pre_es != 0 and interval < 5.0e-5: # 50us
+            return
+
         length = float(self.es - self.ss)/self.samplerate
-        if length <= 1.0e-5 and length >= 1.0e-6: # 1us ~ 10us 
+        if length <= 1.0e-5 and length >= 5.0e-8: # 50ns ~ 10us, nominal 100ns
+            if interval > 1.4e-4: # 140us
+                # A new burst begins, drop the bits of an incomplete one.
+                self.data_list = []
+                self.index = 0
+                self.hex = 0
             self.put(self.ss, self.es, self.out_ann, [4, ['NLP']])
-            temp_length = self.ss - self.last_vaild_ss
+            temp_length = 0
+            if self.last_vaild_ss is not None:
+                temp_length = self.ss - self.last_vaild_ss
             length = float(temp_length)/self.samplerate
             self.last_vaild_ss = self.ss
-            if length <= 7.0e-5 and length >= 6.0e-5: # 60us ~ 70us
+            if length <= 7.0e-5 and length >= 5.5e-5: # 55us ~ 70us
                 self.hex = self.hex|0x1<<self.index
                 self.data_list.append({'start':self.ss, 
                                     'end':self.es,
                                     'Pre start':self.pre_ss, 
                                     'Pre end':self.pre_es})
                 self.index = self.index + 1
-                self.last_vaild_ss = 0
-            elif length <= 1.4e-4 and length >= 1.2e-4: # 120us ~ 140us
+                self.last_vaild_ss = None
+            elif length <= 1.4e-4 and length >= 1.1e-4: # 110us ~ 140us
                 self.data_list.append({'start':self.ss-(temp_length>>1),
                                     'end':self.es-(temp_length>>1),
                                     'Pre start':self.pre_ss,
@@ -133,6 +148,8 @@ class Decoder(srd.Decoder):
             type_desc = '802.9'
         else:
             type_desc = 'unknow'
+        self.message_code = None
+        self.unformatted_pages = 0
         for i in range(16):
             self.put(self.data_list[i]['Pre start'],
                         self.data_list[i]['end'], 
@@ -185,10 +202,21 @@ class Decoder(srd.Decoder):
             14:'ACK',
             15:'NP',
         }
+        seed = False
         if ((self.hex>>13)&0x1) == 0x1:
-            mp = "Technology ability field:"
+            mp = "Message code field:"
+            self.message_code = self.hex&0x7ff
+            self.unformatted_pages = 0
         else :
-            mp = "Unformatted code field:"
+            # A page is sent several times, only its ACK bit changes then.
+            if ((self.hex^self.pre_hex)&0xbfff) != 0:
+                self.unformatted_pages = self.unformatted_pages + 1
+            # Two pages follow the message 1000BASE-T.
+            if self.message_code == 8 and self.unformatted_pages == 1:
+                mp = "Technology ability field:"
+            else:
+                mp = "Unformatted code field:"
+                seed = self.message_code == 8 and self.unformatted_pages == 2
         for i in range(16):
             self.put(self.data_list[i]['Pre start'],
                     self.data_list[i]['end'], 
@@ -213,7 +241,12 @@ class Decoder(srd.Decoder):
                 self.data_list[10]['end'], 
                 self.out_ann, 
                 [1, [mp+str(hex((self.hex&0x7ff)))]])
-        if mp == "Unformatted code field:":
+        if mp == "Message code field:" and self.message_code == 8:
+            self.put(self.data_list[0]['Pre start'],
+                        self.data_list[10]['end'],
+                        self.out_ann,
+                        [2, ["1000BaseT message"]])
+        if seed:
             self.put(self.data_list[0]['Pre start'], 
                         self.data_list[10]['end'], 
                         self.out_ann,

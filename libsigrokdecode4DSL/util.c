@@ -229,6 +229,7 @@ SRD_PRIV int py_dictitem_to_int(PyObject *py_obj, const char *key)
     }
 
     type = PyLong_Check(py_value) ? PyLong_AsLong(py_value) : SRD_ERR;
+    PyGILState_Release(gstate);
     return type;
 
 err:
@@ -464,6 +465,10 @@ SRD_PRIV int py_object_to_uint(PyObject *py_obj, uint64_t *out)
 	}
 
    *out = PyLong_AsUnsignedLongLong(py_obj);
+
+	/* Negative, or too large. The exception stays set. */
+	if (PyErr_Occurred())
+		goto err;
 
 	PyGILState_Release(gstate);
 	return SRD_OK;

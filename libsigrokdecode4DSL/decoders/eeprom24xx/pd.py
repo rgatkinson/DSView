@@ -99,6 +99,7 @@ class Decoder(srd.Decoder):
         self.packets = []
         self.bytebuf = []
         self.is_cur_addr_read = False
+        self.is_seq_cur_addr_read = False
         self.is_random_access_read = False
         self.is_seq_random_read = False
         self.is_byte_write = False
@@ -116,14 +117,29 @@ class Decoder(srd.Decoder):
         s = ''.join(['%d' % b[0] for b in reversed(bits[4:])])
         self.putbits(7, 4, bits, [1, ['Control code bits: ' + s,
             'Control code: ' + s, 'Ctrl code: ' + s, 'Ctrl code', 'Ctrl', 'C']])
-        for i in reversed(range(self.chip['addr_pins'])):
+        offset = self.chip.get('addr_pin_offset', 0)
+        for i in reversed(range(offset, offset + self.chip['addr_pins'])):
             self.putbits(i + 1, i + 1, bits,
                 [2, ['Address bit %d: %d' % (i, bits[i + 1][0]),
                      'Addr bit %d' % i, 'A%d' % i, 'A']])
+        for i in reversed(range(offset)):
+            n = 8 * self.chip['addr_bytes'] + i
+            self.putbits(i + 1, i + 1, bits,
+                [4, ['Word address bit %d: %d' % (n, bits[i + 1][0]),
+                     'Word addr bit %d' % n, 'A%d' % n, 'A']])
         s1 = 'read' if bits[0][0] == 1 else 'write'
         s2 = 'R' if bits[0][0] == 1 else 'W'
         self.putbits(0, 0, bits, [3, ['R/W bit: ' + s1, 'R/W', 'RW', s2]])
         self.putbits(7, 0, bits, [6, ['Control word', 'Control', 'CW', 'C']])
+
+    def word_addr(self):
+        a = 0
+        # Upper bits from the control word, only on chips that have them there.
+        for i in reversed(range(self.chip.get('addr_pin_offset', 0))):
+            a = (a << 1) | self.packets[0][4][i + 1][0]
+        for b in self.bytebuf[:self.chip['addr_bytes']]:
+            a = (a << 8) | b
+        return a
 
     def put_word_addr(self, p):
         if self.chip['addr_bytes'] == 1:
@@ -133,7 +149,6 @@ class Decoder(srd.Decoder):
                      'Addr: %02X' % a, 'A: %02X' % a, '%02X' % a]])
             self.put(p[1][0], p[1][1], self.out_ann, [7, ['Word address',
                      'Word addr', 'Addr', 'A']])
-            self.addr_counter = a
         else:
             a = p[1][3]
             self.put(p[1][0], p[1][1], self.out_ann,
@@ -147,7 +162,7 @@ class Decoder(srd.Decoder):
                      'Addr low: %02X' % a, 'AL: %02X' % a, '%02X' % a]])
             self.put(p[1][0], p[2][1], self.out_ann, [7, ['Word address',
                      'Word addr', 'Addr', 'A']])
-            self.addr_counter = (p[1][3] << 8) | p[2][3]
+        self.addr_counter = self.word_addr()
 
     def put_data_byte(self, p):
         if self.chip['addr_bytes'] == 1:
@@ -172,9 +187,9 @@ class Decoder(srd.Decoder):
 
     def addr_and_len(self):
         if self.chip['addr_bytes'] == 1:
-            a = '%02X' % self.bytebuf[0]
+            a = '%02X' % self.word_addr()
         else:
-            a = '%02X%02X' % tuple(self.bytebuf[:2])
+            a = '%04X' % self.word_addr()
         num_data_bytes = len(self.bytebuf) - self.chip['addr_bytes']
         d = '%d bytes' % num_data_bytes
         if num_data_bytes <= 1:
@@ -182,13 +197,20 @@ class Decoder(srd.Decoder):
         return 'addr=%s, %s' % (a, d)
 
     def decide_on_seq_or_rnd_read(self):
-        if len(self.bytebuf) < 2:
+        n = self.chip['addr_bytes']
+        if len(self.bytebuf) < n + 1:
             self.reset_variables()
             return
-        if len(self.bytebuf) == 2:
+        if len(self.bytebuf) == n + 1:
             self.is_random_access_read = True
         else:
             self.is_seq_random_read = True
+
+    def decide_on_cur_or_seq_cur_addr_read(self):
+        if len(self.bytebuf) == 1:
+            self.is_cur_addr_read = True
+        else:
+            self.is_seq_cur_addr_read = True
 
     def put_operation(self):
         idx = 1 + self.chip['addr_bytes']
@@ -220,6 +242,18 @@ class Decoder(srd.Decoder):
                        'Current address read', 'Cur addr read', 'CAR', 'C']])
             self.putbin([0, bytes([self.bytebuf[0]])])
             self.addr_counter += 1
+        elif self.is_seq_cur_addr_read:
+            # Sequential current address read: no word address, two or more data bytes.
+            for p in self.packets[1:]:
+                self.put_data_byte(p)
+                self.addr_counter += 1
+            self.put(self.packets[1][0], self.packets[-1][1], self.out_ann,
+                [8, ['Data', 'D']])
+            s = 'Sequential current address read'
+            d = '%d bytes' % len(self.bytebuf)
+            self.putb([14, ['%s (%s): %s' % (s, d, self.hexbytes(0)),
+                       '%s (%s)' % (s, d), s, 'SCAR', 'S']])
+            self.putbin([0, bytes(self.bytebuf)])
         elif self.is_random_access_read:
             # Random access read: word address, one data byte.
             self.put_control_word(self.packets[idx][4])
@@ -271,16 +305,10 @@ class Decoder(srd.Decoder):
 
     def handle_r_get_ack_nack_after_word_addr_or_byte(self):
         if self.cmd == 'ACK':
-            self.state = 'R GET RESTART'
+            self.state = 'R READ BYTE'
         elif self.cmd == 'NACK':
             self.is_cur_addr_read = True
             self.state = 'GET STOP AFTER LAST BYTE'
-        else:
-            self.reset_variables()
-
-    def handle_r_get_restart(self):
-        if self.cmd == 'RESTART':
-            self.state = 'R READ BYTE'
         else:
             self.reset_variables()
 
@@ -288,6 +316,12 @@ class Decoder(srd.Decoder):
         if self.cmd == 'DATA READ':
             self.packet_append()
             self.state = 'R GET ACK NACK AFTER BYTE WAS READ'
+        elif self.cmd == 'STOP':
+            self.decide_on_cur_or_seq_cur_addr_read()
+            self.es_block = self.es
+            self.putb([0, ['Warning: STOP expected after a NACK (not ACK)']])
+            self.put_operation()
+            self.reset_variables()
         else:
             self.reset_variables()
 
@@ -295,7 +329,7 @@ class Decoder(srd.Decoder):
         if self.cmd == 'ACK':
             self.state = 'R READ BYTE'
         elif self.cmd == 'NACK':
-            # It's either a RANDOM READ or a SEQUENTIAL READ.
+            self.decide_on_cur_or_seq_cur_addr_read()
             self.state = 'GET STOP AFTER LAST BYTE'
         else:
             self.reset_variables()
@@ -335,19 +369,28 @@ class Decoder(srd.Decoder):
         elif self.cmd == 'DATA WRITE':
             self.packet_append()
             self.state = 'W GET ACK NACK AFTER BYTE WAS WRITTEN'
+        elif self.cmd == 'STOP':
+            self.handle_word_addr_only()
         else:
             self.reset_variables()
+
+    def handle_word_addr_only(self):
+        # A write of the word address alone sets the address counter of the
+        # chip, a CURRENT ADDRESS READ can follow.
+        if len(self.bytebuf) == self.chip['addr_bytes']:
+            self.put_word_addr(self.packets)
+        self.reset_variables()
 
     def handle_w_write_byte(self):
         if self.cmd == 'DATA WRITE':
             self.packet_append()
             self.state = 'W GET ACK NACK AFTER BYTE WAS WRITTEN'
         elif self.cmd == 'STOP':
-            if len(self.bytebuf) < 2:
-                self.reset_variables()
+            if len(self.bytebuf) <= self.chip['addr_bytes']:
+                self.handle_word_addr_only()
                 return
             self.es_block = self.es
-            if len(self.bytebuf) == 2:
+            if len(self.bytebuf) == self.chip['addr_bytes'] + 1:
                 self.is_byte_write = True
             else:
                 self.is_page_write = True

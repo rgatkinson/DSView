@@ -67,6 +67,7 @@ class Decoder(srd.Decoder):
         self.start_sample = 0
         self.previous_state = 0
         self.data = 0
+        self.nb_bits = 0
 
     def metadata(self, key, value):
         if key == srd.SRD_CONF_SAMPLERATE:
@@ -96,20 +97,24 @@ class Decoder(srd.Decoder):
                 if self.samples_bit == -1:
                     return
                 self.data >>= 1
-                nb_bits = (ss - self.ss) // self.samples_bit
+                # The SPI decoder drops an incomplete word, so the clocks of a
+                # conversion that was cut off are estimated from the time.
+                nb_bits = max(self.nb_bits, (ss - self.ss) // self.samples_bit)
                 if nb_bits >= 10:
-                    if self.data == 0xFFF:
+                    if self.data == 0xFFF and self.previous_state == 1:
                         self.put_mode([self.start_sample, es], 2)
-                        self.previous_state = 0
                         self.put_validation([self.start_sample, es], 'invalid')
                     else:
                         self.put_mode([self.start_sample, es], 0)
-                        if nb_bits == 16:
+                        if self.nb_bits >= 16:
                             self.put_validation([self.start_sample, es], 'complete')
-                        elif nb_bits < 16:
+                        else:
                             self.put_validation([self.start_sample, es], 'incomplete')
-                        vin = (self.data / ((2**12) - 1)) * self.options['vref']
+                        # The first 4 bits are zeros. A conversion that was
+                        # cut off lacks the lowest of the 12 bits after them.
+                        vin = (self.data / (2**(self.nb_bits - 4))) * self.options['vref']
                         self.put_data([self.start_sample, es], vin)
+                    self.previous_state = 0
                 elif nb_bits < 10:
                     self.put_mode([self.start_sample, es], 1)
                     self.previous_state = 1
@@ -118,7 +123,8 @@ class Decoder(srd.Decoder):
                 self.ss = -1
                 self.samples_bit = -1
                 self.data = 0
-            elif cs_old is not None and cs_old == 1 and cs_new == 0:
+                self.nb_bits = 0
+            elif cs_new == 0:
                 self.start_sample = ss
                 self.samples_bit = -1
 
@@ -133,5 +139,9 @@ class Decoder(srd.Decoder):
                 self.ss = ss
 
             for bit in reversed(miso):
+                # The chip sends 16 bits, whatever comes after them is not data.
+                if self.nb_bits == 16:
+                    break
+                self.nb_bits += 1
                 self.data = self.data | bit[0]
                 self.data <<= 1

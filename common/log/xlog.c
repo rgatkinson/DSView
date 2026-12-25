@@ -28,7 +28,6 @@
 #include <pthread.h>
 
 #define RECEIVER_MAX_COUNT  10
-#define LOG_MAX_LENGTH      1000
 
 enum xlog_receiver_type{ 
     RECEIVER_TYPE_CONSOLE = 0,
@@ -85,29 +84,16 @@ static void print_to_console(struct xlog_receiver_info *info, const char *domain
  */
 static void print_to_file(struct xlog_receiver_info *info, const char *domain, const char *format, va_list args)
 {
-    char buf[LOG_MAX_LENGTH + 1];
-    int fmtl;
-    int wr=0;
-    int strl;
-
     if (info->_file == NULL){
         return;
     }
 
     if (domain && *domain){
-        strl = strlen(domain);
-        strcpy(buf + wr, domain);
-        wr += strl;
-        strcpy(buf + wr, ": ");
-        wr += 2;
+        fprintf(info->_file, "%s: ", domain);
     }
 
-    fmtl = vsnprintf(buf + wr, LOG_MAX_LENGTH - wr - 1, format, args);
-    wr += fmtl;
-    *(buf + wr) = '\n';
-    wr += 1;
-
-	fwrite(buf, wr, 1, info->_file);
+    vfprintf(info->_file, format, args);
+    fprintf(info->_file, "\n");
     fflush(info->_file);
 }
 
@@ -116,29 +102,44 @@ static void print_to_file(struct xlog_receiver_info *info, const char *domain, c
  */
 static void print_to_user_callback(struct xlog_receiver_info *info, const char *domain, const char *format, va_list args)
 {
-    char buf[LOG_MAX_LENGTH + 1];
+    char *buf;
     int fmtl;
     int wr=0;
-    int strl;
+    va_list args_copy;
 
     if (info->_rev == NULL){
         return;
     }
 
-    if (domain && *domain){
-        strl = strlen(domain);
-        strcpy(buf + wr, domain);
-        wr += strl;
-        strcpy(buf + wr, ": ");
-        wr += 2;
+    // The message can have any length.
+    va_copy(args_copy, args);
+    fmtl = vsnprintf(NULL, 0, format, args_copy);
+    va_end(args_copy);
+
+    if (fmtl < 0){
+        return;
     }
 
-    fmtl = vsnprintf(buf + wr, LOG_MAX_LENGTH - wr - 1, format, args);
+    if (domain && *domain){
+        wr = strlen(domain) + 2;
+    }
+
+    buf = (char*)malloc(wr + fmtl + 2);
+    if (buf == NULL){
+        return;
+    }
+
+    if (wr > 0){
+        sprintf(buf, "%s: ", domain);
+    }
+
+    vsnprintf(buf + wr, fmtl + 1, format, args);
     wr += fmtl;
-    *(buf + wr) = '\n';
+    strcpy(buf + wr, "\n");
     wr += 1;
  
 	info->_rev(buf, wr);
+    free(buf);
 }
 
 static xlog_context* xlog_new_context(int bConsole)
@@ -321,7 +322,7 @@ XLOG_API int xlog_reset_log_file(xlog_context* ctx, int receiver_index, const ch
 
     pthread_mutex_lock(&ctx->_mutext);
 
-    if (receiver_index < ctx->_count && ctx->_receivers[receiver_index]._file != NULL)
+    if (receiver_index >= 0 && receiver_index < ctx->_count && ctx->_receivers[receiver_index]._file != NULL)
     {
         fclose(ctx->_receivers[receiver_index]._file);
         ctx->_receivers[receiver_index]._file = NULL;
@@ -501,6 +502,7 @@ XLOG_API int xlog_set_domain(xlog_writer* wr, const char *domain)
 
     if (domain && *domain){
         strncpy(wr->_domain, domain, sizeof(wr->_domain) - 1);
+        wr->_domain[sizeof(wr->_domain) - 1] = '\0';
     }
     return 0;
 }

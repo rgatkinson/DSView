@@ -82,6 +82,7 @@ enum {
 	SR_ERR_DEVICE_FIRMWARE_VERSION_LOW = 12, /**< The firmware version is too low.*/
 	SR_ERR_DEVICE_USB_IO_ERROR = 13, /**< The usb io error.*/
 	SR_ERR_DEVICE_NO_DRIVER = 14, /**< The device have no driver.*/
+	SR_ERR_DEVICE_NO_PERMISSION = 15, /**< The user may not open the device.*/
 
 	/*
 	 * Note: When adding entries here, don't forget to also update the
@@ -90,8 +91,10 @@ enum {
 };
 
 #define SR_MAX_PROBENAME_LEN 32
+#define DS_MAX_PATH_SIZE 4096 /**< Bytes for the path of a file or a folder, in UTF-8. */
 #define DS_MAX_ANALOG_PROBES_NUM 4
 #define DS_MAX_DSO_PROBES_NUM 2
+#define DS_MAX_LOGIC_PROBES_NUM 64
 
 #define TriggerStages 16
 #define TriggerProbes 16
@@ -354,6 +357,7 @@ enum {
     SR_PKT_OK,
     SR_PKT_SOURCE_ERROR,
     SR_PKT_DATA_ERROR,
+    SR_PKT_INCOMPLETE, /**< In SR_DF_END: an error ended the capture early. The data before it is good. */
 };
 
 struct sr_context; //hidden all field
@@ -513,8 +517,13 @@ struct sr_output {
 	/**
 	 * The device for which this output module is creating output. This
 	 * can be used by the module to find out probe names and numbers.
+	 * Its enabled channels are those in the data, in the same order.
+	 * See sr_output_dev_new().
 	 */
     const struct sr_dev_inst *sdi;
+
+	/** The number of channels that the real device has. */
+	int device_channel_num;
 
 	/**
 	 * An optional parameter which the frontend can pass in to the
@@ -685,7 +694,7 @@ struct sr_channel {
     double cali_comb_fgain3;
 
     gboolean map_default;
-    const char *map_unit;
+    char *map_unit; /* Owned by the channel. */
     double map_min;
     double map_max;
     struct DSL_vga *vga_ptr;
@@ -1232,6 +1241,10 @@ SR_API struct sr_input_format **sr_input_list(void);
 /*--- output/output.c -------------------------------------------------------*/
 
 SR_API const struct sr_output_module **sr_output_list(void);
+SR_API struct sr_dev_inst *sr_output_dev_new(const struct sr_dev_inst *sdi);
+SR_API struct sr_channel *sr_output_dev_channel_add(struct sr_dev_inst *dev,
+		const struct sr_channel *ch);
+SR_API void sr_output_dev_free(struct sr_dev_inst *dev);
 
 /*--- strutil.c -------------------------------------------------------------*/
 
@@ -1340,7 +1353,7 @@ struct ds_device_full_info
 {
 	ds_device_handle handle;
 	char 	name[150];
-	char 	path[256]; //file path
+	char 	path[DS_MAX_PATH_SIZE]; //file path
 	char 	driver_name[20];
 	int 	dev_type; // enum sr_device_type
 	int 	actived_times;

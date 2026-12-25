@@ -165,6 +165,7 @@ def _get_address_texts(b):
     saddr = _is_secondary_addr(b)
     msb = _is_msb_set(b)
     fmts = None
+    addr_mask = 0xff
     if laddr is not None:
         fmts = ['Listen {addr:d}', 'L {addr:d}', 'L{addr_ord:c}']
         addr = laddr
@@ -177,7 +178,8 @@ def _get_address_texts(b):
     elif msb is not None: # For IEC bus compat.
         fmts = ['Secondary {addr:d}', 'S {addr:d}', 'S{addr_ord:c}']
         addr = msb
-    return _format_ann_texts(fmts, addr = addr, addr_ord = ord('0') + addr)
+        addr_mask = 0x0f # The upper bits are a command like open or close.
+    return _format_ann_texts(fmts, addr = addr, addr_ord = ord('0') + (addr & addr_mask))
 
 def _get_data_text(b):
     # TODO Move the table of ASCII control characters to a common location?
@@ -371,7 +373,9 @@ class Decoder(srd.Decoder):
             self.accu_bytes = []
         if self.accu_text and self.ss_text is not None and self.es_text is not None:
             text = ''.join(self.accu_text)
-            self.emit_data_ann(self.ss_text, self.es_text, ANN_TEXT, [text])
+            # An annotation that begins with '@' would be taken for a hex number.
+            ann_text = 'Text: ' + text if text.startswith('@') else text
+            self.emit_data_ann(self.ss_text, self.es_text, ANN_TEXT, [ann_text])
             self.putpy(self.ss_text, self.es_text, 'TALKER_TEXT', self.last_talker, text)
             self.accu_text = []
         self.ss_text = self.es_text = None
@@ -742,7 +746,7 @@ class Decoder(srd.Decoder):
         # operation of the decoder. Check these conditions here.
         has_clk = self.has_channel(PIN_CLK)
         has_data_1 = self.has_channel(PIN_DIO1)
-        has_data_n = [bool(self.has_channel(pin) for pin in range(PIN_DIO1, PIN_DIO8 + 1))]
+        has_data_n = [bool(self.has_channel(pin)) for pin in range(PIN_DIO1, PIN_DIO8 + 1)]
         has_dav = self.has_channel(PIN_DAV)
         has_atn = self.has_channel(PIN_ATN)
         has_eoi = self.has_channel(PIN_EOI)

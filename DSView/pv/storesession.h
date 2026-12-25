@@ -26,12 +26,15 @@
 #include <stdint.h>
 #include <string>
 #include <thread>  
+#include <vector>
 #include <QObject>
 #include <libsigrok.h> 
 
 #include "interface/icallbacks.h"
 
 #include "ZipMaker.h"
+
+class QTextStream;
 
 namespace pv {
 
@@ -69,10 +72,14 @@ private:
     void save_logic(pv::data::LogicSnapshot *logic_snapshot);
     void save_analog(pv::data::AnalogSnapshot *analog_snapshot);
     void save_dso(pv::data::DsoSnapshot *dso_snapshot);
+    void end_save_file();
     bool meta_gen(data::Snapshot *snapshot, std::string &str);
     void export_proc(pv::data::Snapshot *snapshot);
     void export_exec(pv::data::Snapshot *snapshot);
+    void export_packet(struct sr_output *output, struct sr_datafeed_packet *packet, QTextStream &out);
     bool decoders_gen(std::string &str);
+    bool set_store_range(pv::data::LogicSnapshot *logic_snapshot, int align);
+    bool set_export_channels(pv::data::Snapshot *snapshot, int channel_type);
  
 
 public:    
@@ -94,6 +101,11 @@ public:
 
     inline bool is_busy(){
         return _is_busy;
+    }
+
+    // The recording is in the file, with all its data.
+    inline bool is_saved(){
+        return _is_saved;
     }
 
 private:
@@ -120,9 +132,14 @@ private:
 	QString         _error;
     volatile bool   _canceled;
     ZipMaker        m_zipDoc;  
-    uint64_t        _start_index;
+    uint64_t        _start_index;  // The chosen cursors, 0 for none.
     uint64_t        _end_index;
+    uint64_t        _store_start;  // The samples to store of a logic capture: the first,
+    uint64_t        _store_end;    // and the one behind the last.
+    std::vector<int>    _export_channels; // The indexes of the channels to export,
+    struct sr_dev_inst  *_export_dev;     // and what the output module gets to see of them.
     volatile bool   _is_busy;
+    bool            _is_saved;
 };
 
 } // pv

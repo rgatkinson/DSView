@@ -242,23 +242,58 @@ void TriggerDock::value_changed()
 {
     PopupLineEdit* sc=dynamic_cast<PopupLineEdit*>(sender());
     if(sc != NULL) {
-        for (int i = 0; i < TriggerProbes*2-1; i++) {
-            if ((i >= sc->text().size()) || (i % 2 == 0 && sc->text().at(i) == ' ')) {
-                sc->setText(sc->text().insert(i, 'X'));
-                i++;
-            }
-        }
-        sc->setText(sc->text().toUpper());
-        lineEdit_highlight(sc);
+        complete_value(sc);
     }
 }
 
-void TriggerDock::device_updated()
+// Fills the channels that have no letter in a trigger value with X, and makes all letters
+// upper-case. The library takes anything but X, 1, R, F and C, also a blank or an r, for a low
+// level.
+void TriggerDock::complete_value(PopupLineEdit *edit)
+{
+    // text() leaves out the blanks, but not the separators.
+    QString text = edit->text();
+
+    for (int i = 0; i < TriggerProbes*2-1; i += 2) {
+        if (i >= text.size() || text.at(i) == ' ')
+            text.insert(i, 'X');
+    }
+    text = text.toUpper();
+
+    if (text != edit->text()) {
+        const int pos = edit->cursorPosition();
+        edit->setText(text);
+        edit->setCursorPosition(pos);
+    }
+    lineEdit_highlight(edit);
+}
+
+void TriggerDock::complete_values()
+{
+    for (auto edit : this->findChildren<PopupLineEdit*>())
+    {
+        edit->endInput();
+
+        if (edit->inputMask() != "")
+            complete_value(edit);
+    }
+}
+
+// The user may still be typing when a capture starts or the settings are saved. After this,
+// the fields show what is used.
+void TriggerDock::end_input()
+{
+    if (_serial_hex_lineEdit->isModified() && _serial_hex_lineEdit->text() != "")
+        on_serial_hex_changed();
+
+    complete_values();
+}
+
+void TriggerDock::device_updated(uint64_t sample_count)
 {
     uint64_t hw_depth;
     bool stream = false;
     uint8_t maxRange;
-    uint64_t sample_limits; 
     int mode = _session->get_device()->get_work_mode();
     bool ret;
     int ch_num;
@@ -268,7 +303,6 @@ void TriggerDock::device_updated()
     if (ret) {
         if (mode == LOGIC) {
             _session->get_device()->get_config_bool(SR_CONF_STREAM, stream);
-            sample_limits = _session->get_device()->get_sample_limit();
 
             _adv_radioButton->setEnabled(!stream);
             _position_spinBox->setEnabled(!stream);
@@ -276,13 +310,15 @@ void TriggerDock::device_updated()
 
             if (stream)
                 maxRange = 1;
-            else if (hw_depth >= sample_limits)
+            else if (hw_depth >= sample_count || _session->get_device()->is_virtual())
                 maxRange = DS_MAX_TRIG_PERCENT;
             else
-                maxRange = ceil(hw_depth * DS_MAX_TRIG_PERCENT / sample_limits);
+                maxRange = ceil(hw_depth * (double)DS_MAX_TRIG_PERCENT / sample_count);
             
-            _position_spinBox->setRange(MinTrigPosition, maxRange);
-            _position_slider->setRange(MinTrigPosition, maxRange);
+            if (sample_count != 0) {
+                _position_spinBox->setRange(MinTrigPosition, maxRange);
+                _position_slider->setRange(MinTrigPosition, maxRange);
+            }
 
             if (_session->get_device()->is_virtual() || stream) {
                 _simple_radioButton->setChecked(true);
@@ -305,6 +341,8 @@ void TriggerDock::device_updated()
 
 bool TriggerDock::commit_trigger()
 {
+    end_input();
+
     // trigger position update
     ds_trigger_set_pos(_position_slider->value());
 
@@ -338,17 +376,19 @@ bool TriggerDock::commit_trigger()
                                                            value1_str.toLocal8Bit().data());
             }
         } else if(_adv_tabWidget->currentIndex() == 1){
+            // This tab has no second value for the stages 1 and 3.
+            const QString no_value = "X X X X X X X X X X X X X X X X";
             QString start_str, stop_str, edge_str, comp_str;
             if (_cur_ch_num == 32) {
                 start_str = _serial_start_ext32_lineEdit->text() + " " + _serial_start_lineEdit->text();
                 stop_str = _serial_stop_ext32_lineEdit->text() + " " + _serial_stop_lineEdit->text();
                 edge_str = _serial_edge_ext32_lineEdit->text() + " " + _serial_edge_lineEdit->text();
-                comp_str = _value1_ext32_lineEdit_list.at(1)->text() + " " + _value1_lineEdit_list.at(1)->text();
+                comp_str = no_value + " " + no_value;
             } else {
                 start_str = _serial_start_lineEdit->text();
                 stop_str = _serial_stop_lineEdit->text();
                 edge_str = _serial_edge_lineEdit->text();
-                comp_str = _value1_lineEdit_list.at(1)->text();
+                comp_str = no_value;
             }
             ds_trigger_stage_set_value(0, _cur_ch_num, start_str.toLocal8Bit().data(),
                                                        stop_str.toLocal8Bit().data());
@@ -372,22 +412,26 @@ bool TriggerDock::commit_trigger()
                                  channel_ext32.toLocal8Bit().data());
             ds_trigger_stage_set_value(STriggerDataStage, TriggerProbes,
                                  _serial_value_lineEdit->text().toLocal8Bit().data(),
-                                 _value1_lineEdit_list.at(3)->text().toLocal8Bit().data());
+                                 no_value.toLocal8Bit().data());
         }
 
-        // trigger logic update
-        for (int i = 0; i < stages_comboBox->currentText().toInt(); i++) {
-            const char logic = (_contiguous_checkbox_list.at(i)->isChecked() << 1) +
-                               _logic_comboBox_list.at(i)->currentIndex();
-            ds_trigger_stage_set_logic(i, TriggerProbes,
-                                 logic);
-        }
+        // Logic and inv belong to the stage tab. A serial trigger keeps the values that
+        // ds_trigger_reset() has set.
+        if (_adv_tabWidget->currentIndex() == 0) {
+            // trigger logic update
+            for (int i = 0; i < stages_comboBox->currentText().toInt(); i++) {
+                const char logic = (_contiguous_checkbox_list.at(i)->isChecked() << 1) +
+                                   _logic_comboBox_list.at(i)->currentIndex();
+                ds_trigger_stage_set_logic(i, TriggerProbes,
+                                     logic);
+            }
 
-        // trigger inv update
-        for (int i = 0; i < stages_comboBox->currentText().toInt(); i++) {
-            ds_trigger_stage_set_inv(i, TriggerProbes,
-                                 _inv0_comboBox_list.at(i)->currentIndex(),
-                                 _inv1_comboBox_list.at(i)->currentIndex());
+            // trigger inv update
+            for (int i = 0; i < stages_comboBox->currentText().toInt(); i++) {
+                ds_trigger_stage_set_inv(i, TriggerProbes,
+                                     _inv0_comboBox_list.at(i)->currentIndex(),
+                                     _inv1_comboBox_list.at(i)->currentIndex());
+            }
         }
 
         // trigger count update
@@ -415,6 +459,8 @@ void TriggerDock::update_view()
 
 QJsonObject TriggerDock::get_session()
 {
+    end_input();
+
     QJsonObject trigSes;
     trigSes["advTriggerMode"] = _adv_radioButton->isChecked();
     trigSes["triggerPos"] = _position_slider->value();
@@ -465,10 +511,17 @@ QJsonObject TriggerDock::get_session()
     return trigSes;
 }
 
+// Selects an entry of a list by its number in a settings file. If the list has none with that
+// number, the first one takes its place.
+static void select_entry(QComboBox *box, int index)
+{
+    box->setCurrentIndex(index >= 0 && index < box->count() ? index : 0);
+}
+
 void TriggerDock::set_session(QJsonObject ses)
 {
     _position_slider->setValue(ses["triggerPos"].toDouble());
-    stages_comboBox->setCurrentIndex(ses["triggerStages"].toDouble());
+    select_entry(stages_comboBox, ses["triggerStages"].toInt());
     _adv_tabWidget->setCurrentIndex(ses["triggerTab"].toDouble());
     if (ses["advTriggerMode"].toBool())
         _adv_radioButton->click();
@@ -489,10 +542,10 @@ void TriggerDock::set_session(QJsonObject ses)
         lineEdit_highlight(_value0_lineEdit_list.at(i));
         _value1_lineEdit_list.at(i)->setText(ses[value1_str].toString());
         lineEdit_highlight(_value1_lineEdit_list.at(i));
-        _inv0_comboBox_list.at(i)->setCurrentIndex(ses[inv0_str].toDouble());
-        _inv1_comboBox_list.at(i)->setCurrentIndex(ses[inv1_str].toDouble());
+        select_entry(_inv0_comboBox_list.at(i), ses[inv0_str].toInt());
+        select_entry(_inv1_comboBox_list.at(i), ses[inv1_str].toInt());
 
-        _logic_comboBox_list.at(i)->setCurrentIndex(ses[logic_str].toDouble());
+        select_entry(_logic_comboBox_list.at(i), ses[logic_str].toInt());
         _count_spinBox_list.at(i)->setValue(ses[count_str].toDouble());
         _contiguous_checkbox_list.at(i)->setChecked(ses[conti_str].toBool());
 
@@ -536,6 +589,9 @@ void TriggerDock::set_session(QJsonObject ses)
             lineEdit_highlight(_serial_edge_ext32_lineEdit);
         }
     }
+
+    // A value in the file can be missing or too short.
+    complete_values();
 }
 
 void TriggerDock::setup_adv_tab()
@@ -596,6 +652,7 @@ void TriggerDock::setup_adv_tab()
         PopupLineEdit *_count_spinBox = new PopupLineEdit(_stage_tabWidget);
         _count_spinBox->set_number_mode(true);
         _count_spinBox->setRange(1, INT32_MAX);
+        _count_spinBox->setValue(1);
         //_count_spinBox->setButtonSymbols(QAbstractSpinBox::NoButtons);
         _count_spinBox_list.push_back(_count_spinBox);
         DsComboBox *_inv0_comboBox = new DsComboBox(_stage_tabWidget);
@@ -956,6 +1013,12 @@ void TriggerDock::try_commit_trigger()
         return;
     }
 
+    if (_session->is_loop_mode()){
+        // Loop mode has no trigger, so this dock and the channels' trigger icons are grey.
+        ds_trigger_set_pos(_position_slider->value());
+        return;
+    }
+
     if (commit_trigger() == false) 
     {
         /* simple trigger check trigger_enable */
@@ -975,7 +1038,8 @@ void TriggerDock::try_commit_trigger()
                                           "Trigger setted on multiple channels!\nCapture will Only triggered when all setted channels fullfill at one sample"));
             msg.mBox()->setIcon(QMessageBox::Information);
 
-            QPushButton *noMoreButton = msg.mBox()->addButton(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_NOT_SHOW_AGAIN), "Not Show Again"), QMessageBox::ActionRole);
+            // The option is true again at the next start of the program.
+            QPushButton *noMoreButton = msg.mBox()->addButton(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_NOT_SHOW_IN_SESSION), "Not Again in This Session"), QMessageBox::ActionRole);
             QPushButton *cancelButton = msg.mBox()->addButton(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_CLEAR_TRIG), "Clear Trig"), QMessageBox::ActionRole);
             msg.mBox()->addButton(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_CONTINUE), "Continue"), QMessageBox::ActionRole);
 
@@ -989,6 +1053,7 @@ void TriggerDock::try_commit_trigger()
                         logicSig->commit_trig();
                     }
                 }
+                ds_trigger_set_en(false);
             }
 
             if (msg.mBox()->clickedButton() == noMoreButton)
@@ -1043,6 +1108,12 @@ void TriggerDock::on_serial_hex_changed()
 {
     if (_is_serial_val_setting)
         return;
+
+    if (_serial_hex_lineEdit->text() == ""){
+        // Nothing was entered: the value stays, and is shown again.
+        on_serial_value_changed(_serial_value_lineEdit->text());
+        return;
+    }
     
     _is_serial_val_setting = true;
 

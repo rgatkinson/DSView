@@ -75,18 +75,18 @@ const char g_bin_cvt_table[] = "000000010010001101000101011001111000100110101011
 	return wr;
 }
 
-long long bin2long_string(const char *bin, int len)
+unsigned long long bin2long_string(const char *bin, int len)
 {
 	char *rd = (char *)bin + len - 1; //move to last byte
 	int dex = 0;
-	long long value = 0;
-	long long bv = 0;
+	unsigned long long value = 0;
+	unsigned long long bv = 0;
 
     while (rd >= bin)
 	{
 		if (*rd == '1')
 		{
-			bv = 1 << dex;
+			bv = 1ULL << dex;
 			value += bv;
 		}
 		rd--;
@@ -113,6 +113,7 @@ int AnnotationResTable::MakeIndex(const std::string &key, AnnotationSourceItem* 
         return (*fd).second;
     } 
   
+    int dex = m_resourceTable.size();
     AnnotationSourceItem *item = new AnnotationSourceItem();
     m_resourceTable.push_back(item);
 
@@ -121,14 +122,13 @@ int AnnotationResTable::MakeIndex(const std::string &key, AnnotationSourceItem* 
 	item->str_number_hex = NULL;
     newItem = item;
    
-    int dex = m_indexs.size();
     m_indexs[key] = dex;
     return dex;
 }
 
 AnnotationSourceItem* AnnotationResTable::GetItem(int index){
     if (index < 0 || index >= (int)m_resourceTable.size()){
-        assert(false);
+        return NULL;
     }
     return m_resourceTable[index];
 }
@@ -199,9 +199,9 @@ const char* AnnotationResTable::format_to_string(const char *hex_str, int fmt)
 
 	//64 bit integer
 	 if (fmt == DecoderDataFormat::dec && len * 4 <= 64){
-         long long lv = bin2long_string(buf, len * 4);
+         unsigned long long lv = bin2long_string(buf, len * 4);
 		 g_number_tmp_64[0] = 0;
-    	 sprintf(g_number_tmp_64, "%lld", lv);
+    	 sprintf(g_number_tmp_64, "%llu", lv);
          return g_number_tmp_64;
 	 }
 	 
@@ -260,9 +260,8 @@ const char* AnnotationResTable::format_numberic(const char *hex_str, int fmt)
 	 char sub_buf[DECODER_MAX_DATA_BLOCK_LEN + 1];
 	 char *sub_wr = sub_buf;
 	 char *sub_end = sub_wr + DECODER_MAX_DATA_BLOCK_LEN;
-	 char *all_buf = g_all_buf;
-	 char *all_wr = all_buf;
 
+	 g_all_buf.clear();
 	 rd = hex_str; 
 
 	 while (*rd)
@@ -284,53 +283,28 @@ const char* AnnotationResTable::format_numberic(const char *hex_str, int fmt)
 		  //convert sub string
 		  if (sub_wr != sub_buf){
 			  *sub_wr = 0;
-			  const char *sub_str = format_to_string(sub_buf, fmt);
-			  unsigned int sublen = (unsigned int)strlen(sub_str);
-
-			  if ((all_wr - all_buf) + sublen >  CONVERT_STR_MAX_LEN){
-				printf("convert error,write buffer is full!\n");
-				return hex_str;
-			  }
-
-			  strncpy(all_wr, sub_str, sublen);
-			  all_wr += sublen;
+			  g_all_buf.append(format_to_string(sub_buf, fmt));
 			  sub_wr = sub_buf; //reset write buffer
 		  }
 
 		  //the split letter
-		  if ((all_wr - all_buf) + 1 >  CONVERT_STR_MAX_LEN){
-				printf("convert error,write buffer is full!\n");
-				return hex_str;
-		  }
-
-		  *all_wr = c;
-		  all_wr++;
+		  g_all_buf.push_back(c);
 	 }
 
 	  //convert the last sub string
 	 if (sub_wr != sub_buf)
 	 {
 		 *sub_wr = 0;
-		 const char *sub_str = format_to_string(sub_buf, fmt);
-		 unsigned int sublen = (unsigned int)strlen(sub_str);
-
-		 if ((all_wr - all_buf) + sublen > CONVERT_STR_MAX_LEN)
-		 {
-			printf("convert error,write buffer is full!\n");
-			return hex_str;
-		 }
-
-		 strncpy(all_wr, sub_str, sublen);
-		 all_wr += sublen;		
+		 g_all_buf.append(format_to_string(sub_buf, fmt));
 	 }
 
-	 *all_wr = 0;
-
-	 return all_buf;
+	 return g_all_buf.c_str();
 }
 
 void AnnotationResTable::reset()
 {
+	std::lock_guard<std::mutex> lock(m_mutex);
+
 	//release all resource
 	for (auto p : m_resourceTable){
 		if (p->str_number_hex)

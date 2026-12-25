@@ -87,13 +87,28 @@ SRD_API int srd_session_new(struct srd_session **sess)
 	return SRD_OK;
 }
 
+/* Return the error that the session has kept, if there is one. */
+static int srd_session_take_error(struct srd_session *sess, char **error)
+{
+	if (!sess->error)
+		return SRD_OK;
+
+	*error = sess->error;
+	sess->error = NULL;
+
+	return SRD_ERR_PYTHON;
+}
+
 /**
  * Start a decoding session.
  *
  * Decoders, instances and stack must have been prepared beforehand,
- * and all SRD_CONF parameters set.
+ * and all SRD_CONF parameters set. If srd_session_metadata_set() failed
+ * in a decoder, that decoder cannot run: then this returns its error.
  *
  * @param sess The session to start. Must not be NULL.
+ * @param error Points to the message of a decoder that failed, to be freed
+ *              with g_free(). Must not be NULL.
  *
  * @return SRD_OK upon success, a (negative) error code otherwise.
  *
@@ -108,10 +123,12 @@ SRD_API int srd_session_start(struct srd_session *sess, char **error)
 	if (!sess)
 		return SRD_ERR_ARG;
 
+	if ((ret = srd_session_take_error(sess, error)) != SRD_OK)
+		return ret;
+
 	srd_info("Calling start() of all instances in session %d.", sess->session_id);
 
 	/* Run the start() method of all decoders receiving frontend data. */
-	ret = SRD_OK;
 	for (d = sess->di_list; d; d = d->next) {
 		di = d->data;
         if ((ret = srd_inst_start(di, error)) != SRD_OK)
@@ -140,7 +157,14 @@ static int srd_inst_send_meta(struct srd_decoder_inst *di, int key,
 		py_ret = PyObject_CallMethod(di->py_inst, "metadata", "lK",
 				(long)SRD_CONF_SAMPLERATE,
 				(unsigned long long)g_variant_get_uint64(data));
-		Py_XDECREF(py_ret);
+		if (!py_ret) {
+			srd_exception_catch(di->sess->error ? NULL : &di->sess->error,
+					"Protocol decoder instance %s cannot use this "
+					"sample rate with its options", di->inst_id);
+			PyGILState_Release(gstate);
+			return SRD_ERR_PYTHON;
+		}
+		Py_DECREF(py_ret);
 	}
 
 	PyGILState_Release(gstate);
@@ -164,7 +188,8 @@ static int srd_inst_send_meta(struct srd_decoder_inst *di, int key,
  *             appropriate to that key. A floating reference can be passed
  *             in; its refcount will be sunk and unreferenced after use.
  *
- * @return SRD_OK upon success, a (negative) error code otherwise.
+ * @return SRD_OK upon success, a (negative) error code otherwise. If a
+ *         decoder failed, srd_session_start() returns its message.
  *
  * @since 0.3.0
  */
@@ -327,6 +352,10 @@ SRD_API int srd_session_terminate_reset(struct srd_session *sess)
 			return ret;
 	}
 
+	/* The decode threads have ended, none can set it any more. */
+	g_free(sess->error);
+	sess->error = NULL;
+
 	return SRD_OK;
 }
 
@@ -354,6 +383,7 @@ SRD_API int srd_session_destroy(struct srd_session *sess)
 	if (sess->callbacks)
 		g_slist_free_full(sess->callbacks, g_free);
 	sessions = g_slist_remove(sessions, sess);
+	g_free(sess->error);
 	g_free(sess);
 
 	srd_info("Destroyed session %d.", session_id);
@@ -438,6 +468,7 @@ SRD_API int srd_session_end(struct srd_session *sess, char **error)
 	}
 
 	gstate = PyGILState_Ensure();
+	ret = SRD_OK;
 
 	for (d = sess->di_list; d; d = d->next)
 	{
@@ -456,22 +487,32 @@ SRD_API int srd_session_end(struct srd_session *sess, char **error)
 			{ 
 				srd_exception_catch(error, "Protocol decoder instance %s",
 									di->inst_id);
-				PyGILState_Release(gstate);
-				return SRD_ERR_PYTHON;
+				ret = SRD_ERR_PYTHON;
+				break;
 			}
+			Py_DECREF(py_res);
 		}
 
 		if (di->next_di != NULL){
 			ret = srd_call_sub_decoder_end(di, error);
-			if (ret != SRD_OK){
-				PyGILState_Release(gstate);
-				return ret;
-			}
+			if (ret != SRD_OK)
+				break;
 		}
 	}
 
 	PyGILState_Release(gstate);
-	return SRD_OK;
+
+	/*
+	 * When a stacked decoder failed, the others went on. Its error comes now, in place of one
+	 * from end(), which can be a consequence of it.
+	 */
+	if (sess->error) {
+		if (ret != SRD_OK)
+			g_free(*error);
+		ret = srd_session_take_error(sess, error);
+	}
+
+	return ret;
 }
 
 
@@ -496,6 +537,7 @@ SRD_PRIV int srd_call_sub_decoder_end(struct srd_decoder_inst *di, char **error)
 									sub_dec->inst_id);
 				return SRD_ERR_PYTHON;
 			}
+			Py_DECREF(py_res);
 		}
 
 		//next level decoder

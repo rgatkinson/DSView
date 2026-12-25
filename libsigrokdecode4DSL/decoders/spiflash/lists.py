@@ -82,6 +82,7 @@ chips = {
         'page_size': 528, # Configurable, could also be 512 bytes.
         'sector_size': 128 * 1024,
         'block_size': 4 * 1024,
+        'wren': False, # The chip has no write enable command.
     },
     # FIDELIX
     'fidelix_fm25q32': {

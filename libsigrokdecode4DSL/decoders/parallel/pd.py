@@ -206,7 +206,6 @@ class Decoder(srd.Decoder):
         max_connected = max(has_channels)
 
         self.have_clock = self.has_channel(0)
-        self.prv_dex = self.samplenum
         have_clock = self.have_clock
     
         # Determine .wait() conditions, depending on the presence of a
@@ -242,7 +241,7 @@ class Decoder(srd.Decoder):
 
         while True:
             if not have_clock and is_first:
-                #get the value at sample 0
+                #get the value at the first sample
                 conds = None
             else:
                 conds = the_conds
@@ -255,6 +254,7 @@ class Decoder(srd.Decoder):
             if not have_clock and is_first:
                 is_first = False 
                 self.saved_item = item
+                self.prv_dex = self.samplenum
                 continue
 
             self.handle_bits(item)

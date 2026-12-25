@@ -27,11 +27,12 @@
 #include <libsigrok.h> 
 #include "snapshot.h"
 #include <QString>
+#include <atomic>
 #include <utility>
 #include <vector>
 #include <map>
 
-#define CHANNEL_MAX_COUNT 64
+#define CHANNEL_MAX_COUNT DS_MAX_LOGIC_PROBES_NUM
 
 namespace LogicSnapshotTest {
 class Pow2;
@@ -154,6 +155,11 @@ public:
         _is_search_stop = true;
     }
 
+    // Before pattern_search() is started on its thread: it may be cancelled even before it runs.
+    inline void prepare_search(){
+        _is_search_stop = false;
+    }
+
     int get_block_index_with_sample(uint64_t sample_index, uint64_t *out_offset);
 
 private:
@@ -171,14 +177,18 @@ private:
     bool get_pre_edge_self(uint64_t &index, bool last_sample,
                       double min_length, int sig_index);
 
-    bool pattern_search_self(int64_t start, int64_t end, int64_t& index,
-                        std::map<uint16_t, QString> &pattern, bool isNext);
+    bool pattern_search_self(int64_t &index, int64_t to, const char *flagList,
+                        const int *chanIndexs, int count, bool bEdgeFlag, bool isNext);
 
     int get_ch_order(int sig_index);
 
-    void calc_mipmap(unsigned int order, uint8_t index0, uint8_t index1, uint64_t samples, bool isEnd);
+    void calc_mipmap(unsigned int order, uint64_t index0, uint8_t index1, uint64_t samples, bool isEnd);
 
     void append_cross_payload(const sr_datafeed_logic &logic);
+
+    void *get_write_block(unsigned int order, uint64_t index0, uint64_t index1);
+
+    void set_stored_end(uint64_t end_sample);
 
     bool lbp_nxt_edge(uint64_t &index, uint64_t root_index, uint64_t lbp_tog, uint8_t lbp_tog_pos,
                       bool aft_tog, uint8_t aft_pos, bool last_sample, int sig_index);
@@ -261,7 +271,7 @@ private:
     std::vector<void*> _free_block_list;
     struct BlockIndex _cur_ref_block_indexs[CHANNEL_MAX_COUNT];
     int         _lst_free_block_index;
-    bool        _is_search_stop;
+    std::atomic<bool> _is_search_stop;
  
 	friend class LogicSnapshotTest::Pow2;
 	friend class LogicSnapshotTest::Basic;

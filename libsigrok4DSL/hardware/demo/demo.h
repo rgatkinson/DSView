@@ -49,6 +49,7 @@
 
 #define DSO_PACKET_NUM_PER_SEC (gdouble)200
 #define DSO_PACKET_TIME ((SEC)/(DSO_PACKET_NUM_PER_SEC))
+#define DSO_INSTANT_MIN_TIME (gdouble)0.3 // seconds
 #define DSO_PACKET_LEN 20000
 #define DSO_RANDOM_DATA rand()%120 +68
 #define DSO_BUF_LEN SR_MB(1)
@@ -108,7 +109,7 @@
 #define DSO_DEFAULT_ENABLE TRUE
 #define DSO_DEFAULT_COUPLING 1
 #define DSO_DEFAULT_VIDV SR_V(1)
-#define DSO_DEFAULT_VFACOTR SR_V(1)
+#define DSO_DEFAULT_VFACOTR 1
 #define DSO_DEFAULT_HW_OFFSET 128
 #define DSO_DEFAULT_OFFSET 128
 #define DSO_DEFAULT_TRIG_VAL 128
@@ -220,6 +221,7 @@ struct session_vdev
     gboolean timebase_change;
     gboolean channel_mode_change;
     gboolean logic_mem_limit;
+    gboolean end_by_error; // The capture has ended with an error packet.
 
     //post
     uint64_t post_data_len;
@@ -357,8 +359,8 @@ static const char *probe_names[] = {
 static const char *probeMapUnits[] = {
     "V",
     "A",
-    "°C",
-    "°F",
+    "℃",
+    "℉",
     "g",
     "m",
     "m/s",
@@ -435,7 +437,7 @@ static const struct DEMO_profile supported_Demo[] = {
 
 static int vdev_init(struct sr_dev_inst* sdi);
 
-static void dso_status_update(struct session_vdev *vdev);
+static void dso_status_update(const struct sr_dev_inst *sdi, const uint8_t *samples, int count);
 
 static void logic_adjust_samplerate(struct session_vdev * vdev);
 
@@ -496,6 +498,8 @@ static int receive_data_logic_decoder(int fd, int revents, const struct sr_dev_i
 static int receive_data_dso(int fd, int revents, const struct sr_dev_inst *sdi);
 
 static int receive_data_analog(int fd, int revents, const struct sr_dev_inst *sdi);
+
+static void free_temp_buffer(struct session_vdev *vdev);
 
 static void send_error_packet(const struct sr_dev_inst *cb_sdi, struct session_vdev *vdev, struct sr_datafeed_packet *packet);
 

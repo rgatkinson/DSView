@@ -59,14 +59,14 @@ void XToolButton::mousePressEvent(QMouseEvent *event)
         return;
     }
 
-    _click_times++;     
-
     if (event->button() != Qt::LeftButton){
         setCheckable(true);
         setChecked(false);
         setCheckable(false);        
         return;
     }
+
+    _click_times++;
 
     if (_click_times % 2 == 1){
         setCheckable(true);
@@ -101,8 +101,10 @@ void XToolButton::onHidePopupMenu()
     setChecked(false);
     setCheckable(false);
  
+    // A click on this button closes the menu, and then comes to the button too, where it must
+    // not open the menu again. After any other way to close it, the next click has to open it.
     QWidget *widgetUnderMouse = qApp->widgetAt(QCursor::pos());
-    if (widgetUnderMouse != this){
+    if (widgetUnderMouse != this || !(QApplication::mouseButtons() & Qt::LeftButton)){
         _is_mouse_down = false;
     }
 

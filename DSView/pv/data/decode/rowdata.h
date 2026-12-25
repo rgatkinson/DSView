@@ -24,6 +24,7 @@
 #define DSVIEW_PV_DATA_DECODE_ROWDATA_H
 
 #include <vector> 
+#include <memory>
 #include <mutex>
 
 #include "annotation.h"
@@ -34,6 +35,9 @@ namespace decode {
 
 class RowData
 {
+public:
+	typedef std::vector<Annotation*> AnnotationList;
+
 public:
 	RowData();
     ~RowData();
@@ -49,6 +53,7 @@ public:
     bool push_annotation(Annotation *a);
 
     inline uint64_t get_annotation_size(){
+        std::lock_guard<std::mutex> lock(_global_visitor_mutex);
         return _item_count;
     }
 
@@ -56,8 +61,10 @@ public:
 
      /**
 	 * Extracts sorted annotations between two period into a vector.
+	 * @return the owner of these annotations. They exist as long as the caller keeps it,
+	 * also if the row is cleared meanwhile.
 	 */
-	void get_annotation_subset(std::vector<pv::data::decode::Annotation*> &dest,
+	std::shared_ptr<AnnotationList> get_annotation_subset(std::vector<pv::data::decode::Annotation*> &dest,
 		                        uint64_t start_sample, uint64_t end_sample);
 
     void clear();
@@ -66,7 +73,7 @@ private:
     uint64_t        _max_annotation;
     uint64_t        _min_annotation;
     uint64_t        _item_count;
-	std::vector<Annotation*> _annotations;
+	std::shared_ptr<AnnotationList> _annotations; //NULL if there are none
     static std::mutex _global_visitor_mutex;
 };
 

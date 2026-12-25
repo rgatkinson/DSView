@@ -106,7 +106,7 @@ class Decoder(srd.Decoder):
         {'id': 'bitorder', 'desc': 'Bit order',
             'default': 'msb-first', 'values': ('msb-first', 'lsb-first'), 'idn':'dec_1spi_opt_bitorder'},
         {'id': 'wordsize', 'desc': 'Word size', 'default': 8,
-            'values': tuple(range(5,129,1)), 'idn':'dec_1spi_opt_wordsize'},
+            'values': tuple(range(4,129,1)), 'idn':'dec_1spi_opt_wordsize'},
         {'id': 'frame', 'desc': 'Frame Decoder', 'default': 'no',
             'values': ('yes', 'no'), 'idn':'dec_1spi_opt_frame'},
     )
@@ -166,7 +166,7 @@ class Decoder(srd.Decoder):
     def putw(self, data):
         self.put(self.ss_block, self.samplenum, self.out_ann, data)
 
-    def putdata(self, frame):
+    def putdata(self):
         # Pass MISO and MOSI bits and then data to the next PD up the stack.
         so = self.misodata if self.have_miso else None
         si = self.mosidata if self.have_mosi else None
@@ -185,7 +185,8 @@ class Decoder(srd.Decoder):
         self.put(ss, es, self.out_python, ['BITS', si_bits, so_bits])
         self.put(ss, es, self.out_python, ['DATA', si, so])
 
-        if frame:
+        # Without CS# there are no transfers.
+        if self.have_cs:
             if self.have_miso:
                 self.misobytes.append(Data(ss=ss, es=es, val=so))
             if self.have_mosi:
@@ -222,7 +223,7 @@ class Decoder(srd.Decoder):
         active_low = (self.options['cs_polarity'] == 'active-low')
         return (cs == 0) if active_low else (cs == 1)
 
-    def handle_bit(self, miso, mosi, clk, cs, frame):
+    def handle_bit(self, miso, mosi, clk, cs):
         # If this is the first bit of a dataword, save its sample number.
         if self.bitcount == 0:
             self.ss_block = self.samplenum
@@ -270,7 +271,7 @@ class Decoder(srd.Decoder):
         if self.bitcount != ws:
             return
 
-        self.putdata(frame)
+        self.putdata()
 
         # Meta bitrate.
         if self.samplerate:
@@ -291,20 +292,22 @@ class Decoder(srd.Decoder):
             self.put(self.samplenum, self.samplenum, self.out_python,
                      ['CS-CHANGE', oldcs, cs])
 
-            if frame:
-                if self.cs_asserted(cs):
-                    self.ss_transfer = self.samplenum
-                    self.misobytes = []
-                    self.mosibytes = []
-                elif self.ss_transfer != -1:
-                    if self.have_miso:
+            if self.cs_asserted(cs):
+                self.ss_transfer = self.samplenum
+                self.misobytes = []
+                self.mosibytes = []
+            elif self.ss_transfer != -1:
+                if frame:
+                    digits = (self.options['wordsize'] + 3) // 4
+                    if self.misobytes:
                         self.put(self.ss_transfer, self.samplenum, self.out_ann,
-                            [5, ['@' + ' '.join(format(x.val, '02X') for x in self.misobytes)]])
-                    if self.have_mosi:
+                            [5, ['@' + ' '.join('%0*X' % (digits, x.val) for x in self.misobytes)]])
+                    if self.mosibytes:
                         self.put(self.ss_transfer, self.samplenum, self.out_ann,
-                            [6, ['@' + ' '.join(format(x.val, '02X') for x in self.mosibytes)]])
-                    self.put(self.ss_transfer, self.samplenum, self.out_python,
-                        ['TRANSFER', self.mosibytes, self.misobytes])
+                            [6, ['@' + ' '.join('%0*X' % (digits, x.val) for x in self.mosibytes)]])
+                # The option is only about what is shown, stacked decoders always need this.
+                self.put(self.ss_transfer, self.samplenum, self.out_python,
+                    ['TRANSFER', self.mosibytes, self.misobytes])
 
             # Reset decoder state when CS# changes (and the CS# pin is used).
             self.reset_decoder_state()
@@ -318,7 +321,7 @@ class Decoder(srd.Decoder):
             return
 
         # Found the correct clock edge, now get the SPI bit(s).
-        self.handle_bit(miso, mosi, clk, cs, frame)
+        self.handle_bit(miso, mosi, clk, cs)
 
     def decode(self):
         # The CLK input is mandatory. Other signals are (individually)

@@ -21,8 +21,7 @@
     <IntDir>$(DSViewRoot)obj\$(ProjectName)\$(Platform)\$(Configuration)\</IntDir>
     <!-- Compile the files of all projects side by side, as many at once as there are
          processors. Without this, the compiler does one folder at a time, which takes half as
-         long again. It needs MultiProcessorCompilation, below: files without that are compiled
-         one by one. -->
+         long again. -->
     <MultiProcCL>true</MultiProcCL>
     <EnforceProcessCountAcrossBuilds>true</EnforceProcessCountAcrossBuilds>
   </PropertyGroup>

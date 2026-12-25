@@ -19,6 +19,9 @@
 
 import sigrokdecode as srd
 
+class ChannelError(Exception):
+    pass
+
 class Decoder(srd.Decoder):
     api_version = 3
     id = 'rgb_led_spi'
@@ -52,6 +55,8 @@ class Decoder(srd.Decoder):
         # Only care about data packets.
         if ptype != 'DATA':
             return
+        if mosi is None:
+            raise ChannelError('MOSI pin required.')
         self.ss, self.es = ss, es
 
         if len(self.mosi_bytes) == 0:

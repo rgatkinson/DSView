@@ -51,6 +51,10 @@
         "text": "打开文件错误!"
     },
     {
+        "id": "IDS_MSG_WRITE_FILE_ERROR",
+        "text": "写入文件错误!"
+    },
+    {
         "id": "IDS_MSG_PROFILE_NOT_COMPATIBLE",
         "text": "配置文件与当前设备或模式不兼容!"
     },
@@ -100,7 +104,7 @@
     },
     {
         "id": "IDS_MSG_SET_DEF_CAL_SETTING",
-        "text": "所有校准设置将保存为默认值!"
+        "text": "所有校准设置将恢复为默认值!"
     },
     {
         "id": "IDS_MSG_ALL_CHANNEL_DISABLE",
@@ -151,12 +155,20 @@
         "text": "无采样数据!"
     },
     {
+        "id": "IDS_MSG_FFT_TOO_FEW_SAMPLES",
+        "text": "采样点数太少，无法进行FFT!"
+    },
+    {
         "id": "IDS_MSG_SEARCH_AT_START",
         "text": "搜索光标处于起始位置!"
     },
     {
         "id": "IDS_MSG_PATTERN_NOT_FOUND",
         "text": "找不到匹配项!"
+    },
+    {
+        "id": "IDS_MSG_NO_SEARCH_PATTERN",
+        "text": "请先设置搜索内容!"
     },
     {
         "id": "IDS_MSG_SEARCH_AT_END",
@@ -183,6 +195,10 @@
         "text": "不再显示"
     },
     {
+        "id": "IDS_MSG_NOT_SHOW_IN_SESSION",
+        "text": "本次运行不再显示"
+    },
+    {
         "id": "IDS_MSG_CLEAR_TRIG",
         "text": "清除触发"
     },
@@ -197,6 +213,18 @@
     {
         "id": "IDS_MSG_FAIL_TO_LOAD",
         "text": "加载失败"
+    },
+    {
+        "id": "IDS_MSG_FAIL_TO_SAVE",
+        "text": "保存失败"
+    },
+    {
+        "id": "IDS_MSG_APPLICATION_ERROR",
+        "text": "应用程序错误"
+    },
+    {
+        "id": "IDS_MSG_UNEXPECTED_ERROR",
+        "text": "未知的错误"
     },
     {
         "id": "IDS_MSG_HARDWARE_ERROR",
@@ -299,8 +327,16 @@
         "text": "缓冲区内存分配失败."
     },
     {
+        "id": "IDS_MSG_STORESESS_EXPORTPROC_ERROR3",
+        "text": "写入文件失败!"
+    },
+    {
         "id": "IDS_MSG_SAVE_FILE",
         "text": "保存文件"
+    },
+    {
+        "id": "IDS_MSG_FILE_OVERWRITE",
+        "text": "文件已存在,是否覆盖?"
     },
     {
         "id": "IDS_MSG_EXPORT_DATA",
@@ -397,5 +433,21 @@
     {
         "id": "IDS_MSG_FILE_SAMPLERATE_ERROR",
         "text": "文件中的采样率无效!"
+    },
+    {
+        "id": "IDS_MSG_USB_INIT_ERROR",
+        "text": "USB初始化失败，无法使用硬件设备! 仍可打开文件或使用演示设备。"
+    },
+    {
+        "id": "IDS_MSG_DEVICE_NO_PERMISSION",
+        "text": "没有打开设备的权限!\n请将DreamSourceLab.rules复制到/etc/udev/rules.d，或运行\"make install\"，然后重新插入设备。"
+    },
+    {
+        "id": "IDS_MSG_DATA_INCOMPLETE_DET",
+        "text": "USB连接出错，采集提前结束。\n此前接收到的数据已保留，请检查USB线和USB端口!"
+    },
+    {
+        "id": "IDS_MSG_SAVE_CALIBRATION_FAILED",
+        "text": "校准结果保存到设备失败!"
     }
 ]

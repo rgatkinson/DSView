@@ -69,6 +69,10 @@ public:
     void set_factor(uint64_t factor);
     uint64_t get_factor();
 
+    // Adds up the turns of the wheel, see Trace::mouse_wheel(). Returns 0 until they make a
+    // notch, and then 1 or -1, by their direction.
+    int wheel_step(double shift);
+
     inline bool is_math(){
         return _is_math;
     }
@@ -80,6 +84,7 @@ private:
     QVector<QString> _unit;
     uint64_t _sel;
     uint64_t _factor;
+    double   _wheel_shift;
     bool     _is_math; 
 };
 

@@ -109,14 +109,14 @@ class Decoder(srd.Decoder):
         e = 'f' if high else 'r'
         max_time = int(time * 1.30)
         (ir,), ss, es, matched = self.wait_wrap([{0: e}], max_time)
-        if (matched & 0b1) or not self.tolerance(ss, es, time):
+        if (matched & 0b10) or not self.tolerance(ss, es, time):
             raise SIRCError('Timeout')
         return ir, ss, es, matched
 
     def read_bit(self):
         e = 'f' if self.active else 'r'
         _, high_ss, high_es, matched = self.wait_wrap([{0: e}], 2000)
-        if (matched & 0b1):
+        if (matched & 0b10):
             raise SIRCError('Bit High Timeout')
         if self.tolerance(high_ss, high_es, ONE_USEC):
             bit = 1

@@ -176,6 +176,11 @@ class Decoder(srd.Decoder):
         while True:
             if lsn:
                 waitcond[1]['skip'] = lsn - self.samplenum - 1
+                # Do not look at that sample again and again, only DAV
+                # counts from there on.
+                if waitcond[1]['skip'] <= 0:
+                    waitcond.pop()
+                    lsn = 0
             (d1, d2, d3, d4, d5, d6, d7, d8, eoi, dav, nrfd, ndac, ifc, srq, atn, ren) = self.wait(waitcond)
             pins = (d1, d2, d3, d4, d5, d6, d7, d8, eoi, dav, nrfd, ndac, ifc, srq, atn, ren)
             self.handle_bits(pins)

@@ -40,9 +40,10 @@ class Decoder(srd.Decoder):
         ('cmd-init', 'Init command'),
         ('summary', 'Summary'),
         ('warnings', 'Warnings'),
+        ('reg-other', 'Other registers'),
     )
     annotation_rows = (
-        ('regs', 'Registers', tuple(range(13))),
+        ('regs', 'Registers', tuple(range(13)) + (15,)),
         ('summary', 'Summary', (13,)),
         ('warnings', 'Warnings', (14,)),
     )
@@ -124,7 +125,8 @@ class Decoder(srd.Decoder):
         self.putd(7, 6, [10, ['Accelerometer Z value bits[1:0]: 0x%X' % az_rest,
                               'AZ[1:0]: 0x%X' % az_rest]])
 
-        self.reg = 0x00
+    def handle_reg_other(self, databyte):
+        self.putx([15, ['Register 0x%02X: 0x%02X' % (self.reg, databyte)]])
 
     def output_full_block_if_possible(self):
         # For now, only output summary annotations if all values are available.
@@ -143,13 +145,19 @@ class Decoder(srd.Decoder):
             self.init_seq.append(databyte)
 
     def output_init_seq(self):
+        if len(self.init_seq) == 1:
+            # No init sequence, but the first register of the next read.
+            self.reg = self.init_seq[0]
+            return
+
         if len(self.init_seq) != 2:
             self.putb([14, ['Init sequence was %d bytes long (2 expected)' % \
                       len(self.init_seq)]])
             return
 
-        if self.init_seq != [0x40, 0x00]:
-            self.putb([14, ['Unknown init sequence (expected: 0x40 0x00)']])
+        if self.init_seq not in ([0x40, 0x00], [0xF0, 0x55], [0xFB, 0x00]):
+            self.putb([14, ['Unknown init sequence (expected: 0x40 0x00, ' \
+                      'or 0xF0 0x55 and 0xFB 0x00)']])
             return
 
         # TODO: Detect Nunchuk clones (they have different init sequences).
@@ -170,38 +178,41 @@ class Decoder(srd.Decoder):
         # State machine.
         if self.state == 'IDLE':
             # Wait for an I²C START condition.
-            if cmd != 'START':
+            if cmd not in ('START', 'START REPEAT'):
                 return
             self.state = 'GET SLAVE ADDR'
             self.ss_block = ss
         elif self.state == 'GET SLAVE ADDR':
-            # Wait for an address read/write operation.
+            # Wait for an address read/write operation. Ignore other slaves.
             if cmd == 'ADDRESS READ':
-                self.state = 'READ REGS'
+                self.state = 'READ REGS' if databyte == 0x52 else 'IDLE'
             elif cmd == 'ADDRESS WRITE':
-                self.state = 'WRITE REGS'
+                self.state = 'WRITE REGS' if databyte == 0x52 else 'IDLE'
         elif self.state == 'READ REGS':
             if cmd == 'DATA READ':
-                handle_reg = getattr(self, 'handle_reg_0x%02x' % self.reg)
+                handle_reg = getattr(self, 'handle_reg_0x%02x' % self.reg, self.handle_reg_other)
                 handle_reg(databyte)
                 self.reg += 1
-            elif cmd == 'STOP':
+            elif cmd in ('STOP', 'START REPEAT'):
                 self.es_block = es
                 self.output_full_block_if_possible()
                 self.sx = self.sy = self.ax = self.ay = self.az = -1
                 self.bz = self.bc = -1
-                self.state = 'IDLE'
+                self.reg = 0x00
+                self.state = 'IDLE' if cmd == 'STOP' else 'GET SLAVE ADDR'
+                self.ss_block = ss
             else:
                 # self.putx([14, ['Ignoring: %s (data=%s)' % (cmd, databyte)]])
                 pass
         elif self.state == 'WRITE REGS':
             if cmd == 'DATA WRITE':
                 self.handle_reg_write(databyte)
-            elif cmd == 'STOP':
+            elif cmd in ('STOP', 'START REPEAT'):
                 self.es_block = es
                 self.output_init_seq()
                 self.init_seq = []
-                self.state = 'IDLE'
+                self.state = 'IDLE' if cmd == 'STOP' else 'GET SLAVE ADDR'
+                self.ss_block = ss
             else:
                 # self.putx([14, ['Ignoring: %s (data=%s)' % (cmd, databyte)]])
                 pass

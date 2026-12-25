@@ -82,6 +82,9 @@ STAT_REG = [
 
 Ann = SrdIntEnum.from_str('Ann', 'CMD REG_WR REG_RD TX RX RESP WARN')
 
+class ChannelError(Exception):
+    pass
+
 class Decoder(srd.Decoder):
     api_version = 3
     id = 'nrf905'
@@ -255,8 +258,8 @@ class Decoder(srd.Decoder):
         # Handle status byte.
         self.handle_STAT()
 
-        # Handle command.
-        if cmd_hnd is not None:
+        # Handle command, unless the transfer ended after the command byte.
+        if cmd_hnd is not None and len(self.mosi_bytes) > 1:
             cmd_hnd()
 
     def set_cs_status(self, sample, asserted):
@@ -291,8 +294,10 @@ class Decoder(srd.Decoder):
             elif data1 == 0 and data2 == 1:
                 self.set_cs_status(ss, False)
                 if len(self.mosi_bytes):
-                    self.process_cmd()
-                    self.reset()
+                    try:
+                        self.process_cmd()
+                    finally:
+                        self.reset()
 
         elif ptype == 'DATA':
             # Ignore traffic if CS is not asserted.

@@ -35,6 +35,14 @@ namespace decode {
 
 std::mutex RowData::_global_visitor_mutex;
 
+static void destroy_annotations(RowData::AnnotationList *list)
+{
+    for (Annotation *p : *list){
+        delete p;
+    }
+    delete list;
+}
+
 RowData::RowData() :
     _max_annotation(0),
     _min_annotation(0)
@@ -44,19 +52,18 @@ RowData::RowData() :
 
 RowData::~RowData()
 {
-    //stack object can not destory the sources
 }
 
 void RowData::clear()
 {
+    //destroyed at the end, without the lock, unless somebody still uses them
+    std::shared_ptr<AnnotationList> old;
+
     std::lock_guard<std::mutex> lock(_global_visitor_mutex);
 
-    //destroy objercts
-    for (Annotation *p : _annotations){
-        delete p;
-    }
-    _annotations.clear();
+    old.swap(_annotations);
     _item_count = 0;
+    _max_annotation = 0;
     _min_annotation = 0;
 }
 
@@ -64,36 +71,44 @@ uint64_t RowData::get_max_sample()
 {
     std::lock_guard<std::mutex> lock(_global_visitor_mutex); 
 
-	if (_annotations.empty())
+	if (_item_count == 0)
 		return 0;
-	return _annotations.back()->end_sample();
+	return _annotations->back()->end_sample();
 }
 
 uint64_t RowData::get_max_annotation()
 {
+    std::lock_guard<std::mutex> lock(_global_visitor_mutex);
     return _max_annotation;
 }
 
 uint64_t RowData::get_min_annotation()
 {
+    std::lock_guard<std::mutex> lock(_global_visitor_mutex);
+
     if (_min_annotation == 0)
         return 10;
     else
         return _min_annotation;
 }
 
-void RowData::get_annotation_subset(std::vector<pv::data::decode::Annotation*> &dest,
+std::shared_ptr<RowData::AnnotationList> RowData::get_annotation_subset(std::vector<pv::data::decode::Annotation*> &dest,
 		                        uint64_t start_sample, uint64_t end_sample)
 {  
     std::lock_guard<std::mutex> lock(_global_visitor_mutex);
 
-    for (Annotation *p : _annotations)
+    if (_item_count > 0)
     {
-        if (p->end_sample() > start_sample && p->start_sample() <= end_sample)
+        for (Annotation *p : *_annotations)
         {
-            dest.push_back(p);
-        }			               
+            if (p->end_sample() > start_sample && p->start_sample() <= end_sample)
+            {
+                dest.push_back(p);
+            }
+        }
     }
+
+    return _annotations;
 }
 
 uint64_t RowData::get_annotation_index(uint64_t start_sample)
@@ -101,11 +116,14 @@ uint64_t RowData::get_annotation_index(uint64_t start_sample)
     std::lock_guard<std::mutex> lock(_global_visitor_mutex);
     uint64_t index = 0;
 
-     for (Annotation *p : _annotations){
-         if (p->start_sample() > start_sample)
-             break;
-         index++;
-     }
+    if (_item_count > 0)
+    {
+        for (Annotation *p : *_annotations){
+            if (p->start_sample() > start_sample)
+                break;
+            index++;
+        }
+    }
 
     return index;
 }
@@ -117,8 +135,11 @@ bool RowData::push_annotation(Annotation *a)
     std::lock_guard<std::mutex> lock(_global_visitor_mutex);
 
     try {
-      _annotations.push_back(a);
-      _item_count = _annotations.size();
+      if (!_annotations)
+        _annotations.reset(new AnnotationList(), destroy_annotations);
+
+      _annotations->push_back(a);
+      _item_count = _annotations->size();
       _max_annotation = max(_max_annotation, a->end_sample() - a->start_sample());
 
       if (a->end_sample() != a->start_sample()){
@@ -144,8 +165,8 @@ bool RowData::get_annotation(Annotation *ann, uint64_t index)
 
     std::lock_guard<std::mutex> lock(_global_visitor_mutex);
 
-    if (index < _annotations.size()) {
-        *ann = *_annotations[index]; //clone
+    if (index < _item_count) {
+        *ann = *(*_annotations)[index]; //clone
         return true;
     } else {
         return false;

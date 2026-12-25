@@ -44,6 +44,7 @@
  *
  * @{
  */
+/* The names are also the keys of the settings in profiles, so they must not change. */
 static struct sr_config_info sr_config_info_data[] = {
     {SR_CONF_CONN, SR_T_CHAR, "Connection"},    
 	{SR_CONF_SERIALCOMM, SR_T_CHAR,"Serial communication"},
@@ -148,7 +149,7 @@ SR_PRIV int sr_driver_init(struct sr_context *ctx, struct sr_dev_driver *driver)
 	}
 
 	sr_detail("Initializing driver '%s'.", driver->name);
-	if ((ret = driver->init(ctx)) < 0)
+	if ((ret = driver->init(ctx)) != SR_OK)
 		sr_err("Failed to initialize the driver: %d.", ret);
 
 	return ret;
@@ -379,6 +380,9 @@ SR_PRIV int sr_source_add(int fd, int events, int timeout,
     return sr_session_source_add(fd, events, timeout, cb, cb_data);
 }
 
+/**
+ * List the connected devices of DreamSourceLab. The caller gets a reference to each of them.
+ */
 SR_PRIV int ds_scan_all_device_list(libusb_context *usb_ctx,struct libusb_device **list_buf, int size, int *count)
 {	
 	libusb_device **devlist;
@@ -414,14 +418,14 @@ SR_PRIV int ds_scan_all_device_list(libusb_context *usb_ctx,struct libusb_device
 				break;
 			}
 
-			list_buf[wr] = devlist[i];
+			list_buf[wr] = libusb_ref_device(devlist[i]);
 			wr++;
 		}
 	}
 
 	*count = wr;
 
-	libusb_free_device_list(devlist, 0);
+	libusb_free_device_list(devlist, 1);
 
 	return SR_OK;
 }

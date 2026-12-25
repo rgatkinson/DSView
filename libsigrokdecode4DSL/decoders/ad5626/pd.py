@@ -19,6 +19,9 @@
 
 import sigrokdecode as srd
 
+class ChannelError(Exception):
+    pass
+
 class Decoder(srd.Decoder):
     api_version = 3
     id = 'ad5626'
@@ -31,6 +34,7 @@ class Decoder(srd.Decoder):
     tags = ['IC', 'Analog/digital']
     annotations = (
         ('voltage', 'Voltage'),
+        ('warning', 'Warning'),
     )
 
     def __init__(self,):
@@ -38,6 +42,7 @@ class Decoder(srd.Decoder):
 
     def reset(self):
         self.data = 0
+        self.nb_bits = 0
         self.ss = 0
 
     def start(self):
@@ -49,14 +54,25 @@ class Decoder(srd.Decoder):
         if ptype == 'CS-CHANGE':
             cs_old, cs_new = data[1:]
             if cs_old is not None and cs_old == 0 and cs_new == 1:
-                self.data >>= 1
-                self.data /= 1000
-                self.put(self.ss, es, self.out_ann, [0, ['%.3fV' % self.data]])
+                # The SPI decoder drops an incomplete word. With a word size of
+                # 8 the last bits of a 12 bit transfer don't arrive here.
+                if self.nb_bits < 12:
+                    self.put(self.ss, es, self.out_ann, [1, [
+                        'Only %d of 12 bits, is the SPI word size 12?' % self.nb_bits,
+                        'Only %d of 12 bits' % self.nb_bits, 'Too few bits']])
+                else:
+                    self.data >>= 1
+                    self.data /= 1000
+                    self.put(self.ss, es, self.out_ann, [0, ['%.3fV' % self.data]])
                 self.data = 0
-            elif cs_old is not None and cs_old == 1 and cs_new == 0:
+                self.nb_bits = 0
+            elif cs_new == 0:
                 self.ss = ss
         elif ptype == 'BITS':
             mosi = data[1]
+            if mosi is None:
+                raise ChannelError('MOSI pin required.')
+            self.nb_bits += len(mosi)
             for bit in reversed(mosi):
                 self.data = self.data | bit[0]
                 self.data <<= 1

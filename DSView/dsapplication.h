@@ -24,6 +24,7 @@
 
 #include <QObject>
 #include <QApplication>
+#include <QElapsedTimer>
 
 class DSApplication : public QApplication
 {
@@ -32,6 +33,10 @@ public:
     // ~MyApplication();
 private:
     bool notify(QObject *receiver_, QEvent *event_);
+
+    bool _is_showing_error;
+    QString _last_error;
+    QElapsedTimer _last_error_time;
 };
 
 #endif // DSVIEW_DSAPPLICATION_H

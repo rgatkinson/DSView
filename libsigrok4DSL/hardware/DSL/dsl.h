@@ -42,6 +42,15 @@
 #define NUM_SIMUL_TRANSFERS	64
 #define MAX_EMPTY_POLL      16
 
+/* Stands for libusb among a capture's event sources where libusb has no file descriptors, as on
+ * Windows. It is not -1, because sr_session_run() ends a capture with that at once, and here the
+ * transfers have to finish first. */
+#define DSL_NO_USB_FD       (-2)
+/* How long receive_data() then waits for an event of libusb, in ms. */
+#define DSL_USB_EVENT_WAIT  20
+/* How long a bit in the hardware status may take, in ms. Working devices need far less. */
+#define DSL_HW_STATUS_TIMEOUT 1000
+
 #define DSL_REQUIRED_VERSION_MAJOR	2
 #define DSL_REQUIRED_VERSION_MINOR	0
 #define DSL_HDL_VERSION             0x0E
@@ -136,7 +145,7 @@
  * the final offset: x+DSCOPE_CONSTANT_BIAS->vpos(coarse); y->voff(fine)
  */
 #define DSCOPE_CONSTANT_BIAS 160
-#define DSCOPE_TRANS_CMULTI   10
+#define DSCOPE_TRANS_CMULTI   10.0
 #define DSCOPE_TRANS_FMULTI   100.0
 
 /*
@@ -1182,6 +1191,7 @@ struct DSL_context {
     uint16_t samplerates_min_index;
     uint16_t samplerates_max_index;
     uint16_t th_level;
+    gboolean fpga_file_known; /* This program loaded the FPGA's file, the one for th_level. */
     double vth;
     uint16_t filter;
 	uint16_t trigger_mask[NUM_TRIGGER_STAGES];
@@ -1201,7 +1211,7 @@ struct DSL_context {
     gboolean cali;
     gboolean tune;
     int16_t tune_index;
-    int zero_stage;
+    int zero_stage; /* -1 until a capture begins with the calibration. */
     int zero_pcnt;
     gboolean zero_branch;
     gboolean zero_comb_fgain;
@@ -1215,7 +1225,7 @@ struct DSL_context {
 
     uint64_t num_samples;
     uint64_t num_bytes;
-	int submitted_transfers;
+	int submitted_transfers; /* Atomic. One more than there are while a capture is being started. */
 	int empty_transfer_count;
     int instant_tail_bytes;
 
@@ -1229,6 +1239,7 @@ struct DSL_context {
 
     int status;
     int trf_completed;
+    gboolean incomplete; /* The USB connection failed while more data was due. */
     gboolean mstatus_valid;
     struct sr_status mstatus;
     gboolean abort;
@@ -1397,7 +1408,7 @@ SR_PRIV const GSList *dsl_mode_list(const struct sr_dev_inst *sdi);
 SR_PRIV void dsl_adjust_samplerate(struct DSL_context *devc);
 
 SR_PRIV int dsl_en_ch_num(const struct sr_dev_inst *sdi);
-SR_PRIV gboolean dsl_check_conf_profile(libusb_device *dev);
+SR_PRIV gboolean dsl_is_calibrating(const struct sr_dev_inst *sdi);
 SR_PRIV int dsl_configure_probes(const struct sr_dev_inst *sdi);
 SR_PRIV uint64_t dsl_channel_depth(const struct sr_dev_inst *sdi);
 
@@ -1438,7 +1449,10 @@ SR_PRIV int dsl_dev_acquisition_stop(const struct sr_dev_inst *sdi, void *cb_dat
 SR_PRIV int dsl_dev_status_get(const struct sr_dev_inst *sdi, struct sr_status *status, gboolean prg);
 
 SR_PRIV unsigned int dsl_get_timeout(const struct sr_dev_inst *sdi);
+SR_PRIV int dsl_add_sources(struct sr_dev_inst *sdi, struct libusb_context *usb_ctx, sr_receive_data_callback_t cb);
 SR_PRIV int dsl_start_transfers(const struct sr_dev_inst *sdi);
+SR_PRIV void dsl_acquisition_started(struct DSL_context *devc);
+SR_PRIV void dsl_cancel_transfers(struct DSL_context *devc, struct libusb_context *usb_ctx);
 SR_PRIV int dsl_header_size(const struct DSL_context *devc);
 
 SR_PRIV int dsl_destroy_device(struct sr_dev_inst *sdi);

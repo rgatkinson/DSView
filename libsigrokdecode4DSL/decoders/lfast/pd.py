@@ -127,7 +127,6 @@ class Decoder(srd.Decoder):
     )
 
     def __init__(self):
-        decimal.getcontext().rounding = decimal.ROUND_HALF_UP
         self.bit_len = 0xFFFFFFFF
         self.reset()
 
@@ -171,6 +170,9 @@ class Decoder(srd.Decoder):
 
             # Only continue if we didn't just reset
             if self.ss > 0:
+                # The first bit alone doesn't tell the bit length well enough
+                # to count the bits of a long run without edges
+                self.bit_len = (self.es_bit - self.ss_sync) / 16
                 self.bits = []
                 self.state = state_header
                 self.timeout = int(9.4 * self.bit_len)
@@ -255,6 +257,11 @@ class Decoder(srd.Decoder):
             if len(self.payload) > 0:
                 self.put_payload()
 
+    def start_sync(self):
+        self.ss = self.samplenum
+        # Let's set the timeout for the sync pattern as well
+        self.timeout = int(16.2 * self.prev_bit_len)
+
     def decode(self):
         while True:
             if self.timeout == 0:
@@ -262,24 +269,26 @@ class Decoder(srd.Decoder):
             else:
                 rising_edge, = self.wait([{0: 'e'}, {'skip': self.timeout}])
 
+            # True if the wait ended without an edge
+            timed_out = self.matched == 0b10
+
             # If this is the first edge, we only update ss
             if self.ss == 0:
-                self.ss = self.samplenum
-                # Let's set the timeout for the sync pattern as well
-                self.timeout = int(16.2 * self.prev_bit_len)
+                self.start_sync()
                 continue
 
             self.es = self.samplenum
 
             # Check for the sleep bit if this is a timeout condition
-            if bMoreMatch and self.matched & 0b10 == 0b10:
-                rising_edge = ~rising_edge
+            if timed_out:
+                # The line still has the level of the bits since the last edge
+                rising_edge = 1 - rising_edge
                 if self.state == state_sync:
                     self.reset()
                     continue
                 elif self.state == state_sleepbit:
-                    self.ss_bit += self.bit_len
-                    self.es_bit = self.ss_bit + self.bit_len
+                    self.ss_bit = int(self.ss_bit + self.bit_len)
+                    self.es_bit = int(self.ss_bit + self.bit_len)
                     self.handle_sleepbit()
                     self.reset()
                     continue
@@ -292,18 +301,25 @@ class Decoder(srd.Decoder):
             if self.bit_len == 0:
                 self.bit_len = self.es - self.ss
 
-            # Determine number of bits covered by this edge
+            # Determine number of bits covered by this edge. Half a bit is rounded
+            # to the even number, as at low sample rates mostly the runs of 2 and
+            # 4 bits in the sync pattern seem to be half a bit longer.
             bit_count = (self.es - self.ss) / self.bit_len
-            bit_count = int(decimal.Decimal(bit_count).to_integral_value())
+            bit_count = int(decimal.Decimal(bit_count).to_integral_value(decimal.ROUND_HALF_EVEN))
 
             if bit_count == 0:
                 self.put_ann(self.ss, self.es, ann_warning, ['Bit time too short'])
                 self.reset()
                 continue
 
+            if timed_out:
+                # Continue where the last complete bit ends, not within a bit
+                self.es = int(self.ss + bit_count * self.bit_len)
+
             bit_value = '0' if rising_edge else '1'
 
             divided_len = (self.es - self.ss) / bit_count
+            packet_end = False
             for i in range(bit_count):
                 self.ss_bit = int(self.ss + i * divided_len)
                 self.es_bit = int(self.ss_bit + divided_len)
@@ -321,15 +337,16 @@ class Decoder(srd.Decoder):
                 elif self.state == state_sleepbit:
                     self.handle_sleepbit()
                     self.reset()
+                    packet_end = True
 
                 if self.ss == 0:
                     break  # Because reset() was called, invalidating everything
 
-            # Only update ss if we didn't just perform a reset
+            # Only update ss if we didn't just perform a reset. After a timeout
+            # in the header or payload, more bits of the same level may follow.
             if self.ss > 0:
-                self.ss = self.samplenum
-
-            # If we got here when a timeout occurred, we have processed all null
-            # bits that we could and should reset now to find the next packet
-            if bMoreMatch and self.matched & 0b10 == 0b10:
-                self.reset()
+                self.ss = self.es
+            elif packet_end and rising_edge and not timed_out:
+                # The edge that ends the last bits of a packet is already the first
+                # one of the next packet
+                self.start_sync()

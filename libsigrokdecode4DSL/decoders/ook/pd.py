@@ -273,11 +273,15 @@ class Decoder(srd.Decoder):
         elif self.edge_count % 2 == 1: # Time to make a decision.
             if self.diffmanvar == '0': # Transition at self.ss is a zero.
                 self.diff_man_trans = '0' if self.diff_man_trans == '1' else '1'
-            if self.diff_man_len == 1 and p_length == 1:
+            if self.state == 'DECODE_TIMEOUT': # Final half bit is in the timeout pulse.
+                self.es = self.ss + 2 * self.sample_first
+                self.putx([4, [self.diff_man_trans]])
+                self.decoded.append([self.ss, self.es, self.diff_man_trans])
+            elif self.diff_man_len == 1 and p_length == 1:
                 self.putx([4, [self.diff_man_trans]])
                 self.decoded.append([self.ss, self.es, self.diff_man_trans])
                 self.diff_man_trans = '1'
-            elif self.diff_man_len == 1 and p_length == 2:
+            elif self.diff_man_len in (1, 2) and p_length == 2:
                 self.es -= int(samples / 2)
                 self.putx([4, [self.diff_man_trans]])
                 self.decoded.append([self.ss, self.es, self.diff_man_trans])
@@ -287,32 +291,23 @@ class Decoder(srd.Decoder):
                 self.putx([4, [self.diff_man_trans]])
                 self.decoded.append([self.ss, self.es, self.diff_man_trans])
                 self.diff_man_trans = '1'
-            elif self.diff_man_len == 2 and p_length == 2: # Double illegal E E.
-                self.es -= samples
-                self.putx([4, ['E']])
-                self.decoded.append([self.ss, self.es, 'E'])
-                self.ss = self.es
-                self.es += samples
-                self.putx([4, ['E']])
-                self.decoded.append([self.ss, self.es, 'E'])
-                self.diff_man_trans = '1'
             elif self.diff_man_len == 1 and p_length > 4:
-                if self.state == 'DECODE_TIMEOUT':
-                    self.es = self.ss + 2 * self.sample_first
-                    self.putx([4, [self.diff_man_trans]]) # Write error.
-                    self.decoded.append([self.ss, self.es, self.diff_man_trans])
-                    self.ss = self.decoded[0][0]
-                    self.es = self.decoded[len(self.decoded) - 1][1]
-                    self.dump_pulse_lengths()
-                    if self.man_errors < self.max_errors:
-                        self.putp(self.decoded)
-                    else:
-                        error_message = 'Probably not Diff Manchester encoded'
-                        self.ss = self.word_first
-                        self.putx([1, [error_message]])
-                    self.decode_timeout()
                 self.diff_man_trans = '1'
             self.ss = self.es
+
+        if self.state == 'DECODE_TIMEOUT': # End of packet.
+            if len(self.decoded) > 0:
+                self.ss = self.decoded[0][0]
+                self.es = self.decoded[len(self.decoded) - 1][1]
+                self.dump_pulse_lengths()
+                if self.man_errors < self.max_errors:
+                    self.putp(self.decoded)
+                else:
+                    error_message = 'Probably not Diff Manchester encoded'
+                    self.ss = self.word_first
+                    self.putx([1, [error_message]])
+            self.decode_timeout()
+            return
         self.diff_man_len = p_length # Save the previous length.
         self.edge_count += 1
 
@@ -352,10 +347,21 @@ class Decoder(srd.Decoder):
                 es = ss + samples
             else: # Assume final half bit buried in timeout pulse.
                 es = ss + self.sample_first
-            ook_bit = [ss, es, lstate]
+            # After an even number of half bits the final bit is complete.
+            if self.state != 'DECODE_TIMEOUT' or half_time % 2 == 1:
+                ook_bit = [ss, es, lstate]
             ss = es
 
         return (half_time, lstate, ss, ook_bit, errors)
+
+    def select_manchester(self):
+        # If 1010 preamble has less errors use it.
+        if (self.preamble_val == '1010' or
+            (self.man_errors_1010 < self.max_errors and
+            self.man_errors_1010 < self.man_errors and
+            len(self.decoded_1010) > 0)):
+            return (self.decoded_1010, self.man_errors_1010, 3)
+        return (self.decoded, self.man_errors, 2)
 
     def decode_manchester(self, start, samples, state):
         self.pulse_lengths.append(samples)
@@ -395,19 +401,7 @@ class Decoder(srd.Decoder):
         if self.state == 'DECODE_TIMEOUT': # End of packet.
             self.dump_pulse_lengths()
 
-            decoded = []
-            # If 1010 preamble has less errors use it.
-            if (self.preamble_val == '1010' or
-                (self.man_errors_1010 < self.max_errors and
-                self.man_errors_1010 < self.man_errors and
-                len(self.decoded_1010) > 0)):
-                decoded = self.decoded_1010
-                man_errors = self.man_errors_1010
-                d_row = 3
-            else:
-                decoded = self.decoded
-                man_errors = self.man_errors
-                d_row = 2
+            decoded, man_errors, d_row = self.select_manchester()
 
             if self.preamble_val == 'auto': # Display OOK packet.
                 for i in range(len(decoded)):
@@ -431,6 +425,8 @@ class Decoder(srd.Decoder):
         self.edge_count = 0
         self.man_errors = 0                     # Clear the bit error counters.
         self.man_errors_1010 = 0
+        self.decoded = []                       # Decoded bits
+        self.decoded_1010 = []                  # Decoded bits for man 1010
         self.state = 'IDLE'
         self.wait({0: 'e'})                     # Get rid of long pulse.
         self.samplenumber_last = self.samplenum
@@ -439,12 +435,16 @@ class Decoder(srd.Decoder):
         self.preamble = []                      # Preamble buffer
         self.half_time = -1                     # Half time for man 1111
         self.half_time_1010 = 0                 # Half time for man 1010
-        self.decoded = []                       # Decoded bits
-        self.decoded_1010 = []                  # Decoded bits for man 1010
         self.pulse_lengths = []
 
     def end(self):
-        self.putp(self.decoded)
+        # Send a packet that the end of the capture cuts off.
+        decoded, man_errors = self.decoded, self.man_errors
+        if self.decodeas == 'Manchester':
+            decoded, man_errors, _ = self.select_manchester()
+        if man_errors < self.max_errors and len(decoded) > 0:
+            self.ss, self.es = decoded[0][0], decoded[len(decoded) - 1][1]
+            self.putp(decoded)
 
     def decode(self):
         while True:
@@ -475,7 +475,7 @@ class Decoder(srd.Decoder):
             if self.preamble_len == '0':
                 self.sample_high = self.sample_first
                 self.sample_low = self.sample_first
-                self.insync = 0
+                self.insync = 1
 
             if self.insync == 0:
                 self.lock_onto_preamble(samples, state)

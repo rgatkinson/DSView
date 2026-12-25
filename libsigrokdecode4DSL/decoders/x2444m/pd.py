@@ -36,6 +36,9 @@ registers = {
     0x87: ['READ',  7, lambda v: '0x%x' % v],
 }
 
+class ChannelError(Exception):
+    pass
+
 class Decoder(srd.Decoder):
     api_version = 3
     id = 'x2444m'
@@ -69,6 +72,10 @@ class Decoder(srd.Decoder):
         self.out_ann = self.register(srd.OUTPUT_ANN)
 
     def putreadwrite(self, ss, es, reg, idx, addr, value):
+        if value is None: # MISO is not connected.
+            self.put(ss, es, self.out_ann, [idx, ['%s: %s' % (reg, addr), reg[0]]])
+            return
+
         self.put(ss, es, self.out_ann,
                  [idx, ['%s: %s => {$}' % (reg, addr),
                         '%s: %s => {$}' % (reg[0], addr),
@@ -84,20 +91,25 @@ class Decoder(srd.Decoder):
         if ptype == 'DATA':
             if not self.cs_asserted:
                 return
+            if mosi is None:
+                raise ChannelError('MOSI pin required.')
 
             if self.cmd_digit == 0:
                 self.addr = mosi
                 self.addr_start = ss
             elif self.cmd_digit > 0:
-                self.read_value = (self.read_value << 8) + miso
+                self.read_value = (self.read_value << 8) + miso if miso is not None else None
                 self.write_value = (self.write_value << 8) + mosi
             self.cmd_digit += 1
         elif ptype == 'CS-CHANGE':
             self.cs_asserted = (miso == 1)
             # When not asserted, CS has just changed from asserted to deasserted.
             if not self.cs_asserted:
+                # All commands start with a 1.
+                if self.cmd_digit > 0 and self.addr & 0x87 not in registers:
+                    pass
                 # Only one digit, simple command. Else read/write.
-                if self.cmd_digit == 1:
+                elif self.cmd_digit == 1:
                     name, idx, decoder = registers[self.addr & 0x87]
                     self.putcmd(self.addr_start, es, name, idx)
                 elif self.cmd_digit > 1:

@@ -166,6 +166,150 @@
             "strigger": 0,
             "type": 10000,
             "view_index": 15
+        },
+        {
+            "colour": "default",
+            "enabled": true,
+            "index": 16,
+            "name": "16",
+            "strigger": 0,
+            "type": 10000,
+            "view_index": 16
+        },
+        {
+            "colour": "default",
+            "enabled": true,
+            "index": 17,
+            "name": "17",
+            "strigger": 0,
+            "type": 10000,
+            "view_index": 17
+        },
+        {
+            "colour": "default",
+            "enabled": true,
+            "index": 18,
+            "name": "18",
+            "strigger": 0,
+            "type": 10000,
+            "view_index": 18
+        },
+        {
+            "colour": "default",
+            "enabled": true,
+            "index": 19,
+            "name": "19",
+            "strigger": 0,
+            "type": 10000,
+            "view_index": 19
+        },
+        {
+            "colour": "default",
+            "enabled": true,
+            "index": 20,
+            "name": "20",
+            "strigger": 0,
+            "type": 10000,
+            "view_index": 20
+        },
+        {
+            "colour": "default",
+            "enabled": true,
+            "index": 21,
+            "name": "21",
+            "strigger": 0,
+            "type": 10000,
+            "view_index": 21
+        },
+        {
+            "colour": "default",
+            "enabled": true,
+            "index": 22,
+            "name": "22",
+            "strigger": 0,
+            "type": 10000,
+            "view_index": 22
+        },
+        {
+            "colour": "default",
+            "enabled": true,
+            "index": 23,
+            "name": "23",
+            "strigger": 0,
+            "type": 10000,
+            "view_index": 23
+        },
+        {
+            "colour": "default",
+            "enabled": true,
+            "index": 24,
+            "name": "24",
+            "strigger": 0,
+            "type": 10000,
+            "view_index": 24
+        },
+        {
+            "colour": "default",
+            "enabled": true,
+            "index": 25,
+            "name": "25",
+            "strigger": 0,
+            "type": 10000,
+            "view_index": 25
+        },
+        {
+            "colour": "default",
+            "enabled": true,
+            "index": 26,
+            "name": "26",
+            "strigger": 0,
+            "type": 10000,
+            "view_index": 26
+        },
+        {
+            "colour": "default",
+            "enabled": true,
+            "index": 27,
+            "name": "27",
+            "strigger": 0,
+            "type": 10000,
+            "view_index": 27
+        },
+        {
+            "colour": "default",
+            "enabled": true,
+            "index": 28,
+            "name": "28",
+            "strigger": 0,
+            "type": 10000,
+            "view_index": 28
+        },
+        {
+            "colour": "default",
+            "enabled": true,
+            "index": 29,
+            "name": "29",
+            "strigger": 0,
+            "type": 10000,
+            "view_index": 29
+        },
+        {
+            "colour": "default",
+            "enabled": true,
+            "index": 30,
+            "name": "30",
+            "strigger": 0,
+            "type": 10000,
+            "view_index": 30
+        },
+        {
+            "colour": "default",
+            "enabled": true,
+            "index": 31,
+            "name": "31",
+            "strigger": 0,
+            "type": 10000,
+            "view_index": 31
         }
     ],
     "decoder": [

@@ -89,7 +89,7 @@ timing = {
             False: 1.0,
             True: 1.0,
         },
-        # if time > max , bit = 1, else bit = 0 
+        # if time < max , bit = 1, else bit = 0
         'max': {
             False: 15.0,
             True: 2.0,
@@ -114,11 +114,11 @@ class Decoder(srd.Decoder):
         {'id': 'overdrive', 'desc': 'Start in overdrive speed',
             'default': 'no', 'values': ('yes', 'no'), 'idn':'dec_onewire_link_opt_overdrive'},
         {'id': 'min height level pulse time', 'desc': 'min height level pulse time(us)',
-            'default': 2.0, 'idn':'dec_onewire_link_opt_min_height_level_pulse_time'},
+            'default': 15.0, 'idn':'dec_onewire_link_opt_min_height_level_pulse_time'},
         {'id': 'min overdrive height level pulse time', 'desc': 'min overdrive height level pulse time(us)',
-            'default': 15.0, 'idn':'dec_onewire_link_opt_min_overdrive_height_level_pulse_time'},
+            'default': 2.0, 'idn':'dec_onewire_link_opt_min_overdrive_height_level_pulse_time'},
         {'id': 'data order', 'desc': 'data order',
-            'default': 'bit first', 'values': ('bit first', 'space first'),'idn':'dec_can_opt_data_order'},
+            'default': 'bit first', 'values': ('bit first', 'space first'),'idn':'dec_onewire_link_opt_data_order'},
     )
     annotations = (
         ('bit', 'Bit'),
@@ -153,8 +153,13 @@ class Decoder(srd.Decoder):
         self.out_ann = self.register(srd.OUTPUT_ANN)
         self.overdrive = (self.options['overdrive'] == 'yes')
         self.bit_first = (self.options['data order'] == 'bit first')
-        timing['LOWR']['max'][False] = float(self.options['min height level pulse time'])
-        timing['LOWR']['max'][True] = float(self.options['min overdrive height level pulse time'])
+        normal = float(self.options['min height level pulse time'])
+        overdrive = float(self.options['min overdrive height level pulse time'])
+        # Session files of older versions contain the defaults of these two the
+        # wrong way round.
+        if normal == 2.0 and overdrive == 15.0:
+            normal, overdrive = overdrive, normal
+        self.limit = {False: normal, True: overdrive}
 
         self.fall = 0
         self.rise = 0
@@ -215,10 +220,10 @@ class Decoder(srd.Decoder):
                 'LOW < ' + str(timing['LOWR']['min'][self.overdrive])]])
 
     def GetBitValue(self, time):
-        if time > timing['LOWR']['max'][self.overdrive]:
-            self.bit = 1 #Long pulse is a 1 bit.  
+        if time < self.limit[self.overdrive]:
+            self.bit = 1 #Short pulse is a 1 bit.
         else:
-            self.bit = 0 #Short pulse is a 0 bit.
+            self.bit = 0 #Long pulse is a 0 bit.
 
 
     def decode(self):
@@ -240,7 +245,7 @@ class Decoder(srd.Decoder):
                 time = ((self.fall - self.rise) / self.samplerate) * 1000000.0
                 if self.rise > 0 and \
                     time < timing['REC']['min'][self.overdrive]:
-                    self.putfr([1, ['Recovery time not long enough'
+                    self.put(self.rise, self.fall, self.out_ann, [1, ['Recovery time not long enough',
                         'Recovery too short',
                         'REC < ' + str(timing['REC']['min'][self.overdrive])]])
                 # A reset pulse or slot can start on a falling edge.
@@ -336,10 +341,16 @@ class Decoder(srd.Decoder):
                 else: # End of time slot.
                     # Output bit.
                     if self.bit_first == False:
+                        low = ((self.rise - self.fall) / self.samplerate) * 1000000.0
                         time = ((self.samplenum - self.rise) / self.samplerate) * 1000000.0
                         # Read/write time slot.
-                        self.MinBitTimeOutput(time)
-                        self.GetBitValue(time)
+                        self.MinBitTimeOutput(low)
+                        # A 1 has a long high time. But a 0 can have one as well, if
+                        # it comes from a slave, so the low time has to be short, too.
+                        if time > self.limit[self.overdrive] and low < timing['LOWR']['max'][self.overdrive]:
+                            self.bit = 1
+                        else:
+                            self.bit = 0
 
                     self.putfs([0, ['Bit: %d' % self.bit, '%d' % self.bit]])
                     self.putpfs(['BIT', self.bit])

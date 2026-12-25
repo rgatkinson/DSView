@@ -105,7 +105,9 @@ class Decoder(srd.Decoder):
         gate_is_open = False
         sample_start = None
         started = False
-        last_samplenum = 0
+        # It is not sample 0 if only a region is decoded.
+        self.wait()
+        last_samplenum = self.samplenum
         prev_start = 0 if start_edge_mode_rising else 1
         prev_stop = 0 if stop_edge_mode_rising else 1
         shiftreg = 0

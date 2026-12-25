@@ -229,8 +229,10 @@ static gboolean parse_header(FILE *file, struct context *ctx)
 		else if (g_strcmp0(name, "timescale") == 0)
 		{
 			/* The standard allows for values 1, 10 or 100
-			 * and units s, ms, us, ns, ps and fs. */
-			if (sr_parse_period(contents, &p, &q) == SR_OK)
+			 * and units s, ms, us, ns, ps and fs.
+			 * Without a unit, q is not set. */
+			q = 0;
+			if (sr_parse_period(contents, &p, &q) == SR_OK && p != 0 && q != 0)
 			{
 				ctx->samplerate = q / p;
 				if (q % p != 0)
@@ -346,7 +348,8 @@ static int init(struct sr_input *in, const char *filename)
 		param = g_hash_table_lookup(in->param, "numprobes");
 		if (param) {
 			num_probes = strtoul(param, NULL, 10);
-			if (num_probes < 1)
+			/* A sample has 64 bits. */
+			if (num_probes < 1 || num_probes > 64)
 			{
 				release_context(ctx);
 				return SR_ERR;
@@ -432,10 +435,12 @@ static void send_samples(const struct sr_dev_inst *sdi, uint64_t sample, uint64_
 }
 
 /* Parse the data section of VCD */
-static void parse_contents(FILE *file, const struct sr_dev_inst *sdi, struct context *ctx)
+static int parse_contents(FILE *file, const struct sr_dev_inst *sdi, struct context *ctx)
 {
 	GString *token = g_string_sized_new(32);
+	int ret = SR_OK;
 	
+	uint64_t last_timestamp = 0;
 	uint64_t prev_timestamp = 0;
 	uint64_t prev_values = 0;
 	
@@ -447,6 +452,15 @@ static void parse_contents(FILE *file, const struct sr_dev_inst *sdi, struct con
 			/* Numeric value beginning with # is a new timestamp value */
 			uint64_t timestamp;
 			timestamp = strtoull(token->str + 1, NULL, 10);
+			
+			if (timestamp < last_timestamp)
+			{
+				sr_err("The timestamps go back, from %llu to %llu.",
+					(u64_t)last_timestamp, (u64_t)timestamp);
+				ret = SR_ERR;
+				break;
+			}
+			last_timestamp = timestamp;
 			
 			if (ctx->downsample > 1)
 				timestamp /= ctx->downsample;
@@ -535,9 +549,9 @@ static void parse_contents(FILE *file, const struct sr_dev_inst *sdi, struct con
 				
 					/* Found our probe */
 					if (bit)
-						prev_values |= (1 << i);
+						prev_values |= (1ULL << i);
 					else
-						prev_values &= ~(1 << i);
+						prev_values &= ~(1ULL << i);
 					
 					break;
 				}
@@ -557,6 +571,7 @@ static void parse_contents(FILE *file, const struct sr_dev_inst *sdi, struct con
 	}
 	
 	g_string_free(token, TRUE);
+	return ret;
 }
 
 static int loadfile(struct sr_input *in, const char *filename)
@@ -567,6 +582,7 @@ static int loadfile(struct sr_input *in, const char *filename)
 	FILE *file;
 	struct context *ctx;
 	uint64_t samplerate;
+	int ret;
 
 	ctx = in->internal;
     packet.status = SR_PKT_OK;
@@ -594,17 +610,18 @@ static int loadfile(struct sr_input *in, const char *filename)
 	sr_config_free(src);
 
 	/* Parse the contents of the VCD file */
-	parse_contents(file, in->sdi, ctx);
+	ret = parse_contents(file, in->sdi, ctx);
 	
 	/* Send end packet to the session bus. */
 	packet.type = SR_DF_END;
+	packet.status = (ret == SR_OK) ? SR_PKT_OK : SR_PKT_SOURCE_ERROR;
 	ds_data_forward(in->sdi, &packet);
 
 	fclose(file);
 	release_context(ctx);
 	in->internal = NULL;
 
-	return SR_OK;
+	return ret;
 }
 
 SR_PRIV struct sr_input_format input_vcd = {

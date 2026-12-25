@@ -19,6 +19,12 @@
 
 import sigrokdecode as srd
 
+# I2C addresses of new chips: ATECC508A and its relatives, ATSHA204A.
+DEFAULT_ADDRS = (0x60, 0x64)
+
+# What a chip answers after a wake-up.
+WAKEUP_RESPONSE = [0x04, 0x11, 0x33, 0x43]
+
 WORD_ADDR_RESET         = 0x00
 WORD_ADDR_SLEEP         = 0x01
 WORD_ADDR_IDLE          = 0x02
@@ -92,6 +98,9 @@ STATUS = {
     0xff: 'CRC / communications error',
 }
 
+def lookup(names, code):
+    return names.get(code, 'Unknown (0x%02x)' % code)
+
 class Decoder(srd.Decoder):
     api_version = 3
     id = 'atsha204a'
@@ -127,9 +136,26 @@ class Decoder(srd.Decoder):
         self.waddr = self.opcode = -1
         self.ss_block = self.es_block = 0
         self.bytes = []
+        self.addr = -1
+        self.chip_addrs = set(DEFAULT_ADDRS)
 
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
+
+    def is_chip(self):
+        '''Whether the current transfer is one with the chip.
+
+        The address of a chip can be changed. So any other address counts, too,
+        once a command was sent to it, or the answer to a wake-up came from it.'''
+        b = [i[2] for i in self.bytes]
+        if self.state == 'WRITE REGS':
+            found = len(b) > 7 and b[0] == WORD_ADDR_COMMAND and \
+                    b[1] == len(b) - 1 and b[2] in OPCODES
+        else:
+            found = b == WAKEUP_RESPONSE
+        if found:
+            self.chip_addrs.add(self.addr)
+        return self.addr in self.chip_addrs
 
     def output_tx_bytes(self):
         b = self.bytes
@@ -137,13 +163,15 @@ class Decoder(srd.Decoder):
             return
         self.waddr = b[0][2]
         self.put_waddr(b[0])
-        if self.waddr == WORD_ADDR_COMMAND:
+        if self.waddr == WORD_ADDR_COMMAND and len(b) > 1:
             count = b[1][2]
             self.put_count(b[1])
             if len(b) - 1 != count:
                 self.put_warning(b[0][0], b[-1][1],
                     'Invalid frame length: Got {}, expecting {} '.format(
                     len(b) - 1, count))
+                return
+            if count < 7: # Too short for a command.
                 return
             self.opcode = b[2][2]
             self.put_opcode(b[2])
@@ -156,11 +184,12 @@ class Decoder(srd.Decoder):
         b = self.bytes
         count = b[0][2]
         self.put_count(b[0])
-        if self.waddr == WORD_ADDR_RESET:
-            self.put_data([b[1]])
-            self.put_crc([b[2], b[3]])
-            self.put_status(b[0][0], b[-1][1], b[1][2])
-        elif self.waddr == WORD_ADDR_COMMAND:
+        if len(b) < 4: # Not a whole response.
+            return
+        # A host may send RESET before it reads the response to a command. If
+        # there was no command, 4 bytes are the status after a wake-up.
+        if self.waddr in (WORD_ADDR_RESET, WORD_ADDR_COMMAND) or \
+           (count == 4 and len(b) == 4):
             if count == 4: # Status / Error.
                 self.put_data([b[1]])
                 self.put_crc([b[2], b[3]])
@@ -179,13 +208,13 @@ class Decoder(srd.Decoder):
         self.put(ss, es, self.out_ann, data)
 
     def put_waddr(self, s):
-        self.putx(s, [0, ['Word addr: %s' % WORD_ADDR[s[2]]]])
+        self.putx(s, [0, ['Word addr: %s' % lookup(WORD_ADDR, s[2])]])
 
     def put_count(self, s):
         self.putx(s, [1, ['Count: %s' % s[2]]])
 
     def put_opcode(self, s):
-        self.putx(s, [2, ['Opcode: %s' % OPCODES[s[2]]]])
+        self.putx(s, [2, ['Opcode: %s' % lookup(OPCODES, s[2])]])
 
     def put_param1(self, s):
         op = self.opcode
@@ -199,18 +228,18 @@ class Decoder(srd.Decoder):
         elif op == OPCODE_PRIVWRITE:
             self.putx(s, [3, ['Encrypted: {}'.format('Yes' if s[2] & 0x40 else 'No')]])
         elif op == OPCODE_GEN_DIG:
-            self.putx(s, [3, ['Zone: %s' % ZONES[s[2]]]])
+            self.putx(s, [3, ['Zone: %s' % lookup(ZONES, s[2])]])
         elif op == OPCODE_LOCK:
             self.putx(s, [3, ['Zone: {}, Summary: {}'.format(
-                'DATA/OTP' if s[2] else 'CONFIG',
+                'DATA/OTP' if s[2] & 0x03 else 'CONFIG',
                 'Ignored' if s[2] & 0x80 else 'Used')]])
         elif op == OPCODE_PAUSE:
             self.putx(s, [3, ['Selector: %02X' % s[2]]])
         elif op == OPCODE_READ:
-            self.putx(s, [3, ['Zone: {}, Length: {}'.format(ZONES[s[2] & 0x03],
+            self.putx(s, [3, ['Zone: {}, Length: {}'.format(lookup(ZONES, s[2] & 0x03),
                 '32 bytes' if s[2] & 0x90 else '4 bytes')]])
         elif op == OPCODE_WRITE:
-            self.putx(s, [3, ['Zone: {}, Encrypted: {}, Length: {}'.format(ZONES[s[2] & 0x03],
+            self.putx(s, [3, ['Zone: {}, Encrypted: {}, Length: {}'.format(lookup(ZONES, s[2] & 0x03),
                 'Yes' if s[2] & 0x40 else 'No', '32 bytes' if s[2] & 0x90 else '4 bytes')]])
         else:
             self.putx(s, [3, ['Param1: %02X' % s[2]]])
@@ -254,8 +283,8 @@ class Decoder(srd.Decoder):
             self.putz(s[0][0], s[31][1], [5, ['Challenge: %s' % ' '.join(format(i[2], '02x') for i in s)]])
         elif op == OPCODE_PRIVWRITE:
             if len(s) > 36: # Key + MAC.
-                self.putz(s[0][0], s[-35][1], [5, ['Value: %s' % ' '.join(format(i[2], '02x') for i in s)]])
-                self.putz(s[-32][0], s[-1][1], [5, ['MAC: %s' % ' '.join(format(i[2], '02x') for i in s)]])
+                self.putz(s[0][0], s[-33][1], [5, ['Value: %s' % ' '.join(format(i[2], '02x') for i in s[:-32])]])
+                self.putz(s[-32][0], s[-1][1], [5, ['MAC: %s' % ' '.join(format(i[2], '02x') for i in s[-32:])]])
             else: # Just value.
                 self.putz(s[0][0], s[-1][1], [5, ['Value: %s' % ' '.join(format(i[2], '02x') for i in s)]])
         elif op == OPCODE_VERIFY:
@@ -269,8 +298,8 @@ class Decoder(srd.Decoder):
                 self.putz(s[96][0], s[127][1], [5, ['Pub Y: %s' % ' '.join(format(i[2], '02x') for i in s[96:128])]])
         elif op == OPCODE_WRITE:
             if len(s) > 32: # Value + MAC.
-                self.putz(s[0][0], s[-31][1], [5, ['Value: %s' % ' '.join(format(i[2], '02x') for i in s)]])
-                self.putz(s[-32][0], s[-1][1], [5, ['MAC: %s' % ' '.join(format(i[2], '02x') for i in s)]])
+                self.putz(s[0][0], s[-33][1], [5, ['Value: %s' % ' '.join(format(i[2], '02x') for i in s[:-32])]])
+                self.putz(s[-32][0], s[-1][1], [5, ['MAC: %s' % ' '.join(format(i[2], '02x') for i in s[-32:])]])
             else: # Just value.
                 self.putz(s[0][0], s[-1][1], [5, ['Value: %s' % ' '.join(format(i[2], '02x') for i in s)]])
         else:
@@ -280,7 +309,7 @@ class Decoder(srd.Decoder):
         self.puty(s, [6, ['CRC: {:02X} {:02X}'.format(s[0][2], s[1][2])]])
 
     def put_status(self, ss, es, status):
-        self.putz(ss, es, [7, ['Status: %s' % STATUS[status]]])
+        self.putz(ss, es, [7, ['Status: %s' % lookup(STATUS, status)]])
 
     def put_warning(self, ss, es, msg):
         self.putz(ss, es, [8, ['Warning: %s' % msg]])
@@ -298,8 +327,15 @@ class Decoder(srd.Decoder):
             # Wait for an address read/write operation.
             if cmd == 'ADDRESS READ':
                 self.state = 'READ REGS'
+                # Some hosts read the count byte alone, and the rest of the
+                # response in a transfer of its own.
+                if len(self.bytes) != 1 or self.addr != databyte:
+                    self.bytes = []
+                self.addr = databyte
             elif cmd == 'ADDRESS WRITE':
                 self.state = 'WRITE REGS'
+                self.bytes = []
+                self.addr = databyte
         elif self.state == 'READ REGS':
             if cmd == 'DATA READ':
                 self.bytes.append([ss, es, databyte])
@@ -308,16 +344,19 @@ class Decoder(srd.Decoder):
                 # Reset the opcode before received data, as this causes
                 # responses to be displayed incorrectly.
                 self.opcode = -1
-                if len(self.bytes) > 0:
+                # A busy chip doesn't acknowledge its address, and the host
+                # tries again. The command stays valid until bytes were read.
+                if len(self.bytes) > 0 and self.is_chip():
                     self.output_rx_bytes()
-                self.waddr = -1
-                self.bytes = []
+                    if len(self.bytes) > 1:
+                        self.waddr = -1
                 self.state = 'IDLE'
         elif self.state == 'WRITE REGS':
             if cmd == 'DATA WRITE':
                 self.bytes.append([ss, es, databyte])
             elif cmd == 'STOP':
                 self.es_block = es
-                self.output_tx_bytes()
+                if self.is_chip():
+                    self.output_tx_bytes()
                 self.bytes = []
                 self.state = 'IDLE'

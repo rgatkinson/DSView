@@ -93,6 +93,14 @@ public:
 
     ~DeviceOptions();
 
+    // An operation mode or a channel mode was chosen. The device got it at once.
+    inline bool is_mode_changed(){
+        return _is_mode_changed;
+    }
+
+public slots:
+    void on_device_updated();
+
 protected:
 	void accept();
     void reject();
@@ -108,6 +116,7 @@ private:
     void enable_max_probes(); 
     void build_dynamic_panel();
     void try_resize_scroll();
+    void on_mode_changed();
 
     void channel_checkbox_clicked(QCheckBox *sc);
 
@@ -142,6 +151,7 @@ private:
     int     _groupHeight1;
     int     _groupHeight2;
     volatile    bool _isBuilding;
+    bool    _is_mode_changed;
     DeviceAgent *_device_agent;
     int     _cur_analog_tag_index;
     QString _demo_operation_mode;
@@ -150,7 +160,6 @@ private:
     std::vector<pv::prop::binding::ProbeOptions *> _probe_options_binding_list;
     std::vector<ChannelModePair>    _channel_mode_indexs;
     std::vector<struct sr_channel*> _dso_channel_list;
-    std::vector<bool>   _lst_probe_enabled_status;
 };
 
 } // namespace dialogs

@@ -53,7 +53,23 @@ DATA_TYPES = {
     9: 'REFUSE',
     10: 'Verify_Request',
     11: 'Verify_Response',
+    12: 'POWER CHANGE',
     255: 'Test Request'
+}
+
+# Bytes of data that these data messages have at least
+DATA_LENGTHS = {
+    2: 8,
+    3: 8,
+    4: 8,
+    5: 8,
+    6: 8,
+    7: 4,
+    8: 2,
+    9: 4,
+    10: 17,
+    11: 48,
+    12: 3,
 }
 
 class Decoder(srd.Decoder):
@@ -106,6 +122,7 @@ class Decoder(srd.Decoder):
         self.bytepos = []       # (s, e) pos of byte (start, end) 
         self.text = ''          # info string 
         self.plen = 0;
+        self.in_packet = False  # between SOP and the last byte of a packet
 
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
@@ -122,6 +139,9 @@ class Decoder(srd.Decoder):
     def head_type(self):
         return self.head[2]
 
+    def is_vendor_msg(self):
+        return (self.head[1] & 7) == 2
+
     def data_len(self):
 	# data_msg count = data[3], ctrl_msg count = 0 
         return self.head[3] if (self.head[1] & 7) == 1 else 0
@@ -130,7 +150,7 @@ class Decoder(srd.Decoder):
         self.put(s0, s1, self.out_ann, data)
 
     def putwarn(self, longm, shortm):
-        self.putx(0, -1, [8, [longm, shortm]])
+        self.putx(self.bytepos[0][0], self.es_block, [5, [longm, shortm]])
 
     def compute_crc8(self):
         CRC_8_POLYNOMIAL = 0x29
@@ -160,6 +180,9 @@ class Decoder(srd.Decoder):
         hi = self.get_word(i)
         lo = self.get_word(i+4)
         return lo | (hi << 32)
+
+    def get_hex(self, i, count):
+        return bytes(self.datapkt[i:i+count]).hex()
     
     def puthead(self):
         # message reviever, SRC, SNK, Cable
@@ -178,8 +201,12 @@ class Decoder(srd.Decoder):
             role = 'Reserved'
 
         t = self.head_type()
+        last = 2
         
-        if self.data_len() == 0:
+        if self.is_vendor_msg():
+            shortm = 'VENDOR'
+            last = 3 # The vendor ID has two bytes.
+        elif self.data_len() == 0:
             if t > 15:
                 shortm = 'reserved cmd'
             else:
@@ -188,7 +215,7 @@ class Decoder(srd.Decoder):
             shortm = DATA_TYPES[t] if t in DATA_TYPES else 'DAT???'
 
         longm = '(r{:d}) {:s}[{:d}]: {:s}'.format(self.head_rev(), role, self.head_id(), shortm)
-        self.putx(self.bytepos[0][0], self.bytepos[2][1], [ann_type, [longm, shortm]])
+        self.putx(self.bytepos[0][0], self.bytepos[last][1], [ann_type, [longm, shortm]])
         self.text += longm
 
     def get_source_cap(self):
@@ -284,15 +311,15 @@ class Decoder(srd.Decoder):
         ids = 'Device VID %04X' % (id)
         
         pid = ((d >> 32 ) & 0xffff)
-        pids = 'Protocol IC VID %04X' % emk
+        pids = 'Protocol IC VID %04X' % pid
         
         hwv = ((d >> 16) & 0xffff)
-        hwvs = 'HW rev%04X' % imp 
+        hwvs = 'HW rev%04X' % hwv
 
         swv = (d & 0xffff) 
-        swvs = 'SW rev%04X' % imp 
+        swvs = 'SW rev%04X' % swv
 
-        return d, '(%s %s %s %s)' % (ids, pids, hwv, swv)
+        return d, '(%s %s %s %s)' % (ids, pids, hwvs, swvs)
 
     def get_error_info(self):
         d = self.get_word(4)
@@ -313,10 +340,10 @@ class Decoder(srd.Decoder):
         e11s = 'Current loss %s' % ('OK' if e11 == 0 else 'NG!')
         
         e10 = ((d >> 10 ) & 1)
-        e10s = 'UVP %s' % ('OK' if e10 == 0 else 'NG!')
+        e10s = 'Input UVP %s' % ('OK' if e10 == 0 else 'NG!')
         
         e9 = ((d >> 9 ) & 1)
-        e9s = 'OVP %s' % ('OK' if e9 == 0 else 'NG')
+        e9s = 'Input OVP %s' % ('OK' if e9 == 0 else 'NG')
         
         e8 = ((d >> 8 ) & 1)
         e8s = 'D+OVP %s' % ('OK' if e8 == 0 else 'NG')
@@ -345,8 +372,11 @@ class Decoder(srd.Decoder):
         e0 = ((d >> 0 ) & 1)
         e0s = 'OVP %s' % ('OK' if e0 == 0 else 'NG')
         
-        return d, '(%s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s)' % (ids, \
-                e14, e13, e12, e11, e10, e9, e8, e7, e6, e5, e4, e3, e2, e1, e0)
+        # just the bits that are set
+        bits = ((id, ids), (e14, e14s), (e13, e13s), (e12, e12s), (e11, e11s),
+                (e10, e10s), (e9, e9s), (e8, e8s), (e7, e7s), (e6, e6s),
+                (e5, e5s), (e4, e4s), (e3, e3s), (e2, e2s), (e1, e1s), (e0, e0s))
+        return d, '(%s)' % (', '.join(s for e, s in bits if e) or 'no error')
 
     def config_watchdog(self):
         d = self.get_short(4)
@@ -365,7 +395,7 @@ class Decoder(srd.Decoder):
         ids = 'MSG #%d' % (id)
         
         t = ((d >> 16 ) & 7)
-        ts = ', Type %d' % ts
+        ts = ', Type %d' % t
         
         c = ((d >> 8) & 0xff)
         cs = ', CMD %d' % c
@@ -377,21 +407,33 @@ class Decoder(srd.Decoder):
         rs1 += ', over range'  if r1 == 4 else ''
         rs1 += ', other'       if r1 == 5 else ''
 
-        return d, 'Refuse why? $s' % (ids + ts + cs + revs +revs2 + rs1)
+        return d, 'Refuse why? %s' % (ids + ts + cs + revs +revs2 + rs1)
 
     def verify_request(self):
+        # 1 byte key ID, 16 bytes random number
+        d = int(self.get_hex(4, 17), 16)
         id = self.datapkt[4]
-        dhi = self.get_dword(5)
-        dlo = self.get_dword(5 + 8) 
+        rand = self.get_hex(5, 16)
         
-        return id, 'Verify request key ID %d, random %08x%08x' % (id, dhi, dhl)
+        return d, 'Verify request key ID %d, random %s' % (id, rand)
         
     def verify_response(self):
-        key = self.get_dword(4)
-        rand = self.get_word(4+8) 
+        # 32 bytes encrypted data, 16 bytes random number
+        d = int(self.get_hex(4, 48), 16)
+        key = self.get_hex(4, 32)
+        rand = self.get_hex(4+32, 16)
         
-        return id, 'Verify request data %08x, random %04x' % (key, rand)
+        return d, 'Verify response data %s, random %s' % (key, rand)
             
+    def power_change(self):
+        # 3 bytes for each output mode: 4 bits number, 4 bits reserved, maximum current
+        dlen = self.data_len()
+        d = int(self.get_hex(4, dlen), 16)
+        modes = ['(PDO #%d) max %gA' % (self.datapkt[i] >> 4, self.get_short(i+1) * 0.01)
+                 for i in range(4, 4 + dlen - 2, 3)]
+
+        return d, ', '.join(modes)
+
     def decode_data_msg(self):
         dlen = self.data_len()
 
@@ -402,8 +444,12 @@ class Decoder(srd.Decoder):
         txt = ''
         t = self.head_type()
                             
+        # damaged message
+        if   dlen < DATA_LENGTHS.get(t, 0):
+            d, txt = int(self.get_hex(4, dlen), 16), 'Data too short'
+
         # SRC CAP
-        if   t == 1:
+        elif t == 1:
             self.get_source_cap()
             # src cap has n(1-15) PDO, putx will be run n times within function,
             # so difference here
@@ -450,6 +496,10 @@ class Decoder(srd.Decoder):
         elif t == 11:
             d, txt = self.verify_response() 
 
+        # power change
+        elif t == 12:
+            d, txt = self.power_change()
+
         # test request
         else:
             d, txt = 0xffffffff, 'TODO...' 
@@ -463,6 +513,25 @@ class Decoder(srd.Decoder):
         # show data in full text string
         self.text += ' - ' + txt
                 
+    def decode_vendor_msg(self):
+        # vendor ID (2 bytes), data length, data
+        vid = self.get_short(2)
+        dlen = self.datapkt[4]
+        txt = 'Vendor %04x' % vid
+
+        self.putx(self.bytepos[2][0], self.bytepos[3][1],
+                  [2, ['VID:%04x' % vid, 'VID']])
+        self.putx(self.bytepos[4][0], self.bytepos[4][1],
+                  [2, ['LEN:%02x' % dlen, 'LEN']])
+        if dlen:
+            d = self.get_hex(5, dlen)
+            txt += ': ' + d
+            s0 = self.bytepos[5][0]
+            s1 = self.bytepos[dlen+4][1]
+            self.putx(s0, s1, [3, ['H:' + d, 'DATA']])
+            self.putx(s0, s1, [8, [txt, txt]])
+        self.text += ' - ' + txt
+
     def decode_pkt(self):
 	# Packet header
         self.head = self.datapkt[0:4]
@@ -471,17 +540,20 @@ class Decoder(srd.Decoder):
                   [2, ['HEAD:%04x' % ((self.head[0] << 8) | self.head[1]), 'HD']])
         self.puthead()
         
-	# Cmd
-        self.putx(self.bytepos[2][0], self.bytepos[2][1],
-                  [2, ['CMD:%02x' % (self.head[2]), 'CMD']])
+        if self.is_vendor_msg():
+            self.decode_vendor_msg()
+        else:
+            # Cmd
+            self.putx(self.bytepos[2][0], self.bytepos[2][1],
+                      [2, ['CMD:%02x' % (self.head[2]), 'CMD']])
 
-	# Data length
-        if self.data_len():
-            self.putx(self.bytepos[3][0], self.bytepos[3][1], 
-                      [2, ['LEN:%02x' % (self.head[3]), 'LEN']])
-	
-        # Decode data payload
-        self.decode_data_msg()
+            # Data length
+            if self.data_len():
+                self.putx(self.bytepos[3][0], self.bytepos[3][1],
+                          [2, ['LEN:%02x' % (self.head[3]), 'LEN']])
+
+            # Decode data payload
+            self.decode_data_msg()
 
         # CRC check 
         self.crc = self.datapkt[self.plen-1]
@@ -498,16 +570,28 @@ class Decoder(srd.Decoder):
 
     def decode(self, ss, es, data):
         ptype, rxtx, pdata = data
-        self.ss_block, self.es_block = ss, es
 
         # just keep DATA
         if ptype != 'DATA':
             return
 
-        # '0xAA' is the SOP of a ufcs package
-        if pdata[0] == 0xaa:
+        # '0xAA' is the SOP of a ufcs packet. It can also be a data byte or the
+        # CRC, so within a packet it is the SOP only after a pause of more than
+        # a byte: the packet before was cut short then.
+        sop = pdata[0] == 0xaa
+        if self.in_packet and ss - self.es_block <= es - ss:
+            sop = False
+        self.ss_block, self.es_block = ss, es
+
+        if sop:
             self.putx(ss, es, [3, ['SOP:0xaa', 'SOP']])
             self.reset()
+            self.es_block = es
+            self.in_packet = True
+            return
+
+        # bytes of a packet whose SOP was not seen
+        if not self.in_packet:
             return
 
         # append data to packet
@@ -515,16 +599,21 @@ class Decoder(srd.Decoder):
         # append byte pos (start byte, end byte )
         self.bytepos.append((ss, es))
         			
-    	# ctrl_msg or data_msg?
+    	# ctrl_msg, data_msg or vendor_msg?
         if self.dataidx == 3 :
-            if (self.datapkt[1] & 1) == 1:
+            if (self.datapkt[1] & 7) == 2:
+                pass # the length is the next byte
+            elif (self.datapkt[1] & 1) == 1:
                 self.plen = self.datapkt[3] + 5
             else:
                 self.plen = 4
+        elif self.dataidx == 4 and self.plen == 0:
+            self.plen = self.datapkt[4] + 6
 
         self.dataidx += 1
 
         # packet is full
         if self.dataidx == self.plen:
+            self.in_packet = False
             self.decode_pkt()
 

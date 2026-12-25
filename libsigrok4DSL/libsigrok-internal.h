@@ -64,7 +64,7 @@ enum device_transaction_types
 };
 
 /** global variable */
-extern char DS_RES_PATH[500];
+extern char DS_RES_PATH[DS_MAX_PATH_SIZE];
 extern struct ds_trigger *trigger;
 
 typedef void (*hotplug_event_callback)(struct libusb_context *ctx, struct libusb_device *dev, int event);
@@ -209,7 +209,7 @@ struct sr_usb_dev_inst {
 	uint8_t bus;
 	uint8_t address;
 	struct libusb_device_handle *devhdl;
-	struct libusb_device *usb_dev;
+	struct libusb_device *usb_dev; /* With a reference of its own. */
 };
 
 #define SERIAL_PARITY_NONE 0
@@ -252,6 +252,8 @@ struct ds_trigger {
 /*--- device.c --------------------------------------------------------------*/
 
 SR_PRIV struct sr_channel *sr_channel_new(uint16_t index, int type, gboolean enabled, const char *name);
+
+SR_PRIV void sr_channel_map_unit_set(struct sr_channel *probe, const char *unit);
 
 SR_PRIV void sr_dev_probes_free(struct sr_dev_inst *sdi);
 
@@ -402,10 +404,34 @@ SR_PRIV int sr_session_destroy(void);
 SR_PRIV int sr_new_virtual_device(const char *filename, struct sr_dev_inst **out_di);
 
 /**
+ * Read the header of a session file, or of a demo pattern file.
+ * Returns NULL if there is none, or if it is damaged.
+ */
+SR_PRIV GKeyFile *sr_read_header(const char *path);
+
+/**
  * Get the samplerate from the header of a session file, or of a demo pattern file.
  * It is an error if there is none, if it can't be read, or if it is zero.
  */
 SR_PRIV int sr_read_header_samplerate(GKeyFile *kf, const char *filename, uint64_t *samplerate);
+
+/**
+ * The most samples of a channel that a session file or a demo pattern file may have: 16 times
+ * what DSView records. A header with more is damaged.
+ */
+#define SR_MAX_FILE_SAMPLES (1ULL << 38)
+
+/**
+ * Get the number of samples from the header of a session file, or of a demo pattern file.
+ * It is an error if there is none, if it is zero, or if it is above SR_MAX_FILE_SAMPLES.
+ */
+SR_PRIV int sr_read_header_samplecount(GKeyFile *kf, const char *filename, uint64_t *samplecount);
+
+/**
+ * Read the current inner file of a zip archive (an unzFile) from its start to its end.
+ * It is an error if it is damaged, or if it doesn't have this length.
+ */
+SR_PRIV int sr_read_inner_file(void *archive, void *buf, uint64_t len);
 
 
 /*--- lib_main.c -------------------------------------------------*/
@@ -413,6 +439,11 @@ SR_PRIV int sr_read_header_samplerate(GKeyFile *kf, const char *filename, uint64
  * Check whether the USB device is in the device list.
  */
 SR_PRIV int sr_usb_device_is_exists(libusb_device *usb_dev);
+
+/**
+ * A device is about to leave the USB bus and come back, because it got its firmware.
+ */
+SR_PRIV void sr_usb_device_renumerates(libusb_device *usb_dev);
 
 SR_PRIV void ds_set_last_error(int error);
 
@@ -452,6 +483,7 @@ SR_PRIV void sr_config_free(struct sr_config *src);
 SR_PRIV int ds_scan_all_device_list(libusb_context *usb_ctx, struct libusb_device **list_buf, int size, int *count);
 
 /*--- dsl.c ------------------------------------------------------------*/
+SR_PRIV gboolean dsl_check_conf_profile(libusb_device *dev);
 SR_PRIV int sr_option_value_to_code(int config_id, const char *value, const struct lang_text_map_item *array, int num);
 
 /*--- dslogic.c ------------------------------------------------------------*/

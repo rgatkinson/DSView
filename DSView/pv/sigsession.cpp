@@ -44,10 +44,12 @@
 #include "view/mathtrace.h"
 
 #include <assert.h>
+#include <algorithm>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <map>
 #include <QString>
+#include <QFile>
 
 #include "data/decode/decoderstatus.h"
 #include "dsvdef.h"
@@ -105,6 +107,9 @@ namespace pv
         _dso_status_valid = false;
         _is_task_end = false;
         _capture_work_time = 0;
+        _is_decode_live = false;
+        _is_lib_failed = false;
+        _is_device_too_slow = false;
 
         _data_list.push_back(new SessionData());
         _data_list.push_back(new SessionData());
@@ -118,11 +123,13 @@ namespace pv
         _lissajous_trace = NULL;
         _math_trace = NULL;
         _is_decoding = false;
+        _decoding_trace = NULL;
         _bClose = false;
         _callback = NULL;
         _work_time_id = 0;
         _capture_times = 0;
         _confirm_store_time_id = 0;
+        _saved_time_id = 0;
         _repeat_wait_prog_step = 10;
 
         _device_agent.set_callback(this);
@@ -164,6 +171,7 @@ namespace pv
         if (ds_lib_init() != SR_OK)
         {
             dsv_err("DSView run ERROR: collect lib init failed.");
+            _is_lib_failed = true;
             return false;
         }
 
@@ -184,7 +192,7 @@ namespace pv
         if (_is_working){
             dsv_info("SigSession::set_default_device()，The current device is working, now to stop it.");
             dsv_info("SigSession::set_default_device(), stop capture");
-            stop_capture();
+            stop_capture(true);
         }
 
         struct ds_device_base_info *array = NULL;
@@ -240,6 +248,7 @@ namespace pv
         if (_device_agent.is_file()){
             std::string dev_name = pv::path::ToUnicodePath(_device_agent.name());
             dsv_info("Switch to file \"%s\" done.", dev_name.c_str());
+            _file_paths[_device_agent.handle()] = _device_agent.path();
         }
         else
             dsv_info("Switch to device \"%s\" done.", _device_agent.name().toUtf8().data());
@@ -263,6 +272,8 @@ namespace pv
 
         switch (lastError)
         {
+            case SR_OK:
+                break;
             case SR_ERR_DEVICE_FIRMWARE_VERSION_LOW:{
                 QString strMsg = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_TO_RECONNECT_FOR_FIRMWARE), 
                         "Please reconnect the device!");
@@ -302,10 +313,37 @@ namespace pv
                 ret = false;
                 break;
             }
+            case SR_ERR_DEVICE_NO_PERMISSION:
+            {
+                QString strMsg = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_DEVICE_NO_PERMISSION),
+                    "You have no permission to open the device!\nCopy DreamSourceLab.rules to /etc/udev/rules.d, or run \"make install\". Then replug the device.");
+                _callback->delay_prop_msg(strMsg);
+                ret = false;
+                break;
+            }
             case SR_ERR_SAMPLERATE:
             {
                 QString strMsg = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_FILE_SAMPLERATE_ERROR), 
                     "The sample rate in the file is not valid!");
+                _callback->delay_prop_msg(strMsg);
+                ret = false;
+                break;
+            }
+            default:
+            {
+                QString strMsg = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_HARDWARE_ERROR), "Hardware Operation Failed");
+                auto it = _file_paths.find(dev_handle);
+
+                if (it != _file_paths.end()){
+                    strMsg = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_FAIL_TO_LOAD), "Failed to load");
+                    strMsg += " " + (*it).second + "\n";
+
+                    if (QFile::exists((*it).second))
+                        strMsg += L_S(STR_PAGE_MSG, S_ID(IDS_MSG_OPEN_FILE_ERROR), "Open file error!");
+                    else
+                        strMsg += L_S(STR_PAGE_MSG, S_ID(IDS_MSG_FILE_NOT_EXIST), "File does not exist!");
+                }
+
                 _callback->delay_prop_msg(strMsg);
                 ret = false;
                 break;
@@ -331,24 +369,38 @@ namespace pv
             return false;
         }
 
-        return set_default_device();
+        if (set_default_device() == false)
+        {
+            _callback->delay_prop_msg(""); // The caller shows a message of its own.
+            return false;
+        }
+        return true;
     }
 
     void SigSession::close_file(ds_device_handle dev_handle)
     {
         assert(dev_handle);
 
-        if (dev_handle == _device_agent.handle() && _is_working)
-        {
-            dsv_err("The virtual device is running, can't remove it.");
-            return;
-        }
         bool isCurrent = dev_handle == _device_agent.handle();
+
+        if (isCurrent)
+        {
+            if (_is_working)
+            {
+                dsv_info("SigSession::close_file(), stop capture");
+                stop_capture(true);
+            }
+
+            // They use the channels, which are freed with the device.
+            clear_all_decoder();
+            clear_signals();
+        }
 
         if (ds_remove_device(dev_handle) != SR_OK)
         {
             dsv_err("Remove virtual deivice error!");
         }
+        _file_paths.erase(dev_handle);
 
         if (isCurrent)
             set_default_device();
@@ -571,15 +623,18 @@ namespace pv
 
         set_session_time(QDateTime::currentDateTime());
 
+        if (_device_agent.is_file())
+        {
+            // The time of the capture, in ms. Files without one have 0, or the first hours of
+            // 1970 or the last of 1969: 0 in the time zone of the computer that wrote them.
+            int64_t trig_time = 0;
+            if (_device_agent.get_config_int64(SR_CONF_TRIGGER_TIME, trig_time) && trig_time > 24 * 3600 * 1000)
+                set_session_time(QDateTime::fromMSecsSinceEpoch(trig_time));
+        }
+
         int mode = _device_agent.get_work_mode();
         if (mode == LOGIC)
         {
-            if (is_repeat_mode()
-                    && _device_agent.is_hardware() 
-                    && _device_agent.is_stream_mode()){
-                set_repeat_intvl(0.1);
-            }
-
             if (_device_agent.is_hardware()){
                 _is_stream_mode = _device_agent.is_stream_mode();
             }
@@ -626,7 +681,6 @@ namespace pv
         if (exec_capture())
         {   
             _work_time_id++;
-            _is_working = true;
             _callback->trigger_message(DSV_MSG_START_COLLECT_WORK);           
 
             // Start a timer, for able to refresh the view per (1000 / 30)ms.
@@ -709,6 +763,8 @@ namespace pv
             clear_decode_result(); 
         }
 
+        _is_decode_live = bAddDecoder && !_decode_traces.empty();
+
         // Set the buffer to store the captured data
         if (bSwapBuffer){
             int buf_index = 0;
@@ -731,8 +787,12 @@ namespace pv
 
         _is_task_end = false;
 
+        // The capture can be over, and this reset, before start() returns.
+        _is_working = true;
+
         if (_device_agent.start() == false){
             dsv_err("Start collect error!");
+            on_capture_failed();
             return false;
         }
 
@@ -750,15 +810,41 @@ namespace pv
         return true;
     }
 
-    bool SigSession::stop_capture()
+    // The capture could not start. The collect thread calls this too.
+    void SigSession::on_capture_failed()
+    {
+        _is_working = false;
+        _is_instant = false;
+        _callback->trigger_message(DSV_MSG_END_COLLECT_WORK);
+
+        if (_device_agent.is_hardware())
+            _error = Hw_err;
+        else if (_device_agent.path() != "")
+            _error = File_err;
+        else
+            _error = Malloc_err; // Nothing else can fail in the demo device's own patterns.
+
+        _callback->session_error();
+    }
+
+    bool SigSession::stop_capture(bool bForce)
     {
         _is_action = true;
-        int ret = action_stop_capture();
+        int ret = action_stop_capture(bForce);
         _is_action = false;
         return ret;
     }
 
-    bool SigSession::action_stop_capture()
+    void SigSession::stop_capture_timers()
+    {
+        _feed_timer.Stop();
+        _repeat_timer.Stop();
+        _repeat_wait_prog_timer.Stop();
+        _refresh_rt_timer.Stop();
+        _trig_check_timer.Stop();
+    }
+
+    bool SigSession::action_stop_capture(bool bForce)
     { 
         if (!_is_working)
             return false;
@@ -768,15 +854,13 @@ namespace pv
         if (_bClose)
         {
             _is_working = false;
-            _repeat_timer.Stop();
-            _repeat_wait_prog_timer.Stop();
-            _refresh_rt_timer.Stop();
+            stop_capture_timers();
             exit_capture();
             return true;
         }
 
         bool wait_upload = false;
-        if (is_single_mode() && _device_agent.get_work_mode() == LOGIC)
+        if (!bForce && is_single_mode() && _device_agent.get_work_mode() == LOGIC)
         { 
            _device_agent.get_config_bool(SR_CONF_WAIT_UPLOAD, wait_upload);
         }
@@ -784,9 +868,7 @@ namespace pv
         if (!wait_upload)
         {
             _is_working = false;
-            _repeat_timer.Stop();
-            _repeat_wait_prog_timer.Stop();
-            _refresh_rt_timer.Stop();
+            stop_capture_timers();
 
             if (_repeat_hold_prg != 0 && is_repeat_mode()){
                 _repeat_hold_prg = 0;
@@ -815,8 +897,6 @@ namespace pv
     void SigSession::exit_capture()
     {
         _is_instant = false;
-
-        _feed_timer.Stop();
 
         if (_device_agent.is_collecting())
             _device_agent.stop();
@@ -862,6 +942,18 @@ namespace pv
         return _signals;
     } 
 
+    data::LogicSnapshot* SigSession::get_logic_channel_data(int index)
+    {
+        std::lock_guard<std::mutex> lock(_signals_mutex);
+
+        for (auto s : _signals)
+        {
+            if (s->get_index() == index && s->signal_type() == SR_CHANNEL_LOGIC)
+                return ((view::LogicSignal*)s)->data();
+        }
+        return NULL;
+    }
+
     void SigSession::check_update()
     {
         ds_lock_guard lock(_data_mutex);
@@ -878,11 +970,8 @@ namespace pv
             _noData_cnt = 0;
             data_auto_unlock();
         }
-        else
-        {
-            if (++_noData_cnt >= (WaitShowTime / FeedInterval))
-                nodata_timeout();
-        }
+        // If there is no new data, feed_timeout() deals with it. This function is called when
+        // the view is painted, so it must not ask for the next painting.
     }
 
     void SigSession::init_signals()
@@ -999,10 +1088,13 @@ namespace pv
         view::Signal *signal = NULL;
         int logic_chan_num = 0;
         int dso_chan_num = 0; 
-        int start_view_dex = -1;
 
-        set_cur_snap_samplerate(_device_agent.get_sample_rate());
-        set_cur_samplelimits(_device_agent.get_sample_limit());
+        // Captured data keep the rate and the length that they were captured with.
+        if (have_view_data() == false)
+        {
+            set_cur_snap_samplerate(_device_agent.get_sample_rate());
+            set_cur_samplelimits(_device_agent.get_sample_limit());
+        }
 
         int mode = _device_agent.get_work_mode();
 
@@ -1037,8 +1129,7 @@ namespace pv
                             if ((*i)->signal_type() == SR_CHANNEL_LOGIC){
                                 view::LogicSignal *logicSig = (view::LogicSignal*)(*i);
                                 signal = new view::LogicSignal(logicSig, _view_data->get_logic(), probe);
-                                if (logicSig->get_view_index() < start_view_dex || start_view_dex == -1)
-                                    start_view_dex = logicSig->get_view_index();
+                                signal->set_view_index(logicSig->get_view_index());
                             }
                                
                             break;
@@ -1084,25 +1175,22 @@ namespace pv
 
         if (!sigs.empty())
         { 
-            std::vector<int> view_indexs;
-            for(auto s : _signals){
-                view_indexs.push_back(s->get_view_index());
-            }
-
             dsv_info("SigSession::reload(), clear signals");
-            clear_signals();
-            std::vector<view::Signal *>().swap(_signals);
-            _signals = sigs;
-            make_channels_view_index(start_view_dex);
-
-            if (mode == LOGIC){
-                for (unsigned int i=0; i<view_indexs.size() && i<_signals.size(); i++){
-                    _signals[i]->set_view_index(view_indexs[i]);
-                }
+            {
+                std::lock_guard<std::mutex> lock(_signals_mutex);
+                clear_signals();
+                std::vector<view::Signal *>().swap(_signals);
+                _signals = sigs;
             }
+
+            if (mode == LOGIC)
+                place_new_channels();
+            else
+                make_channels_view_index();
         }
         else if (mode == LOGIC || mode == ANALOG){
             dsv_info("ERROR: Unable to create any channel.");
+            std::lock_guard<std::mutex> lock(_signals_mutex);
             _signals.clear();
         }
 
@@ -1114,11 +1202,11 @@ namespace pv
         ds_lock_guard lock(_data_mutex);
 
         data_lock();
-        _view_data->get_logic()->init();
 
         clear_all_decode_task2();
         clear_decode_result();
 
+        _view_data->get_logic()->init();
         _view_data->get_dso()->init();
        
         for (auto m : _spectrum_traces)
@@ -1233,7 +1321,7 @@ namespace pv
         {
             _capture_data->get_logic()->set_loop(is_loop_mode());
 
-            bool bNotFree = _is_decoding && _view_data == _capture_data;
+            bool bNotFree = _is_decode_live && _view_data == _capture_data;
 
             _capture_data->get_logic()->first_payload(o, 
                             _device_agent.get_sample_limit(),
@@ -1287,7 +1375,8 @@ namespace pv
         {
             _is_triged = true;
             _trig_time = QDateTime::currentDateTime();
-            set_session_time(_trig_time);
+            if (_device_agent.is_file() == false)
+                set_session_time(_trig_time);
         }
 
         if (_capture_data->get_dso()->last_ended())
@@ -1326,6 +1415,7 @@ namespace pv
         {
             // update current sample rate
             set_cur_snap_samplerate(_device_agent.get_sample_rate());
+            _capture_data->get_dso()->set_capture_vdiv(_device_agent.get_channels());
         }
 
         if (_capture_data->get_dso()->memory_failed())
@@ -1345,7 +1435,7 @@ namespace pv
         // calculate related math results
         if (_math_trace && _math_trace->enabled())
         {
-            _math_trace->get_math_stack()->realloc(_device_agent.get_sample_limit());
+            _math_trace->get_math_stack()->realloc(_capture_data->get_dso()->get_total_sample_count());
             _math_trace->get_math_stack()->calc_math(_math_trace->get_vDialfactor());
         }
 
@@ -1382,6 +1472,7 @@ namespace pv
 
             // first payload
             _capture_data->get_analog()->first_payload(o, _device_agent.get_sample_limit(), _device_agent.get_channels());
+            _capture_data->get_analog()->set_capture_vdiv(_device_agent.get_channels());
         }
         else
         {
@@ -1472,7 +1563,7 @@ namespace pv
             _capture_data->get_analog()->capture_ended();
             _is_task_end = true;
 
-            if (packet->status != SR_PKT_OK)
+            if (packet->status != SR_PKT_OK && packet->status != SR_PKT_INCOMPLETE)
             {
                 _error = Pkt_data_err;
                 _callback->session_error();
@@ -1505,6 +1596,13 @@ namespace pv
 
                     _callback->frame_ended();
                 }                     
+
+                // What came before the error is shown like any other capture.
+                if (packet->status == SR_PKT_INCOMPLETE && _error == No_err)
+                {
+                    _error = Data_incomplete;
+                    _callback->session_error();
+                }
             }
 
             break;
@@ -1690,16 +1788,24 @@ namespace pv
         auto trace = (*it);
         _decode_traces.erase(it);
 
-        bool isRunning = trace->decoder()->IsRunning();
+        bool isRunning = false;
 
-        remove_decode_task(trace);
-
-        if (isRunning)
+        if (true)
         {
-            // destroy it in thread
-            trace->_delete_flag = true;
+            std::lock_guard<std::mutex> lock(_decode_task_mutex);
+
+            _decode_tasks.erase(std::remove(_decode_tasks.begin(), _decode_tasks.end(), trace), _decode_tasks.end());
+
+            isRunning = (trace == _decoding_trace);
+            if (isRunning)
+            {
+                // destroy it in thread
+                trace->_delete_flag = true;
+                trace->decoder()->stop_decode_work();
+            }
         }
-        else
+
+        if (!isRunning)
         {
             delete trace;
             signals_changed();
@@ -1724,11 +1830,10 @@ namespace pv
             return;
         }
 
+        // During a capture, the new options wait for its end, see restart_changed_decoders().
         if (have_view_data() && !is_working())
         {
-            remove_decode_task(trace); // remove old task
-            trace->decoder()->clear();
-            add_decode_task(trace);
+            restart_decode_task(trace);
             data_updated();
         }
     }
@@ -1805,7 +1910,8 @@ namespace pv
             int rt = _view_data->get_dso()->samplerate();
             if (rt > 0){
                 _math_trace->get_math_stack()->set_samplerate(rt);
-                _math_trace->get_math_stack()->realloc(_device_agent.get_sample_limit());
+                // The limit of the device can be another one since the capture.
+                _math_trace->get_math_stack()->realloc(_view_data->get_dso()->get_total_sample_count());
                 _math_trace->get_math_stack()->calc_math(_math_trace->get_vDialfactor());
             }           
         }
@@ -1821,8 +1927,7 @@ namespace pv
     void SigSession::nodata_timeout()
     {
         int flag;
-        _device_agent.get_config_byte(SR_CONF_TRIGGER_SOURCE, flag);
-        if (flag != DSO_TRIGGER_AUTO)
+        if (_device_agent.get_config_byte(SR_CONF_TRIGGER_SOURCE, flag) && flag != DSO_TRIGGER_AUTO)
         {
             _callback->show_wait_trigger();
         }
@@ -1877,8 +1982,19 @@ namespace pv
         }
     }
 
+    // The main window is there now, and can show what went wrong before.
     void SigSession::Open()
     {
+        if (_is_lib_failed)
+        {
+            QString strMsg(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_USB_INIT_ERROR),
+                    "USB initialization failed, no device can be used! Files and the demo device still work."));
+            _callback->delay_prop_msg(strMsg);
+        }
+        else if (_is_device_too_slow)
+        {
+            _callback->trigger_message(DS_EV_DEVICE_SPEED_NOT_MATCH);
+        }
     }
 
     void SigSession::Close()
@@ -1908,50 +2024,65 @@ namespace pv
             if (_decode_thread.joinable())
                 _decode_thread.join();
 
-            _decode_thread = std::thread(&SigSession::decode_task_proc, this);
             _is_decoding = true;
+            _decode_thread = std::thread(&SigSession::decode_task_proc, this);
         }
     }
 
-    void SigSession::remove_decode_task(view::DecodeTrace *trace)
+    // Decode from the beginning, with the options that are set now.
+    void SigSession::restart_decode_task(view::DecodeTrace *trace)
     {
-        std::lock_guard<std::mutex> lock(_decode_task_mutex);
-
-        for (auto it = _decode_tasks.begin(); it != _decode_tasks.end(); it++)
+        if (true)
         {
-            if ((*it) == trace)
-            {
-                (*it)->decoder()->stop_decode_work();
-                _decode_tasks.erase(it);
-                dsv_info("remove a waiting decode task");
-                return;
-            }
+            std::unique_lock<std::mutex> lock(_decode_task_mutex);
+
+            _decode_tasks.erase(std::remove(_decode_tasks.begin(), _decode_tasks.end(), trace), _decode_tasks.end());
+
+            if (trace == _decoding_trace)
+                trace->decoder()->stop_decode_work();
+
+            // The decode thread uses the results until it leaves the trace.
+            while (trace == _decoding_trace)
+                _decode_task_cond.wait(lock);
         }
 
-        // the task maybe is running
-        trace->decoder()->stop_decode_work();
+        trace->decoder()->clear();
+        // The task that was stopped has reset this, and without it nothing is decoded.
+        trace->decoder()->set_options_changed(true);
+        add_decode_task(trace);
+    }
+
+    // During a capture, rst_decoder() only stores new options.
+    void SigSession::restart_changed_decoders()
+    {
+        if (have_view_data() == false)
+            return;
+
+        for (auto de : _decode_traces)
+        {
+            // One that waits in the queue will begin with the new options.
+            if (de->decoder()->options_changed() && !is_waiting_decode_task(de))
+                restart_decode_task(de);
+        }
+    }
+
+    bool SigSession::is_waiting_decode_task(view::DecodeTrace *trace)
+    {
+        std::lock_guard<std::mutex> lock(_decode_task_mutex);
+        return std::find(_decode_tasks.begin(), _decode_tasks.end(), trace) != _decode_tasks.end();
     }
 
     void SigSession::clear_all_decoder(bool bUpdateView)
     {
+        // Even if the list is empty, the decode thread can still work on a removed decoder.
+        clear_all_decode_task2();
+
         if (_decode_traces.empty())
             return;
 
-        // create the wait task deque
-        int dex = -1;
-        clear_all_decode_task(dex);
-
-        view::DecodeTrace *runningTrace = NULL;
-        if (dex != -1)
-        {
-            runningTrace = _decode_traces[dex];
-            runningTrace->_delete_flag = true; // destroy it in thread
-        }
-
         for (auto trace : _decode_traces)
         {
-            if (trace != runningTrace)
-                delete trace;
+            delete trace;
         }
         _decode_traces.clear();
 
@@ -1959,31 +2090,19 @@ namespace pv
             signals_changed();
     }
 
-    void SigSession::clear_all_decode_task(int &runningDex)
+    // The captured data may only be freed, and the decoders deleted, after this.
+    void SigSession::clear_all_decode_task2()
     {
         if (true)
         {
             std::lock_guard<std::mutex> lock(_decode_task_mutex);
 
             // remove wait task
-            for (auto trace : _decode_tasks)
-            {
-                trace->decoder()->stop_decode_work(); // set decode proc stop flag
-            }
             _decode_tasks.clear();
-        }
 
-        // make sure the running task can stop
-        runningDex = -1;
-        int dex = 0;
-        for (auto trace : _decode_traces)
-        {
-            if (trace->decoder()->IsRunning())
-            {
-                trace->decoder()->stop_decode_work();
-                runningDex = dex;
-            }
-            dex++;
+            // make sure the running task can stop
+            if (_decoding_trace != NULL)
+                _decoding_trace->decoder()->stop_decode_work();
         }
 
         // Wait the thread end.
@@ -1998,6 +2117,7 @@ namespace pv
             return _decode_traces[index];
         }
         assert(false);
+        return NULL;
     }
 
     view::DecodeTrace *SigSession::get_top_decode_task()
@@ -2009,10 +2129,28 @@ namespace pv
         {
             auto p = (*it);
             _decode_tasks.erase(it);
+
+            // From here on, a call of stop_decode_work() stops this task.
+            _decoding_trace = p;
+            p->decoder()->prepare_decode_work();
             return p;
         }
 
+        // Together with the look into the queue: a task that comes now needs a new thread.
+        _is_decoding = false;
         return NULL;
+    }
+
+    // Returns true if the decoder was removed meanwhile, so the decode thread has to destroy it.
+    bool SigSession::end_decode_task(view::DecodeTrace *trace)
+    {
+        std::lock_guard<std::mutex> lock(_decode_task_mutex);
+
+        assert(trace == _decoding_trace);
+        _decoding_trace = NULL;
+        _decode_task_cond.notify_all();
+
+        return trace->_delete_flag;
     }
 
     // the decode task thread proc
@@ -2023,12 +2161,9 @@ namespace pv
 
         while (task != NULL)
         {
-            if (!task->_delete_flag)
-            {
-                task->decoder()->begin_decode_work();
-            }
+            task->decoder()->begin_decode_work();
 
-            if (task->_delete_flag)
+            if (end_decode_task(task))
             {
                 dsv_info("destroy a decoder in task thread");
 
@@ -2046,7 +2181,6 @@ namespace pv
         _view_data->get_logic()->decode_end();
 
         dsv_info("------->decode thread end");
-        _is_decoding = false;        
     }
 
     Snapshot *SigSession::get_signal_snapshot()
@@ -2074,7 +2208,11 @@ namespace pv
     {
         if (_callback == NULL)
         {
-            dsv_detail("The callback is null, so the device event was ignored.");
+            // The first scan for devices comes before the main window.
+            if (event == DS_EV_DEVICE_SPEED_NOT_MATCH)
+                _is_device_too_slow = true;
+            else
+                dsv_detail("The callback is null, so the device event was ignored.");
             return;
         }
 
@@ -2121,6 +2259,10 @@ namespace pv
             {
                 _callback->trigger_message(DSV_MSG_TRIG_NEXT_COLLECT);
             }
+            else if (_is_working && event == DS_EV_COLLECT_TASK_END_BY_ERROR)
+            {
+                on_capture_failed();
+            }
             else
             {
                 _is_working = false;
@@ -2135,15 +2277,8 @@ namespace pv
         break;
 
         case DS_EV_CURRENT_DEVICE_DETACH:
-        {
-            if (_is_working){
-                dsv_info("SigSession::on_device_lib_event,DS_EV_CURRENT_DEVICE_DETACH, stop capture");
-                stop_capture();
-            }
-
             _callback->trigger_message(DSV_MSG_CURRENT_DEVICE_DETACHED);
-        }            
-        break;
+            break;
 
         case DS_EV_INACTIVE_DEVICE_DETACH:
             _callback->trigger_message(DSV_MSG_DEVICE_LIST_UPDATED); // Update list only.
@@ -2195,8 +2330,15 @@ namespace pv
         if (_is_working)
         {
             _callback->repeat_hold(_repeat_hold_prg);
-            exec_capture();
+            repeat_capture();
         }
+    }
+
+    void SigSession::repeat_capture()
+    {
+        // Nothing would start the one after it.
+        if (exec_capture() == false)
+            stop_capture();
     }
 
     void SigSession::repeat_wait_prog_timeout()
@@ -2222,21 +2364,24 @@ namespace pv
             {
                 if (_is_working && is_repeat_mode())
                 {
-                    if (_repeat_intvl > 0)
+                    // In stream mode, the next capture follows at once.
+                    const double repeat_intvl = _is_stream_mode ? 0.1 : _repeat_intvl;
+
+                    if (repeat_intvl > 0)
                     {
                         _repeat_hold_prg = 100;
-                        _repeat_timer.Start(_repeat_intvl * 1000);
-                        int intvl = _repeat_intvl * 1000 / 20;
+                        _repeat_timer.Start(repeat_intvl * 1000);
+                        int intvl = repeat_intvl * 1000 / 20;
 
                         if (intvl >= 100){
                             _repeat_wait_prog_step = 5;
                         }
-                        else if (_repeat_intvl >= 1){
-                            intvl = _repeat_intvl * 1000 / 10;
+                        else if (repeat_intvl >= 1){
+                            intvl = repeat_intvl * 1000 / 10;
                             _repeat_wait_prog_step = 10;
                         }
                         else{
-                            intvl = _repeat_intvl * 1000 / 5;
+                            intvl = repeat_intvl * 1000 / 5;
                             _repeat_wait_prog_step = 20;
                         }
 
@@ -2245,7 +2390,7 @@ namespace pv
                     else
                     {
                         _repeat_hold_prg = 0;
-                        exec_capture();
+                        repeat_capture();
                     }
                 }
             }
@@ -2305,11 +2450,15 @@ namespace pv
                         
                         _view_data = _capture_data; 
                         attach_data_to_signal(_view_data); 
-                        set_session_time(_trig_time);
 
                         _callback->receive_trigger(_view_data->_trig_pos); //Update trig position.
 
                         _callback->trigger_message(DSV_MSG_DATA_POOL_CHANGED);
+                    }
+
+                    // The loop mode has set the time when its oldest data was captured.
+                    if (_is_triged && _view_data == _capture_data && !is_loop_mode() && !_device_agent.is_file()){
+                        set_session_time(_trig_time);
                     }
 
                     for (auto de : _decode_traces)
@@ -2322,12 +2471,49 @@ namespace pv
                         }
                     }
 
+                    if (!bAddDecoder){
+                        restart_changed_decoders();
+                    }
+
                     _callback->frame_ended();
                 }
             }
             break;
 
-        case DSV_MSG_COLLECT_END:   
+        case DSV_MSG_COLLECT_END:
+            // What came after the last painting: check_update() does nothing any more then. A
+            // short capture can be over before the view was painted at all.
+            if (_data_updated && _device_agent.get_work_mode() != LOGIC)
+            {
+                _data_updated = false;
+                data_updated();
+            }
+            break;
+
+        case DSV_MSG_END_COLLECT_WORK:
+            // Another capture may have been started since.
+            if (_is_working == false)
+            {
+                stop_capture_timers();
+                data_unlock();
+
+                // The capture could not start, so the decoders would wait for its data for ever.
+                if (_is_decode_live && _is_task_end == false)
+                    clear_all_decode_task2();
+
+                // If the user stopped in the pause between two captures, there was no
+                // DSV_MSG_REV_END_PACKET that did this.
+                if (_device_agent.get_work_mode() == LOGIC)
+                    restart_changed_decoders();
+            }
+            break;
+
+        case DSV_MSG_CURRENT_DEVICE_DETACHED:
+            if (_is_working)
+            {
+                dsv_info("SigSession::OnMessage(), DSV_MSG_CURRENT_DEVICE_DETACHED, stop capture");
+                stop_capture(true);
+            }
             break;
 
         case DS_EV_DEVICE_SPEED_NOT_MATCH:
@@ -2491,8 +2677,21 @@ namespace pv
         set_cur_samplelimits(_device_agent.get_sample_limit());
     }
 
+    // Call it when decoders were loaded from a file, with all their options.
+    void SigSession::decode_captured_data()
+    {
+        if (_device_agent.get_work_mode() != LOGIC || is_working() || have_view_data() == false)
+            return;
+
+        for (auto de : _decode_traces){
+            de->frame_ended();
+            restart_decode_task(de);
+        }
+    }
+
     void SigSession::clear_view_data()
     {
+        clear_all_decode_task2();
         _view_data->clear();
         data_updated();
     }
@@ -2532,15 +2731,49 @@ namespace pv
         return NULL;
     }
 
-    void SigSession::make_channels_view_index(int start_dex)
+    void SigSession::make_channels_view_index()
     {
         int index = 0;
 
-        if (start_dex != -1)
-            index  = start_dex;
-
         for(auto t : _signals){
             t->set_view_index(index++);
+        }
+    }
+
+    // A channel without a place in the view goes behind the channel before it, and the first
+    // one in front of the next. The others, and the decoders, keep their order, which the user
+    // can change.
+    void SigSession::place_new_channels()
+    {
+        for (unsigned int i = 0; i < _signals.size(); i++)
+        {
+            if (_signals[i]->get_view_index() != -1)
+                continue;
+
+            int index = 0;
+
+            if (i > 0){
+                index = _signals[i-1]->get_view_index() + 1;
+            }
+            else{
+                for (auto s : _signals){
+                    if (s->get_view_index() != -1){
+                        index = s->get_view_index();
+                        break;
+                    }
+                }
+            }
+
+            for (auto s : _signals){
+                if (s->get_view_index() >= index)
+                    s->set_view_index(s->get_view_index() + 1);
+            }
+            for (auto d : _decode_traces){
+                if (d->get_view_index() >= index)
+                    d->set_view_index(d->get_view_index() + 1);
+            }
+
+            _signals[i]->set_view_index(index);
         }
     }
 
@@ -2618,12 +2851,18 @@ namespace pv
     {
         if (bEnterSleep){
             if (_is_working && _device_agent.is_hardware()){
-                stop_capture();
+                stop_capture(true);
             }
             ds_close_all_device();
         }
         else{
             ds_reload_device_list();
+
+            // Open the device again: a closed one refuses all settings.
+            if (_device_agent.is_hardware() && !_is_working){
+                if (ds_active_device(_device_agent.handle()) != SR_OK)
+                    dsv_err("Failed to open the device again.");
+            }
         }
     }
 

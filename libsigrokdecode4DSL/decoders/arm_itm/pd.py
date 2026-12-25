@@ -108,14 +108,14 @@ class Decoder(srd.Decoder):
 
         try:
             disasm = subprocess.check_output(opts)
-        except subprocess.CalledProcessError:
+        except (OSError, subprocess.CalledProcessError):
             return
 
         disasm = disasm.decode('utf-8', 'replace')
 
-        instpat = re.compile('\s*([0-9a-fA-F]+):\t+([0-9a-fA-F ]+)\t+([a-zA-Z][^;]+)\s*;?.*')
-        filepat = re.compile('[^\s]+[/\\\\]([a-zA-Z0-9._-]+:[0-9]+)(?:\s.*)?')
-        funcpat = re.compile('[0-9a-fA-F]+\s*<([^>]+)>:.*')
+        instpat = re.compile(r'\s*([0-9a-fA-F]+):\t+([0-9a-fA-F ]+)\t+([a-zA-Z][^;]+)\s*;?.*')
+        filepat = re.compile(r'[^\s]+[/\\]([a-zA-Z0-9._-]+:[0-9]+)(?:\s.*)?')
+        funcpat = re.compile(r'[0-9a-fA-F]+\s*<([^>]+)>:.*')
 
         prev_file = ''
         prev_func = ''
@@ -213,7 +213,7 @@ class Decoder(srd.Decoder):
             if buf[1] & 0x01:
                 text += ' CPI'
             return [3, [text]]
-        elif pid == 1:
+        elif pid == 1 and plen == 2:
             excnum = ((buf[2] & 1) << 8) | buf[1]
             event = (buf[2] >> 4)
             excstr = ARM_EXCEPTIONS.get(excnum, 'IRQ %d' % (excnum - 16))
@@ -226,7 +226,10 @@ class Decoder(srd.Decoder):
             elif event == 3:
                 self.mode_change(excstr)
                 return [5, ['Resume: ' + excstr, 'R ' + excstr]]
-        elif pid == 2:
+        elif pid == 2 and buf[1:] == [0]:
+            # Periodic PC sample while the processor was asleep.
+            return [6, ['PC: sleeping']]
+        elif pid == 2 and plen == 4:
             pc = buf[1] | (buf[2] << 8) | (buf[3] << 16) | (buf[4] << 24)
             self.location_change(pc)
             return [6, ['PC: 0x%08x' % pc]]
@@ -266,7 +269,7 @@ class Decoder(srd.Decoder):
             self.add_delayed_sw(pid, chr(buf[1]))
             return [] # Handled but no data to output.
 
-        self.push_delayed_sw()
+        self.push_delayed_sw(self.prevsample)
 
         if plen == 1:
             return [2, ['%d: 0x%02x' % (pid, buf[1])]]
@@ -316,7 +319,9 @@ class Decoder(srd.Decoder):
         else:
             self.swpackets[pid] = [self.startsample, self.prevsample, c]
 
-    def push_delayed_sw(self):
+    def push_delayed_sw(self, now=None):
+        '''Output the texts that have ended at sample number 'now', or all
+        texts if there is no more data.'''
         for pid, packet in self.swpackets.items():
             if packet is None:
                 continue
@@ -324,9 +329,15 @@ class Decoder(srd.Decoder):
             # Heuristic criterion: Text has ended if at least 16 byte
             # durations after previous received byte. Actual delay depends
             # on printf implementation on target.
-            if self.prevsample - prevtime > 16 * self.byte_len:
+            if now is None or now - prevtime > 16 * self.byte_len:
                 self.put(ss, prevtime, self.out_ann, [2, ['%d: "%s"' % (pid, text)]])
                 self.swpackets[pid] = None
+
+    def end(self):
+        self.push_delayed_sw()
+        # Show the last mode, up to the last byte.
+        self.startsample = self.prevsample
+        self.mode_change(None)
 
     def decode(self, ss, es, data):
         ptype, rxtx, pdata = data
@@ -341,7 +352,7 @@ class Decoder(srd.Decoder):
         # TPIU framing can introduce small pauses, but more than 1 frame
         # should reset packet.
         if ss - self.prevsample > 16 * self.byte_len:
-            self.push_delayed_sw()
+            self.push_delayed_sw(ss)
             self.buf = []
         self.prevsample = es
 

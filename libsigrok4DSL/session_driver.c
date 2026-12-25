@@ -77,18 +77,17 @@ static void get_file_short_name(const char *file, char *buf, int buflen)
     char *wr = buf;
     char c;
 
-    while (pos >= 0)
+    while (pos > 0)
     {
-        pos--;
-        c = *(file + pos);
+        c = *(file + pos - 1);
         if (c == '/' || c == '\\')
         {
-            pos++;
             break;
         }
+        pos--;
     }
 
-    while (pos < len && (wr - buf) <= buflen)
+    while (pos < len && (wr - buf) < buflen)
     {
         *wr = *(file + pos);
         wr++;
@@ -167,6 +166,7 @@ static const char *probeMapUnits[] = {
 };
 
 static void free_temp_buffer(struct session_vdev *vdev);
+static void free_packet_buffer(struct session_vdev *vdev);
 
 static int trans_data(const struct sr_dev_inst *sdi)
 {
@@ -234,6 +234,38 @@ static void send_error_packet(const struct sr_dev_inst *cb_sdi, struct session_v
     ds_data_forward(cb_sdi, packet);
     sr_session_source_remove(-1);
     close_archive(vdev);
+    // The next run must not start with the samples that are left in it.
+    free_packet_buffer(vdev);
+}
+
+/**
+ * Close the current inner file, after it was read to its end.
+ * It is an error if it is damaged, or if it ended too early.
+ */
+static int close_inner_file(unzFile archive)
+{
+    // This compares the checksums only if the file was read to its end.
+    int bEnd = (unzeof(archive) == 1);
+
+    if (unzCloseCurrentFile(archive) != UNZ_OK || !bEnd)
+        return SR_ERR;
+
+    return SR_OK;
+}
+
+SR_PRIV int sr_read_inner_file(void *archive, void *buf, uint64_t len)
+{
+    int ret;
+
+    if (unzOpenCurrentFile(archive) != UNZ_OK)
+        return SR_ERR;
+
+    ret = unzReadCurrentFile(archive, buf, len);
+
+    if (close_inner_file(archive) != SR_OK || ret < 0 || (uint64_t)ret != len)
+        return SR_ERR;
+
+    return SR_OK;
 }
 
 static int receive_data(int fd, int revents, const struct sr_dev_inst *sdi)
@@ -271,7 +303,7 @@ static int receive_data(int fd, int revents, const struct sr_dev_inst *sdi)
         if (vdev->version == 1)
         {
             ret = unzReadCurrentFile(vdev->archive, vdev->buf, CHUNKSIZE);
-            if (-1 == ret)
+            if (ret < 0)
             {
                 sr_err("%s: Read inner file error!", __func__);
                 send_error_packet(sdi, vdev, &packet);
@@ -289,15 +321,15 @@ static int receive_data(int fd, int revents, const struct sr_dev_inst *sdi)
 
             probe = (struct sr_channel *)pl->data;
 
+            char *type_name = (probe->type == SR_CHANNEL_LOGIC) ? "L" : (probe->type == SR_CHANNEL_DSO)  ? "O"
+                                                                    : (probe->type == SR_CHANNEL_ANALOG) ? "A"
+                                                                                                            : "U";
+
+            snprintf(file_name, sizeof(file_name)-1, "%s-%d/%d", type_name,
+                        sdi->mode == LOGIC ? probe->index : 0, vdev->cur_block);
+
             if (vdev->capfile == 0)
             {
-                char *type_name = (probe->type == SR_CHANNEL_LOGIC) ? "L" : (probe->type == SR_CHANNEL_DSO)  ? "O"
-                                                                        : (probe->type == SR_CHANNEL_ANALOG) ? "A"
-                                                                                                                : "U";
-
-                snprintf(file_name, sizeof(file_name)-1, "%s-%d/%d", type_name,
-                            sdi->mode == LOGIC ? probe->index : 0, vdev->cur_block);
-
                 if (unzLocateFile(vdev->archive, file_name, 0) != UNZ_OK)
                 {
                     sr_err("can't locate zip inner file:\"%s\"", file_name);
@@ -317,7 +349,7 @@ static int receive_data(int fd, int revents, const struct sr_dev_inst *sdi)
             {
                 ret = unzReadCurrentFile(vdev->archive, vdev->buf, CHUNKSIZE);
 
-                if (-1 == ret)
+                if (ret < 0)
                 {
                     sr_err("read zip inner file error:\"%s\"", file_name);
                     send_error_packet(sdi, vdev, &packet);
@@ -382,8 +414,13 @@ static int receive_data(int fd, int revents, const struct sr_dev_inst *sdi)
         else
         {
             /* done with this capture file */
-            unzCloseCurrentFile(vdev->archive);
             vdev->capfile = 0;
+            if (close_inner_file(vdev->archive) != SR_OK)
+            {
+                sr_err("%s: The inner file is damaged.", __func__);
+                send_error_packet(sdi, vdev, &packet);
+                return FALSE;
+            }
 
             if (vdev->version == 1)
             {
@@ -425,7 +462,6 @@ static int receive_data_logic_dso_v2(int fd, int revents, const struct sr_dev_in
     struct sr_datafeed_logic logic;
     struct sr_datafeed_dso dso;
 
-    int ret;
     char file_name[32]; 
     int ch_index, malloc_chan_index;
     struct session_packet_buffer *pack_buffer;
@@ -439,12 +475,13 @@ static int receive_data_logic_dso_v2(int fd, int revents, const struct sr_dev_in
     int byte_align;
     int channel_dex;
     const int file_max_channel_count = 128;
+    GSList *l;
+    struct sr_channel *probe;
 
     assert(sdi);
     assert(sdi->priv);
     (void)fd;
 
-    ret = 0;
     bToEnd = 0;
     packet.status = SR_PKT_OK;
     vdev = sdi->priv;
@@ -452,16 +489,20 @@ static int receive_data_logic_dso_v2(int fd, int revents, const struct sr_dev_in
     assert(vdev->unit_bits > 0); 
     assert(vdev->archive);
 
-    chan_num = vdev->num_probes;
+    // LogicSnapshot takes a packet for the samples of the enabled channels, DsoSnapshot for
+    // those of all channels in the file.
+    chan_num = sdi->mode == LOGIC ? vdev->enabled_probes : vdev->num_probes;
     byte_align = sdi->mode == LOGIC ? 8 : 1;
 
     if (chan_num < 1){
         sr_err("%s: channel count < 1.", __func__);
-        return SR_ERR_ARG;
+        send_error_packet(sdi, vdev, &packet);
+        return FALSE;
     }
     if (chan_num > SESSION_MAX_CHANNEL_COUNT){
         sr_err("%s: channel count is to big.", __func__);
-        return SR_ERR_ARG;
+        send_error_packet(sdi, vdev, &packet);
+        return FALSE;
     }
 
     // Make buffer
@@ -471,7 +512,8 @@ static int receive_data_logic_dso_v2(int fd, int revents, const struct sr_dev_in
         vdev->packet_buffer = g_try_malloc0(sizeof(struct session_packet_buffer));
         if (vdev->packet_buffer == NULL){
             sr_err("%s: vdev->packet_buffer malloc failed", __func__);
-            return SR_ERR_MALLOC;
+            send_error_packet(sdi, vdev, &packet);
+            return FALSE;
         }
         memset(vdev->packet_buffer, 0, sizeof(struct session_packet_buffer));
 
@@ -487,7 +529,8 @@ static int receive_data_logic_dso_v2(int fd, int revents, const struct sr_dev_in
         vdev->packet_buffer->post_buf = g_try_malloc0(vdev->packet_buffer->post_buf_len + 1);
         if (vdev->packet_buffer->post_buf == NULL){
             sr_err("%s: vdev->packet_buffer->post_buf malloc failed", __func__);
-            return SR_ERR_MALLOC;
+            send_error_packet(sdi, vdev, &packet);
+            return FALSE;
         }
 
         pack_buffer = vdev->packet_buffer;
@@ -501,24 +544,29 @@ static int receive_data_logic_dso_v2(int fd, int revents, const struct sr_dev_in
 
         //Make dir index map
         channel_dex = 0;
+        ch_index = 0;
 
-        for (ch_index = 0; ch_index < chan_num; ch_index++)
+        for (l = sdi->channels; l && ch_index < chan_num; l = l->next)
         {
-            while (1)
+            probe = l->data;
+
+            if (sdi->mode == LOGIC)
             {
-                if (sdi->mode == LOGIC)
-                    snprintf(file_name, sizeof(file_name)-1, "L-%d/0", channel_dex++);
-                else if (sdi->mode == DSO)
-                    snprintf(file_name, sizeof(file_name)-1, "O-%d/0", channel_dex++);
-                
-                if (unzLocateFile(vdev->archive, file_name, 0) == UNZ_OK){
-                    pack_buffer->channel_dir_map[ch_index] = channel_dex - 1;
-                    break;
-                }
-                else if (channel_dex > file_max_channel_count){
-                    break;
-                }                    
+                if (probe->enabled)
+                    pack_buffer->channel_dir_map[ch_index++] = probe->index;
+                continue;
             }
+
+            // The header of a scope file counts the channels from 0, but the names of the inner
+            // files have the numbers of the device. If there are too few, reading the last
+            // number that was tried will fail.
+            do {
+                snprintf(file_name, sizeof(file_name)-1, "O-%d/0", channel_dex++);
+            }
+            while (unzLocateFile(vdev->archive, file_name, 0) != UNZ_OK
+                    && channel_dex <= file_max_channel_count);
+
+            pack_buffer->channel_dir_map[ch_index++] = channel_dex - 1;
         }
     }
     pack_buffer = vdev->packet_buffer;
@@ -597,21 +645,12 @@ static int receive_data_logic_dso_v2(int fd, int revents, const struct sr_dev_in
                 }
 
                 // Read the data to buffer. 
-                if (unzOpenCurrentFile(vdev->archive) != UNZ_OK)
-                {
-                    sr_err("can't open zip inner file:\"%s\"", file_name);
-                    send_error_packet(sdi, vdev, &packet);
-                    return FALSE;
-                }
-
-                ret = unzReadCurrentFile(vdev->archive, pack_buffer->block_bufs[ch_index], pack_buffer->block_data_len);
-                if (-1 == ret)
+                if (sr_read_inner_file(vdev->archive, pack_buffer->block_bufs[ch_index], pack_buffer->block_data_len) != SR_OK)
                 {
                     sr_err("read zip inner file error:\"%s\"", file_name);
                     send_error_packet(sdi, vdev, &packet);
                     return FALSE;
                 }
-                unzCloseCurrentFile(vdev->archive);
             }
 
            // sr_info("Load block %d end.",  vdev->cur_block);
@@ -724,8 +763,10 @@ static int init(struct sr_context *sr_ctx)
 
 static const GSList *dev_mode_list(const struct sr_dev_inst *sdi)
 {
-    GSList *l = NULL;
+    static GSList *l = NULL; // It stays here, the callers only read it.
     unsigned int i;
+
+    g_safe_free_list(l);
 
     for (i = 0; i < ARRAY_SIZE(sr_mode_list); i++)
     {
@@ -765,8 +806,6 @@ static int dev_open(struct sr_dev_inst *sdi)
 
     vdev->max_timebase = MAX_TIMEBASE;
     vdev->min_timebase = MIN_TIMEBASE;
-    vdev->mstatus.measure_valid = TRUE;
-    vdev->unit_bits = 1;
 
     sdi->priv = vdev;
     sdi->status = SR_ST_ACTIVE;
@@ -774,6 +813,7 @@ static int dev_open(struct sr_dev_inst *sdi)
     vdev->buf = g_try_malloc0(CHUNKSIZE + sizeof(uint64_t));
     if (vdev->buf == NULL){
         sr_err("%s: vdev->buf malloc failed", __func__);
+        dev_close(sdi);
         return SR_ERR_MALLOC;
     }
 
@@ -790,7 +830,7 @@ static int dev_open(struct sr_dev_inst *sdi)
     return SR_OK;
 }
 
-static void free_temp_buffer(struct session_vdev *vdev)
+static void free_packet_buffer(struct session_vdev *vdev)
 {   
     struct session_packet_buffer *pack_buf;
     int i;
@@ -804,17 +844,16 @@ static void free_temp_buffer(struct session_vdev *vdev)
         safe_free(pack_buf->post_buf);
 
         for (i = 0; i < SESSION_MAX_CHANNEL_COUNT; i++){
-            if (pack_buf->block_bufs[i] != NULL){
-                g_free(pack_buf->block_bufs[i]);
-                pack_buf->block_bufs[i] = NULL;
-            }
-            else{
-                break;
-            }
+            safe_free(pack_buf->block_bufs[i]);
         }
     }   
 
     safe_free(vdev->packet_buffer);    
+}
+
+static void free_temp_buffer(struct session_vdev *vdev)
+{
+    free_packet_buffer(vdev);
     safe_free(vdev->buf);
     safe_free(vdev->logic_buf);
 }
@@ -842,6 +881,8 @@ static int dev_destroy(struct sr_dev_inst *sdi)
     assert(sdi);
     dev_close(sdi); 
     sr_dev_inst_free(sdi);
+
+    return SR_OK;
 }
 
 static int config_get(int id, GVariant **data, const struct sr_dev_inst *sdi,
@@ -1084,7 +1125,6 @@ static int config_set(int id, GVariant *data, struct sr_dev_inst *sdi,
     {
     case SR_CONF_SAMPLERATE:
         vdev->samplerate = g_variant_get_uint64(data);
-        samplerates[0] = vdev->samplerate;
         sr_dbg("Setting samplerate to %llu.", (u64_t)vdev->samplerate);
         break;
     case SR_CONF_TIMEBASE:
@@ -1117,7 +1157,6 @@ static int config_set(int id, GVariant *data, struct sr_dev_inst *sdi,
         break;
     case SR_CONF_LIMIT_SAMPLES:
         vdev->total_samples = g_variant_get_uint64(data);
-        samplecounts[0] = vdev->total_samples;
         sr_dbg("Setting limit samples to %llu.", (u64_t)vdev->total_samples);
         break;
     case SR_CONF_TRIGGER_TIME:
@@ -1134,20 +1173,6 @@ static int config_set(int id, GVariant *data, struct sr_dev_inst *sdi,
         break;
     case SR_CONF_CAPTURE_NUM_PROBES:
         vdev->num_probes = g_variant_get_uint64(data);
-        if (vdev->version == 1)
-        {
-            if (sdi->mode == LOGIC)
-            {
-                if (!(vdev->logic_buf = g_try_malloc0(CHUNKSIZE / 16 * vdev->num_probes)))
-                {
-                    sr_err("%s: vdev->logic_buf malloc failed", __func__);
-                }
-            }
-        }
-        else
-        {
-            vdev->logic_buf = NULL;
-        }
         break;
     case SR_CONF_PROBE_EN:
         ch->enabled = g_variant_get_boolean(data);
@@ -1169,7 +1194,7 @@ static int config_set(int id, GVariant *data, struct sr_dev_inst *sdi,
         ch->offset = ch->hw_offset;
         break;
     case SR_CONF_PROBE_MAP_UNIT:
-        ch->map_unit = g_variant_get_string(data, NULL);
+        sr_channel_map_unit_set(ch, g_variant_get_string(data, NULL));
         break;
     case SR_CONF_PROBE_MAP_MIN:
         ch->map_min = g_variant_get_double(data);
@@ -1193,6 +1218,8 @@ static int config_set(int id, GVariant *data, struct sr_dev_inst *sdi,
             vdev->mstatus.ch1_cyc_cnt = g_variant_get_uint32(data);
         break;
     case SR_CONF_STATUS_MAX:
+        // All recordings with measurements have this one.
+        vdev->mstatus.measure_valid = TRUE;
         if (ch->index == 0)
             vdev->mstatus.ch0_max = g_variant_get_byte(data);
         else
@@ -1297,8 +1324,7 @@ static int config_list(int key, GVariant **data,
 
     GVariant *gvar;
     GVariantBuilder gvb;
-
-    (void)sdi;
+    const struct session_vdev *vdev = sdi->priv;
 
     switch (key)
     {
@@ -1311,6 +1337,7 @@ static int config_list(int key, GVariant **data,
                                         sessions, ARRAY_SIZE(sessions) * sizeof(int32_t), TRUE, NULL, NULL);
         break;
     case SR_CONF_SAMPLERATE:
+        samplerates[0] = vdev->samplerate;
         g_variant_builder_init(&gvb, G_VARIANT_TYPE("a{sv}"));
         gvar = g_variant_new_from_data(G_VARIANT_TYPE("at"),
                                        samplerates, ARRAY_SIZE(samplerates) * sizeof(uint64_t), TRUE, NULL, NULL);
@@ -1318,6 +1345,7 @@ static int config_list(int key, GVariant **data,
         *data = g_variant_builder_end(&gvb);
         break;
     case SR_CONF_LIMIT_SAMPLES:
+        samplecounts[0] = vdev->total_samples;
         g_variant_builder_init(&gvb, G_VARIANT_TYPE("a{sv}"));
         gvar = g_variant_new_from_data(G_VARIANT_TYPE("at"),
                                        samplecounts, ARRAY_SIZE(samplecounts) * sizeof(uint64_t), TRUE, NULL, NULL);
@@ -1351,13 +1379,14 @@ static int config_list(int key, GVariant **data,
 
 static int dev_status_get(const struct sr_dev_inst *sdi, struct sr_status *status, gboolean prg)
 {
-    (void)prg;
-
     struct session_vdev *vdev;
 
     if (sdi)
     {
         vdev = sdi->priv;
+        // Without measurements in the file, the zeros in the status must not be taken for some.
+        if (!prg && !vdev->mstatus.measure_valid)
+            return SR_ERR_NA;
         *status = vdev->mstatus;
         return SR_OK;
     }
@@ -1471,10 +1500,70 @@ static int dev_acquisition_start(struct sr_dev_inst *sdi, void *cb_data)
     return SR_OK;
 }
 
-SR_PRIV int sr_read_header_samplerate(GKeyFile *kf, const char *filename, uint64_t *samplerate)
+SR_PRIV GKeyFile *sr_read_header(const char *path)
+{
+    GKeyFile *kf;
+    unzFile archive;
+    char szFilePath[15];
+    unz_file_info64 fileInfo;
+    char *metafile;
+    int ret;
+
+    archive = unzOpen64(path);
+    if (NULL == archive)
+    {
+        sr_err("%s: Load zip file error:\"%s\"", __func__, path);
+        return NULL;
+    }
+    if (unzLocateFile(archive, "header", 0) != UNZ_OK)
+    {
+        unzClose(archive);
+        sr_err("%s: unzLocateFile error:\"%s\"", __func__, path);
+        return NULL;
+    }
+    if (unzGetCurrentFileInfo64(archive, &fileInfo, szFilePath,
+                                sizeof(szFilePath), NULL, 0, NULL, 0) != UNZ_OK)
+    {
+        unzClose(archive);
+        sr_err("%s: unzGetCurrentFileInfo64 error:\"%s\"", __func__, path);
+        return NULL;
+    }
+
+    if (!(metafile = g_try_malloc0(fileInfo.uncompressed_size)))
+    {
+        unzClose(archive);
+        sr_err("%s: The header is empty, or too big for the memory:\"%s\"", __func__, path);
+        return NULL;
+    }
+
+    ret = sr_read_inner_file(archive, metafile, fileInfo.uncompressed_size);
+    unzClose(archive);
+
+    kf = NULL;
+    if (ret != SR_OK)
+    {
+        sr_err("%s: The header is damaged:\"%s\"", __func__, path);
+    }
+    else
+    {
+        kf = g_key_file_new();
+        if (!g_key_file_load_from_data(kf, metafile, fileInfo.uncompressed_size, 0, NULL))
+        {
+            sr_err("Failed to parse metadata.");
+            g_key_file_free(kf);
+            kf = NULL;
+        }
+    }
+    g_free(metafile);
+
+    return kf;
+}
+
+/* Get the value of an entry, or NULL if there is none, or none that can be read. */
+static char *get_header_value(GKeyFile *kf, const char *key)
 {
     char **sections, *val;
-    int i, ret;
+    int i;
 
     val = NULL;
     sections = g_key_file_get_groups(kf, NULL);
@@ -1482,10 +1571,20 @@ SR_PRIV int sr_read_header_samplerate(GKeyFile *kf, const char *filename, uint64
     {
         if (strncmp(sections[i], "header", 6) == 0)
         {
-            val = g_key_file_get_string(kf, sections[i], "samplerate", NULL);
+            val = g_key_file_get_string(kf, sections[i], key, NULL);
         }
     }
     g_strfreev(sections);
+
+    return val;
+}
+
+SR_PRIV int sr_read_header_samplerate(GKeyFile *kf, const char *filename, uint64_t *samplerate)
+{
+    char *val;
+    int ret;
+
+    val = get_header_value(kf, "samplerate");
 
     ret = SR_OK;
     if (val == NULL)
@@ -1503,21 +1602,30 @@ SR_PRIV int sr_read_header_samplerate(GKeyFile *kf, const char *filename, uint64
     return ret;
 }
 
+SR_PRIV int sr_read_header_samplecount(GKeyFile *kf, const char *filename, uint64_t *samplecount)
+{
+    char *val;
+    int ret;
+
+    val = get_header_value(kf, "total samples");
+    *samplecount = val ? strtoull(val, NULL, 10) : 0;
+
+    ret = SR_OK;
+    if (*samplecount < 1 || *samplecount > SR_MAX_FILE_SAMPLES)
+    {
+        sr_err("Invalid 'total samples' in the header:'%s', %s", val ? val : "", filename);
+        ret = SR_ERR;
+    }
+    g_free(val);
+
+    return ret;
+}
+
 SR_PRIV int sr_new_virtual_device(const char *filename, struct sr_dev_inst **out_di)
 {
     struct sr_dev_inst *sdi; 
     char short_name[150];
-    GKeyFile *kf;
-    char **sections, **keys, *metafile, *val;
-    int mode = LOGIC;
-    unzFile archive;
-    unz_file_info64 fileInfo;
-    char szFilePath[15];
-    uint64_t samplerate;
-    int i, j;
-
-    archive = NULL;
-    sdi = NULL;
+    int ret;
 
     if (!filename)
     {
@@ -1531,95 +1639,160 @@ SR_PRIV int sr_new_virtual_device(const char *filename, struct sr_dev_inst **out
         return SR_ERR_ARG;
     }
 
-    archive = unzOpen64(filename);
-    if (NULL == archive)
+    // It gets its mode when the header is read.
+    sdi = sr_dev_inst_new(LOGIC, SR_ST_INACTIVE, NULL, NULL, NULL);
+    if (sdi == NULL)
     {
-        sr_err("load zip file error:%s", filename);
-        return SR_ERR;
-    }
-    if (unzLocateFile(archive, "header", 0) != UNZ_OK)
-    {
-        unzClose(archive);
-        sr_err("unzLocateFile error:'header', %s", filename);
-        return SR_ERR;
-    }
-    if (unzGetCurrentFileInfo64(archive, &fileInfo, szFilePath,
-                                sizeof(szFilePath), NULL, 0, NULL, 0) != UNZ_OK)
-    {
-        unzClose(archive);
-        sr_err("unzGetCurrentFileInfo64 error,'header', %s", filename);
-        return SR_ERR;
-    }
-    if (unzOpenCurrentFile(archive) != UNZ_OK)
-    {
-        sr_err("can't open zip inner file:'header',%s", filename);
-        unzClose(archive);
-        return SR_ERR;
-    }
-
-    if (!(metafile = g_try_malloc0(fileInfo.uncompressed_size)))
-    {
-        sr_err("%s: metafile malloc failed", __func__);
         return SR_ERR_MALLOC;
     }
-
-    unzReadCurrentFile(archive, metafile, fileInfo.uncompressed_size);
-    unzCloseCurrentFile(archive);
-
-    if (unzClose(archive) != UNZ_OK)
-    {
-        sr_err("close zip archive error:%s", filename);
-        return SR_ERR;
-    }
-    archive = NULL;
-
-    kf = g_key_file_new();
-    if (!g_key_file_load_from_data(kf, metafile, fileInfo.uncompressed_size, 0, NULL))
-    {
-        sr_err("Failed to parse metadata.");
-        return SR_ERR;
-    }
-
-    // Refuse the file now, before it is a device that replaces the current one.
-    if (sr_read_header_samplerate(kf, filename, &samplerate) != SR_OK)
-    {
-        g_key_file_free(kf);
-        g_free(metafile);
-        return SR_ERR_SAMPLERATE;
-    }
-
-    // Get mode value.
-    sections = g_key_file_get_groups(kf, NULL);
-    for (i = 0; sections[i]; i++)
-    {
-        if (strncmp(sections[i], "header", 6) == 0)
-        {
-            keys = g_key_file_get_keys(kf, sections[i], NULL, NULL);
-            for (j = 0; keys[j]; j++)
-            {
-                if (strcmp(keys[j], "device mode") == 0)
-                {
-                    val = g_key_file_get_string(kf, sections[i], keys[j], NULL);
-                    mode = strtoull(val, NULL, 10);
-                    break;
-                }
-            }
-            g_strfreev(keys);
-        }
-    }
-    g_strfreev(sections);
-    g_key_file_free(kf);
-    g_free(metafile);
-
-    sdi = sr_dev_inst_new(mode, SR_ST_INACTIVE, NULL, NULL, NULL);
     sdi->driver = &session_driver;
     sdi->dev_type = DEV_TYPE_FILELOG;
 
+    short_name[0] = '\0';
     get_file_short_name(filename, short_name, sizeof(short_name) - 1);
     sdi->name = g_strdup((const char*)short_name);
     sdi->path = g_strdup(filename);
 
+    // Refuse the file now, before it is a device that replaces the current one. Selecting the
+    // device reads the header again, because the file may have changed by then.
+    ret = dev_open(sdi);
+    if (ret != SR_OK)
+    {
+        sr_dev_inst_free(sdi);
+        return ret;
+    }
+    dev_close(sdi);
+
     *out_di = sdi;
+
+    return SR_OK;
+}
+
+/* Read a number with decimals. In files from some locales the point is a comma. */
+static double read_decimals(char *val)
+{
+    return g_ascii_strtod(g_strdelimit(val, ",", '.'), NULL);
+}
+
+static int add_channel(struct sr_dev_inst *sdi, uint16_t index, gboolean enabled, const char *name)
+{
+    struct sr_channel *probe;
+    int channel_type;
+
+    channel_type = (sdi->mode == DSO) ? SR_CHANNEL_DSO : (sdi->mode == ANALOG) ? SR_CHANNEL_ANALOG
+                                                                               : SR_CHANNEL_LOGIC;
+    if (!(probe = sr_channel_new(index, channel_type, enabled, name)))
+    {
+        sr_err("%s: create channel failed", __func__);
+        return SR_ERR_MALLOC;
+    }
+
+    // For files without vOffset and vPos: 0 V is in the middle.
+    if (sdi->mode != LOGIC)
+        probe->offset = probe->hw_offset = 128;
+
+    // For files without vFactor.
+    if (sdi->mode == DSO)
+        probe->vfactor = 1;
+
+    sdi->channels = g_slist_append(sdi->channels, probe);
+    return SR_OK;
+}
+
+static void remove_disabled_channels(struct sr_dev_inst *sdi)
+{
+    struct sr_dev_inst disabled;
+    GSList *l, *enabled = NULL;
+
+    memset(&disabled, 0, sizeof(struct sr_dev_inst));
+
+    for (l = sdi->channels; l; l = l->next)
+    {
+        if (((struct sr_channel *)l->data)->enabled)
+            enabled = g_slist_append(enabled, l->data);
+        else
+            disabled.channels = g_slist_append(disabled.channels, l->data);
+    }
+
+    g_slist_free(sdi->channels);
+    sdi->channels = enabled;
+    sr_dev_probes_free(&disabled);
+}
+
+/**
+ * Leave out the logic channels that the file has no data of. DSView 0.97 to 0.99 listed those
+ * too that were switched off, or on, after the capture, but did not count them in 'total probes'.
+ */
+static void remove_channels_without_data(struct sr_dev_inst *sdi)
+{
+    unzFile archive;
+    char file_name[32];
+    struct sr_channel *probe;
+    GSList *l;
+
+    archive = unzOpen64(sdi->path);
+
+    for (l = sdi->channels; l; l = l->next)
+    {
+        probe = l->data;
+        snprintf(file_name, sizeof(file_name)-1, "L-%d/0", probe->index);
+        probe->enabled = (unzLocateFile(archive, file_name, 0) == UNZ_OK);
+    }
+
+    unzClose(archive);
+    remove_disabled_channels(sdi);
+}
+
+/**
+ * Check what the header says, after all of it was read. The views and the sample stores take
+ * these values for granted. If the file can't be played, the log tells which entry is wrong.
+ */
+static int check_header(struct sr_dev_inst *sdi)
+{
+    struct session_vdev *vdev = sdi->priv;
+    struct sr_channel *probe;
+    const char *key = NULL;
+    GSList *l;
+    unsigned int i;
+    int max_probes;
+
+    // As many channels as the sample stores have room for.
+    max_probes = (sdi->mode == DSO) ? 2 * DS_MAX_DSO_PROBES_NUM : (sdi->mode == ANALOG) ? DS_MAX_ANALOG_PROBES_NUM
+                                                                                       : DS_MAX_LOGIC_PROBES_NUM;
+
+    if (sdi->mode == LOGIC && vdev->version > 1 && vdev->num_probes < (int)g_slist_length(sdi->channels))
+        remove_channels_without_data(sdi);
+
+    if (sdi->mode != LOGIC && sdi->mode != DSO && sdi->mode != ANALOG)
+        key = "device mode";
+    else if (vdev->version < 1)
+        key = "version";
+    else if (vdev->num_probes < 1 || vdev->num_probes > max_probes
+                || vdev->num_probes != (int)g_slist_length(sdi->channels))
+        key = "total probes";
+    else if (vdev->unit_bits < 1)
+        key = "bits";
+    else if (sdi->mode == DSO && vdev->max_timebase < 1)
+        key = "hDiv max";
+    else if (sdi->mode == DSO && vdev->min_timebase < 1)
+        key = "hDiv min";
+
+    for (l = sdi->channels; l && key == NULL && sdi->mode == DSO; l = l->next)
+    {
+        probe = l->data;
+        for (i = 0; i < ARRAY_SIZE(vdivs) && vdivs[i] != probe->vdiv; i++);
+
+        if (i == ARRAY_SIZE(vdivs))
+            key = "vDiv";
+        else if (probe->vfactor < 1)
+            key = "vFactor";
+    }
+
+    if (key != NULL)
+    {
+        sr_err("Invalid '%s' in the header, %s", key, sdi->path);
+        return SR_ERR;
+    }
 
     return SR_OK;
 }
@@ -1627,22 +1800,19 @@ SR_PRIV int sr_new_virtual_device(const char *filename, struct sr_dev_inst **out
 static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
 {
     GKeyFile *kf;
-    unzFile archive = NULL;
-    char szFilePath[15];
-    unz_file_info64 fileInfo;
+    struct session_vdev *vdev;
 
     struct sr_channel *probe;
     int devcnt, i, j;
     uint16_t probenum;
     uint64_t tmp_u64, total_probes, enabled_probes;
     uint16_t p;
+    uint16_t first_number;
     int64_t tmp_64;
-    char **sections, **keys, *metafile, *val;
+    char **sections, **keys, *val;
     char probename[SR_MAX_PROBENAME_LEN + 1];
-    int mode = LOGIC;
-    int channel_type = SR_CHANNEL_LOGIC;
     double tmp_double;
-    int version = 1;
+    int ret;
 
     assert(sdi);
     assert(sdi->path);
@@ -1653,87 +1823,63 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
         return SR_ERR_ARG;
     }
 
+    vdev = sdi->priv;
+
     // Clear all channels.
     sr_dev_probes_free(sdi);
 
-    archive = unzOpen64(sdi->path);
-    if (NULL == archive)
+    kf = sr_read_header(sdi->path);
+    if (kf == NULL)
     {
-        sr_err("%s: Load zip file error.", __func__);
-        return SR_ERR;
-    }
-    if (unzLocateFile(archive, "header", 0) != UNZ_OK)
-    {
-        unzClose(archive);
-        sr_err("%s: unzLocateFile error.", __func__);
-        return SR_ERR;
-    }
-    if (unzGetCurrentFileInfo64(archive, &fileInfo, szFilePath,
-                                sizeof(szFilePath), NULL, 0, NULL, 0) != UNZ_OK)
-    {
-        unzClose(archive);
-        sr_err("%s: unzGetCurrentFileInfo64 error.", __func__);
-        return SR_ERR;
-    }
-    if (unzOpenCurrentFile(archive) != UNZ_OK)
-    { 
-        sr_err("%s: Cant't open zip inner file.", __func__);
-        unzClose(archive);
         return SR_ERR;
     }
 
-    if (!(metafile = g_try_malloc0(fileInfo.uncompressed_size)))
-    {
-        sr_err("%s: metafile malloc failed", __func__);
-        return SR_ERR_MALLOC;
-    }
-
-    unzReadCurrentFile(archive, metafile, fileInfo.uncompressed_size);
-    unzCloseCurrentFile(archive);
-
-    if (unzClose(archive) != UNZ_OK)
-    {
-        sr_err("%s: Close zip archive error.", __func__);
-        return SR_ERR;
-    }
-    archive = NULL;
-
-    kf = g_key_file_new();
-    if (!g_key_file_load_from_data(kf, metafile, fileInfo.uncompressed_size, 0, NULL))
-    {
-        sr_err("Failed to parse metadata.");
-        return SR_ERR;
-    }
-
-    // The file may have changed since sr_new_virtual_device() read it.
     if (sr_read_header_samplerate(kf, sdi->path, &tmp_u64) != SR_OK)
     {
         g_key_file_free(kf);
-        g_free(metafile);
         return SR_ERR_SAMPLERATE;
     }
-    sdi->driver->config_set(SR_CONF_SAMPLERATE,
-                            g_variant_new_uint64(tmp_u64), sdi, NULL, NULL);
+    sr_config_set(sdi, NULL, NULL, SR_CONF_SAMPLERATE,
+                  g_variant_new_uint64(tmp_u64));
 
+    if (sr_read_header_samplecount(kf, sdi->path, &tmp_u64) != SR_OK)
+    {
+        g_key_file_free(kf);
+        return SR_ERR;
+    }
+    sr_config_set(sdi, NULL, NULL, SR_CONF_LIMIT_SAMPLES,
+                  g_variant_new_uint64(tmp_u64));
+
+    // The other entries depend on these two, wherever they are in the header.
+    val = g_key_file_get_string(kf, "version", "version", NULL);
+    tmp_u64 = val ? strtoull(val, NULL, 10) : 1;
+    if (tmp_u64 > G_MAXINT16)
+        tmp_u64 = 0;
+    sr_config_set(sdi, NULL, NULL, SR_CONF_FILE_VERSION,
+                  g_variant_new_int16(tmp_u64));
+    sr_info("The 'header' file format version:%d", vdev->version);
+    g_free(val);
+
+    val = get_header_value(kf, "device mode");
+    sdi->mode = val ? strtoul(val, NULL, 10) : LOGIC;
+    g_free(val);
+
+    vdev->unit_bits = (sdi->mode == LOGIC) ? 1 : 8;
+
+    // DSView up to 0.94 numbered the enabled channels from 1, later versions give their index.
+    // The entry 'DSLogic version' tells the old files, 0.95 has 'DSView version'. Only builds
+    // of the time between can have it together with a 'probe0'.
+    first_number = 0;
+    if (g_key_file_has_key(kf, "version", "DSLogic version", NULL)
+            && !g_key_file_has_key(kf, "header", "probe0", NULL))
+        first_number = 1;
+
+    ret = SR_OK;
     devcnt = 0;
     sections = g_key_file_get_groups(kf, NULL);
 
     for (i = 0; sections[i]; i++)
     {
-        if (!strcmp(sections[i], "version"))
-        {
-            keys = g_key_file_get_keys(kf, sections[i], NULL, NULL);
-            for (j = 0; keys[j]; j++)
-            {
-                val = g_key_file_get_string(kf, sections[i], keys[j], NULL);
-                if (!strcmp(keys[j], "version"))
-                {
-                    version = strtoull(val, NULL, 10);
-                    sr_info("The 'header' file format version:%d", version);
-                }
-            }
-        }
-
         if (!strncmp(sections[i], "header", 6))
         {
             /* device section */
@@ -1744,95 +1890,82 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
             {
                 val = g_key_file_get_string(kf, sections[i], keys[j], NULL);
 
-                if (!strcmp(keys[j], "device mode"))
+                // The names of channels were not always written in UTF-8.
+                if (val == NULL && strncmp(keys[j], "probe", 5))
                 {
-                    mode = strtoull(val, NULL, 10);
+                    sr_err("Can't read '%s' in the header, %s", keys[j], sdi->path);
+                    continue;
                 }
-                else if (!strcmp(keys[j], "capturefile"))
-                {
-                    sdi->driver->config_set(SR_CONF_FILE_VERSION,
-                                            g_variant_new_int16(version), sdi, NULL, NULL);
-                }
-                else if (!strcmp(keys[j], "total samples"))
+
+                if (!strcmp(keys[j], "hDiv"))
                 {
                     tmp_u64 = strtoull(val, NULL, 10);
-                    sdi->driver->config_set(SR_CONF_LIMIT_SAMPLES,
-                                            g_variant_new_uint64(tmp_u64), sdi, NULL, NULL);
-                }
-                else if (!strcmp(keys[j], "hDiv"))
-                {
-                    tmp_u64 = strtoull(val, NULL, 10);
-                    sdi->driver->config_set(SR_CONF_TIMEBASE,
-                                            g_variant_new_uint64(tmp_u64), sdi, NULL, NULL);
+                    sr_config_set(sdi, NULL, NULL, SR_CONF_TIMEBASE,
+                                  g_variant_new_uint64(tmp_u64));
                 }
                 else if (!strcmp(keys[j], "hDiv min"))
                 {
                     tmp_u64 = strtoull(val, NULL, 10);
-                    sdi->driver->config_set(SR_CONF_MIN_TIMEBASE,
-                                            g_variant_new_uint64(tmp_u64), sdi, NULL, NULL);
+                    sr_config_set(sdi, NULL, NULL, SR_CONF_MIN_TIMEBASE,
+                                  g_variant_new_uint64(tmp_u64));
                 }
                 else if (!strcmp(keys[j], "hDiv max"))
                 {
                     tmp_u64 = strtoull(val, NULL, 10);
-                    sdi->driver->config_set(SR_CONF_MAX_TIMEBASE,
-                                            g_variant_new_uint64(tmp_u64), sdi, NULL, NULL);
+                    sr_config_set(sdi, NULL, NULL, SR_CONF_MAX_TIMEBASE,
+                                  g_variant_new_uint64(tmp_u64));
                 }
                 else if (!strcmp(keys[j], "bits"))
                 {
                     tmp_u64 = strtoull(val, NULL, 10);
-                    sdi->driver->config_set(SR_CONF_UNIT_BITS,
-                                            g_variant_new_byte(tmp_u64), sdi, NULL, NULL);
+                    if (tmp_u64 > 64)
+                        tmp_u64 = 0; // Only a byte is kept, so mark it as wrong for check_header().
+                    sr_config_set(sdi, NULL, NULL, SR_CONF_UNIT_BITS,
+                                  g_variant_new_byte(tmp_u64));
                 }
                 else if (!strcmp(keys[j], "ref min"))
                 {
                     tmp_u64 = strtoull(val, NULL, 10);
-                    sdi->driver->config_set(SR_CONF_REF_MIN,
-                                            g_variant_new_uint32(tmp_u64), sdi, NULL, NULL);
+                    sr_config_set(sdi, NULL, NULL, SR_CONF_REF_MIN,
+                                  g_variant_new_uint32(tmp_u64));
                 }
                 else if (!strcmp(keys[j], "ref max"))
                 {
                     tmp_u64 = strtoull(val, NULL, 10);
-                    sdi->driver->config_set(SR_CONF_REF_MAX,
-                                            g_variant_new_uint32(tmp_u64), sdi, NULL, NULL);
+                    sr_config_set(sdi, NULL, NULL, SR_CONF_REF_MAX,
+                                  g_variant_new_uint32(tmp_u64));
                 }
                 else if (!strcmp(keys[j], "trigger time"))
                 {
                     tmp_64 = strtoll(val, NULL, 10);
-                    sdi->driver->config_set(SR_CONF_TRIGGER_TIME,
-                                            g_variant_new_int64(tmp_64), sdi, NULL, NULL);
+                    sr_config_set(sdi, NULL, NULL, SR_CONF_TRIGGER_TIME,
+                                  g_variant_new_int64(tmp_64));
                 }
                 else if (!strcmp(keys[j], "trigger pos"))
                 {
                     tmp_u64 = strtoull(val, NULL, 10);
-                    sdi->driver->config_set(SR_CONF_TRIGGER_POS,
-                                            g_variant_new_uint64(tmp_u64), sdi, NULL, NULL);
+                    sr_config_set(sdi, NULL, NULL, SR_CONF_TRIGGER_POS,
+                                  g_variant_new_uint64(tmp_u64));
                 }
                 else if (!strcmp(keys[j], "total blocks"))
                 {
                     tmp_u64 = strtoull(val, NULL, 10);
-                    sdi->driver->config_set(SR_CONF_NUM_BLOCKS,
-                                            g_variant_new_uint64(tmp_u64), sdi, NULL, NULL);
+                    sr_config_set(sdi, NULL, NULL, SR_CONF_NUM_BLOCKS,
+                                  g_variant_new_uint64(tmp_u64));
                 }
                 else if (!strcmp(keys[j], "total probes"))
                 {
                     total_probes = strtoull(val, NULL, 10);
-                    sdi->driver->config_set(SR_CONF_CAPTURE_NUM_PROBES,
-                                            g_variant_new_uint64(total_probes), sdi, NULL, NULL);
-                    if (version == 1)
+                    sr_config_set(sdi, NULL, NULL, SR_CONF_CAPTURE_NUM_PROBES,
+                                  g_variant_new_uint64(total_probes));
+                    // check_header() refuses any higher number.
+                    if (vdev->version == 1 && total_probes <= DS_MAX_LOGIC_PROBES_NUM)
                     {
-                        channel_type = (mode == DSO) ? SR_CHANNEL_DSO : (mode == ANALOG) ? SR_CHANNEL_ANALOG
-                                                                                         : SR_CHANNEL_LOGIC;
-
                         for (p = 0; p < total_probes; p++)
                         {
                             snprintf(probename, SR_MAX_PROBENAME_LEN, "%u", p);
-                            if (!(probe = sr_channel_new(p, channel_type, FALSE, probename)))
-                            {
-                                sr_err("%s: create channel failed", __func__);
-                                return SR_ERR;
-                            }
-
-                            sdi->channels = g_slist_append(sdi->channels, probe);
+                            if (add_channel(sdi, p, FALSE, probename) != SR_OK)
+                                ret = SR_ERR_MALLOC;
                         }
                     }
                 }
@@ -1841,27 +1974,23 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                     enabled_probes++;
                     tmp_u64 = strtoul(keys[j] + 5, NULL, 10);
                     /* sr_session_save() */
-                    if (version == 1)
+                    if (vdev->version == 1)
                     {
-                        sr_dev_probe_name_set(sdi, tmp_u64, val);
+                        tmp_u64 -= first_number;
+                        if (val != NULL)
+                            sr_dev_probe_name_set(sdi, tmp_u64, val);
                         sr_dev_probe_enable(sdi, tmp_u64, TRUE);
                     }
-                    else if (version > 1)
+                    // One too many is enough for check_header().
+                    else if (g_slist_length(sdi->channels) <= DS_MAX_LOGIC_PROBES_NUM)
                     {
-                        channel_type = (mode == DSO) ? SR_CHANNEL_DSO : (mode == ANALOG) ? SR_CHANNEL_ANALOG
-                                                                                         : SR_CHANNEL_LOGIC;
-                        if (!(probe = sr_channel_new(tmp_u64, channel_type, TRUE, val)))
-                        {
-                            sr_err("%s: create channel failed", __func__);
-                            return SR_ERR;
-                        }
-
-                        sdi->channels = g_slist_append(sdi->channels, probe);
+                        if (add_channel(sdi, tmp_u64, TRUE, val ? val : keys[j] + 5) != SR_OK)
+                            ret = SR_ERR_MALLOC;
                     }
                 }
                 else if (!strncmp(keys[j], "trigger", 7))
                 {
-                    probenum = strtoul(keys[j] + 7, NULL, 10);
+                    probenum = strtoul(keys[j] + 7, NULL, 10) - first_number;
                     sr_dev_trigger_set(sdi, probenum, val);
                 }
                 else if (!strncmp(keys[j], "enable", 6))
@@ -1872,8 +2001,8 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_PROBE_EN,
-                                                g_variant_new_boolean(tmp_u64), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_PROBE_EN,
+                                      g_variant_new_boolean(tmp_u64));
                     }
                 }
                 else if (!strncmp(keys[j], "coupling", 8))
@@ -1883,8 +2012,8 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_PROBE_COUPLING,
-                                                g_variant_new_byte(tmp_u64), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_PROBE_COUPLING,
+                                      g_variant_new_byte(tmp_u64));
                     }
                 }
                 else if (!strncmp(keys[j], "vDiv", 4))
@@ -1894,8 +2023,8 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_PROBE_VDIV,
-                                                g_variant_new_uint64(tmp_u64), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_PROBE_VDIV,
+                                      g_variant_new_uint64(tmp_u64));
                     }
                 }
                 else if (!strncmp(keys[j], "vFactor", 7))
@@ -1905,8 +2034,8 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_PROBE_FACTOR,
-                                                g_variant_new_uint64(tmp_u64), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_PROBE_FACTOR,
+                                      g_variant_new_uint64(tmp_u64));
                     }
                 }
                 else if (!strncmp(keys[j], "vOffset", 7))
@@ -1916,8 +2045,26 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_PROBE_HW_OFFSET,
-                                                g_variant_new_uint16(tmp_u64), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_PROBE_HW_OFFSET,
+                                      g_variant_new_uint16(tmp_u64));
+                    }
+                }
+                else if (!strncmp(keys[j], "vPos", 4))
+                {
+                    // Before version 1.00 of DSView, in place of vOffset: how many mV the level
+                    // of 0 V was above the middle of the screen.
+                    probenum = strtoul(keys[j] + 4, NULL, 10);
+                    tmp_double = read_decimals(val);
+                    if (probenum < g_slist_length(sdi->channels))
+                    {
+                        probe = g_slist_nth(sdi->channels, probenum)->data;
+                        if (probe->vdiv > 0)
+                        {
+                            tmp_double = 0.5 - tmp_double / (probe->vdiv * DS_CONF_DSO_VDIVS);
+                            tmp_double = min(max(tmp_double, 0.0), 1.0) * 255;
+                            sr_config_set(sdi, probe, NULL, SR_CONF_PROBE_HW_OFFSET,
+                                          g_variant_new_uint16(tmp_double + 0.5));
+                        }
                     }
                 }
                 else if (!strncmp(keys[j], "vTrig", 5))
@@ -1927,8 +2074,8 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_TRIGGER_VALUE,
-                                                g_variant_new_byte(tmp_u64), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_TRIGGER_VALUE,
+                                      g_variant_new_byte(tmp_u64));
                     }
                 }
                 else if (!strncmp(keys[j], "period", 6))
@@ -1938,8 +2085,8 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_STATUS_PERIOD,
-                                                g_variant_new_uint32(tmp_u64), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_STATUS_PERIOD,
+                                      g_variant_new_uint32(tmp_u64));
                     }
                 }
                 else if (!strncmp(keys[j], "pcnt", 4))
@@ -1949,8 +2096,8 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_STATUS_PCNT,
-                                                g_variant_new_uint32(tmp_u64), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_STATUS_PCNT,
+                                      g_variant_new_uint32(tmp_u64));
                     }
                 }
                 else if (!strncmp(keys[j], "max", 3))
@@ -1960,8 +2107,8 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_STATUS_MAX,
-                                                g_variant_new_byte(tmp_u64), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_STATUS_MAX,
+                                      g_variant_new_byte(tmp_u64));
                     }
                 }
                 else if (!strncmp(keys[j], "min", 3))
@@ -1971,8 +2118,8 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_STATUS_MIN,
-                                                g_variant_new_byte(tmp_u64), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_STATUS_MIN,
+                                      g_variant_new_byte(tmp_u64));
                     }
                 }
                 else if (!strncmp(keys[j], "plen", 4))
@@ -1982,8 +2129,8 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_STATUS_PLEN,
-                                                g_variant_new_uint32(tmp_u64), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_STATUS_PLEN,
+                                      g_variant_new_uint32(tmp_u64));
                     }
                 }
                 else if (!strncmp(keys[j], "llen", 4))
@@ -1993,8 +2140,8 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_STATUS_LLEN,
-                                                g_variant_new_uint32(tmp_u64), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_STATUS_LLEN,
+                                      g_variant_new_uint32(tmp_u64));
                     }
                 }
                 else if (!strncmp(keys[j], "level", 5))
@@ -2004,8 +2151,8 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_STATUS_LEVEL,
-                                                g_variant_new_boolean(tmp_u64), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_STATUS_LEVEL,
+                                      g_variant_new_boolean(tmp_u64));
                     }
                 }
                 else if (!strncmp(keys[j], "plevel", 6))
@@ -2015,8 +2162,8 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_STATUS_PLEVEL,
-                                                g_variant_new_boolean(tmp_u64), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_STATUS_PLEVEL,
+                                      g_variant_new_boolean(tmp_u64));
                     }
                 }
                 else if (!strncmp(keys[j], "low", 3))
@@ -2026,8 +2173,8 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_STATUS_LOW,
-                                                g_variant_new_byte(tmp_u64), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_STATUS_LOW,
+                                      g_variant_new_byte(tmp_u64));
                     }
                 }
                 else if (!strncmp(keys[j], "high", 4))
@@ -2037,8 +2184,8 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_STATUS_HIGH,
-                                                g_variant_new_byte(tmp_u64), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_STATUS_HIGH,
+                                      g_variant_new_byte(tmp_u64));
                     }
                 }
                 else if (!strncmp(keys[j], "rlen", 4))
@@ -2048,8 +2195,8 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_STATUS_RLEN,
-                                                g_variant_new_uint32(tmp_u64), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_STATUS_RLEN,
+                                      g_variant_new_uint32(tmp_u64));
                     }
                 }
                 else if (!strncmp(keys[j], "flen", 4))
@@ -2059,8 +2206,8 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_STATUS_FLEN,
-                                                g_variant_new_uint32(tmp_u64), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_STATUS_FLEN,
+                                      g_variant_new_uint32(tmp_u64));
                     }
                 }
                 else if (!strncmp(keys[j], "rms", 3))
@@ -2070,8 +2217,8 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_STATUS_RMS,
-                                                g_variant_new_uint64(tmp_u64), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_STATUS_RMS,
+                                      g_variant_new_uint64(tmp_u64));
                     }
                 }
                 else if (!strncmp(keys[j], "mean", 4))
@@ -2081,8 +2228,8 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_STATUS_MEAN,
-                                                g_variant_new_uint32(tmp_u64), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_STATUS_MEAN,
+                                      g_variant_new_uint32(tmp_u64));
                     }
                 }
                 else if (!strncmp(keys[j], "mapUnit", 7))
@@ -2091,32 +2238,34 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_PROBE_MAP_UNIT,
-                                                g_variant_new_string(val), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_PROBE_MAP_UNIT,
+                                      g_variant_new_string(val));
                     }
                 }
                 else if (!strncmp(keys[j], "mapMax", 6))
                 {
                     probenum = strtoul(keys[j] + 6, NULL, 10);
-                    tmp_double = strtod(val, NULL);
+                    tmp_double = read_decimals(val);
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_PROBE_MAP_MAX,
-                                                g_variant_new_double(tmp_double), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_PROBE_MAP_MAX,
+                                      g_variant_new_double(tmp_double));
                     }
                 }
                 else if (!strncmp(keys[j], "mapMin", 6))
                 {
                     probenum = strtoul(keys[j] + 6, NULL, 10);
-                    tmp_double = strtod(val, NULL);
+                    tmp_double = read_decimals(val);
                     if (probenum < g_slist_length(sdi->channels))
                     {
                         probe = g_slist_nth(sdi->channels, probenum)->data;
-                        sdi->driver->config_set(SR_CONF_PROBE_MAP_MIN,
-                                                g_variant_new_double(tmp_double), sdi, probe, NULL);
+                        sr_config_set(sdi, probe, NULL, SR_CONF_PROBE_MAP_MIN,
+                                      g_variant_new_double(tmp_double));
                     }
                 }
+
+                g_free(val);
             }
             g_strfreev(keys);
         }
@@ -2124,9 +2273,35 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
     }
     g_strfreev(sections);
     g_key_file_free(kf);
-    g_free(metafile);
 
-    return SR_OK;
+    if (ret == SR_OK)
+        ret = check_header(sdi);
+
+    if (ret == SR_OK && vdev->version == 1)
+    {
+        if (sdi->mode == LOGIC)
+        {
+            vdev->logic_buf = g_try_malloc0(CHUNKSIZE / 16 * vdev->num_probes);
+            if (vdev->logic_buf == NULL)
+            {
+                sr_err("%s: vdev->logic_buf malloc failed", __func__);
+                ret = SR_ERR_MALLOC;
+            }
+        }
+        else if (sdi->mode == DSO)
+        {
+            // These files list both channels, but have only the data of the enabled ones.
+            remove_disabled_channels(sdi);
+            vdev->num_probes = g_slist_length(sdi->channels);
+            if (vdev->num_probes < 1)
+            {
+                sr_err("No channel is enabled in the header, %s", sdi->path);
+                ret = SR_ERR;
+            }
+        }
+    }
+
+    return ret;
 }
 
 /** @private */

@@ -45,9 +45,13 @@ OPCODE_HANDLERS = {
 (ANN_RCR, ANN_RBM, ANN_WCR, ANN_WBM, ANN_BFS, ANN_BFC, ANN_SRC, ANN_DATA,
 ANN_REG_ADDR, ANN_WARNING) = range(10)
 
+REG_ADDR_COMMON = 0x1B # This and the following registers are in all banks.
 REG_ADDR_ECON1 = 0x1F
 BIT_ECON1_BSEL0 = 0b00000001
 BIT_ECON1_BSEL1 = 0b00000010
+
+class ChannelError(Exception):
+    pass
 
 class Decoder(srd.Decoder):
     api_version = 3
@@ -120,7 +124,9 @@ class Decoder(srd.Decoder):
         self.active = False
 
     def _get_register_name(self, reg_addr):
-        if (self.bsel0 is None) or (self.bsel1 is None):
+        if reg_addr >= REG_ADDR_COMMON:
+            return REGS[0][reg_addr]
+        elif (self.bsel0 is None) or (self.bsel1 is None):
             # We don't know the bank we're in yet.
             return None
         else:
@@ -140,7 +146,8 @@ class Decoder(srd.Decoder):
         else:
             self.putr([ANN_REG_ADDR, ['Reg {0}'.format(reg_name), '{0}'.format(reg_name)]])
 
-            if (reg_name == '-') or (reg_name == 'Reserved'):
+            # lists.py has a long dash where there is no register.
+            if (reg_name == '\u2014') or (reg_name == 'Reserved'):
                 self.putr([ANN_WARNING, ['Warning: Invalid register accessed.',
                                          'Warning']])
 
@@ -151,10 +158,12 @@ class Decoder(srd.Decoder):
         else:
             self.range_es = self.ranges[byte_index + 1][0]
 
-        if binary:
+        if data is None: # MISO is not connected.
+            self.putr([ANN_DATA, ['Data --', '--']])
+        elif binary:
             self.putr([ANN_DATA, ['Data 0b{0:08b}'.format(data), '{0:08b}'.format(data)]])
         else:
-            self.putr([ANN_DATA, ['Data {$}','{S}', '@%02X' % data]])
+            self.putr([ANN_DATA, ['Data {$}','{$}', '@%02X' % data]])
 
     def _put_command_warning(self, reason):
         self.putc([ANN_WARNING, ['Warning: {0}'.format(reason), 'Warning']])
@@ -287,6 +296,8 @@ class Decoder(srd.Decoder):
                     self._process_command()
         elif ptype == 'DATA':
             mosi, miso = data1, data2
+            if mosi is None:
+                raise ChannelError('MOSI pin required.')
 
             self.mosi.append(mosi)
             self.miso.append(miso)

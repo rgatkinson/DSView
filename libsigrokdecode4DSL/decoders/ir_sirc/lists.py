@@ -190,7 +190,7 @@ ADDRESSES = {
     }),
 
     # TV mode
-    (0x97, None): (['TV Extra', 'TV:'], {
+    (0x97, None): (['TV Extra: ', 'TV:'], {
         0x23: 'Return',
         0x36: 'Options',
 

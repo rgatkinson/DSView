@@ -114,11 +114,17 @@ class Decoder(srd.Decoder):
             self.clocks.append(self.pulse_width)
             self.state = 'GET SECOND PULSE WIDTH'
             
+    def is_known_pulse_width(self):
+        # Pulses of the same length can differ by one sample.
+        for clock in self.clocks:
+            if abs(self.pulse_width - clock) <= max(1, clock * 0.3):
+                return True
+        return False
+
     def find_second_pulse_width(self):
         self.temp_pulse_width.append(self.pulse_width)
         self.temp_samplenum.append(self.samplenum)
-        if self.pulse_width > (self.clocks[0] * 1.3) or \
-                self.pulse_width < (self.clocks[0] * 0.7):
+        if not self.is_known_pulse_width():
             self.clocks.append(self.pulse_width)
             self.state = 'GET THIRD PULSE WIDTH'
 
@@ -126,197 +132,58 @@ class Decoder(srd.Decoder):
         self.temp_pulse_width.append(self.pulse_width)
         self.temp_samplenum.append(self.samplenum)
 
-        if ((self.pulse_width <= (self.clocks[0] * 1.3) and self.pulse_width >= (self.clocks[0] * 0.7)) or \
-        (self.pulse_width <= (self.clocks[1] * 1.3) and self.pulse_width >= (self.clocks[1] * 0.7))):
+        if self.is_known_pulse_width():
             return
 
         self.clocks.append(self.pulse_width)
         self.clocks.sort()
+
+        # The pulses of an S/PDIF signal are 1, 2 and 3 units long. If these three
+        # are not, there was something else, for example a click before the signal.
+        # Start again with the latest pulse. (A pulse width is one sample less than
+        # the length of the pulse.)
+        unit = (sum(self.clocks) + 3) / 6
+        for i in range(3):
+            if abs((self.clocks[i] + 1) / unit - (i + 1)) > 0.4:
+                self.clocks = []
+                self.temp_pulse_width = []
+                self.temp_samplenum = []
+                self.state = 'GET FIRST PULSE WIDTH'
+                self.find_first_pulse_width()
+                return
+
         self.range1 = (self.clocks[0] + self.clocks[1]) / 2
         self.range2 = (self.clocks[1] + self.clocks[2]) / 2
 
-        spdif_bitrate = int(self.samplerate / (self.clocks[2] / 1.5))
-        self.ss_edge = 0
+        pulses = list(zip(self.temp_pulse_width, self.temp_samplenum))
+        self.temp_pulse_width = []
+        self.temp_samplenum = []
 
-        self.putx(0,self.temp_samplenum[0]-24,[0, ['Signal Bitrate: %d Mbit/s (=> %d kHz)' % \
-                  (spdif_bitrate, (spdif_bitrate/ (2 * 32)))]])
-        clock_period_nsec = 1000000000 / spdif_bitrate
+        # A bit is 2 units long. The label ends where the first preamble starts.
+        length = sum([width + 1 for width, samplenum in pulses])
+        units = sum([1 + (width >= self.range1) + (width >= self.range2) for width, samplenum in pulses])
+        spdif_bitrate = int(self.samplerate * units / (2 * length))
+        es = [samplenum - width - 1 for width, samplenum in pulses if width >= self.range2][0]
+        self.putx(self.first_sample, es, [0, ['Signal Bitrate: %.3f Mbit/s (=> %.3f kHz)' % \
+                  (spdif_bitrate / 1e6, (spdif_bitrate / (2 * 32)) / 1e3)]])
 
-        self.last_preamble = self.samplenum
-
-        is_preamble_status = True
-        while len(self.decode_re_get_pulse_type())>0:
-             if is_preamble_status == True:
-                if self.decode_recheck_preablm() == 0:
-                    return
-                else:
-                    is_preamble_status = False
-             else:
-                if self.decode_recheck_stream() == 0:
-                    return
-                else:
-                    is_preamble_status = True
+        # Decode the pulses that were seen until now.
         self.state = 'DECODE STREAM'
-
-
-    def decode_re_get_pulse_type(self):
-        pulse_type =[]
-        for temp_pulse in self.temp_pulse_width:
-            if self.range1 == 0 or self.range2 == 0:
-                 return pulse_type
-            if temp_pulse >= self.range2:
-                 pulse_type.append(2)
-            elif temp_pulse >= self.range1:
-                 pulse_type.append(0)
-            else :
-                 pulse_type.append(1)
-        return pulse_type
-
-    def decode_recheck_preablm(self):
-        if self.decode_re_get_pulse_type() == -1:
-            return -1
-
-        pulse_type = self.decode_re_get_pulse_type()
-        temp_preamble = []
-        preamble_is_ok = 0
-        preamble_state = -1
-
-        while len(pulse_type)>0:
-            temp_samnum = self.temp_samplenum.pop(0)
-            temp_pul_type = pulse_type.pop(0)
-            temp_pul_width = self.temp_pulse_width.pop(0)
-            if preamble_state == -1 and temp_pul_type == 2:
-                temp_preamble.append(temp_pul_type)
-                preamble_state = 0
-                self.ss_edge = temp_samnum - temp_pul_width - 1
-            elif preamble_state == 0:
-                temp_preamble.append(temp_pul_type)
-                preamble_state = 1
-            elif preamble_state == 1:
-                temp_preamble.append(temp_pul_type)
-                preamble_state = 2
-            elif preamble_state == 2:
-                temp_preamble.append(temp_pul_type)
-                if temp_preamble == [2, 0, 1, 0]:
-                    self.putx(self.ss_edge,temp_samnum,[1, ['Preamble W', 'W']])
-                    self.seen_preamble = True
-                elif temp_preamble == [2, 2, 1, 1]:
-                    self.putx(self.ss_edge,temp_samnum,[1, ['Preamble M', 'M']])
-                    self.seen_preamble = True
-                elif temp_preamble == [2, 1, 1, 2]:
-                    self.putx(self.ss_edge,temp_samnum,[1, ['Preamble B', 'B']])
-                    self.seen_preamble = True
-                else:
-                    self.putx(self.ss_edge,temp_samnum,[1, ['Unknown Preamble', 'Unknown Prea.', 'U']])
-                preamble_state = -1
-                preamble_is_ok = 1
-                temp_preamble = []
-     
-                self.bitcount = 0
-                self.first_one = True
-                self.last_preamble = temp_samnum
-                break
-
-        if preamble_is_ok == 1:
-            if len(pulse_type) == 0:
-                self.state = 'DECODE STREAM'
-                return 0
+        for width, samplenum in pulses:
+            self.pulse_width, self.samplenum = width, samplenum
+            if self.state == 'DECODE STREAM':
+                self.decode_stream()
             else:
-                return 1
-        else:
-            self.state = 'DECODE PREAMBLE'
-            self.preamble = temp_preamble.copy()
-            if preamble_state == -1:
-                self.preamble_state = 0
-            else:
-                self.preamble_state = preamble_state
-            return 0
-    
-    def decode_recheck_stream(self):
-        if self.decode_re_get_pulse_type() == -1:
-            return -1
-
-        pulse_type = self.decode_re_get_pulse_type()
-        subframe = []
-        first_one = True
-        subframe_is_ok = 0
-        bitcount = 0
-
-        while len(pulse_type)>0:
-            samnum = self.temp_samplenum.pop(0)
-            pul_type = pulse_type.pop(0)
-            pul_width = self.temp_pulse_width.pop(0)
-            if pul_type == 1 and first_one:
-               first_one = False
-               subframe.append([pul_type,samnum - \
-                    pul_width -1,samnum])
-            elif pul_type == 1 and not first_one:
-                subframe[-1][2] = samnum
-                self.putx(subframe[-1][1],samnum, [2, ['1']])
-                bitcount += 1
-                first_one = True
-            else:
-                subframe.append([pul_type,samnum - \
-                    pul_width -1,samnum])
-                self.putx(samnum - pul_width - 1,
-                    samnum,[2,['0']])
-                bitcount += 1
-            
-            if bitcount == 28:
-                aux_audio_data = subframe[0:4]
-                sam, sam_rot = '', ''
-                for a in aux_audio_data:
-                    sam = sam + str(a[0])
-                    sam_rot = str(a[0]) + sam_rot
-
-                sample = subframe[4:24]
-                for s in sample:
-                    sam = sam + str(s[0])
-                    sam_rot = str(s[0]) + sam_rot
-                validity = subframe[24:25]
-                subcode_data = subframe[25:26]
-                channel_status = subframe[26:27]
-                parity = subframe[27:28]
-
-                self.putx(aux_audio_data[0][1], aux_audio_data[3][2], \
-                      [3, ['Aux 0x%x' % int(sam[:4], 2), '0x%x' % int(sam[:4], 2)]])
-                self.putx(sample[0][1], sample[19][2], \
-                        [3, ['Sample 0x%x' % int(sam, 2), '0x%x' % int(sam, 2)]])
-                self.putx(aux_audio_data[0][1], sample[19][2], \
-                        [4, ['Audio 0x%x' % int(sam_rot, 2), '0x%x' % int(sam_rot, 2)]])
-                if validity[0][0] == 0:
-                    self.putx(validity[0][1], validity[0][2], [5, ['V']])
-                else:
-                    self.putx(validity[0][1], validity[0][2], [5, ['E']])
-                self.putx(subcode_data[0][1], subcode_data[0][2],
-                    [6, ['S: %d' % subcode_data[0][0]]])
-                self.putx(channel_status[0][1], channel_status[0][2],
-                    [7, ['C: %d' % channel_status[0][0]]])
-                self.putx(parity[0][1], parity[0][2], [8, ['P: %d' % parity[0][0]]])
-
-                subframe = []
-                self.seen_preamble = False
-                bitcount = 0
-                subframe_is_ok = 1
-                break
-        
-        if subframe_is_ok == 1:
-            if len(pulse_type) == 0:
-                self.state = 'DECODE STREAM'
-                return 0
-            else:
-                return 1
-        else:
-            self.state = 'DECODE STREAM'
-            self.subframe = subframe.copy()
-            self.bitcount = bitcount
-            self.first_one =first_one
-            return 0
-
+                self.decode_preamble()
 
     def decode_stream(self):
         pulse = self.get_pulse_type()
         
+        if pulse == 2:
+            # Only a preamble has pulses of this length. If one comes within a
+            # subframe, a part of the signal is missing. Drop the subframe.
+            self.seen_preamble = False
+
         if not self.seen_preamble:
             # This is probably the start of a preamble, decode it.
             if pulse == 2:
@@ -344,14 +211,13 @@ class Decoder(srd.Decoder):
             self.bitcount += 1
 
         if self.bitcount == 28:
+            # The LSB is sent first: 4 aux bits, then the 20 bits of the sample.
             aux_audio_data = self.subframe[0:4]
-            sam, sam_rot = '', ''
+            sam_rot = ''
             for a in aux_audio_data:
-                sam = sam + str(a[0])
                 sam_rot = str(a[0]) + sam_rot
             sample = self.subframe[4:24]
             for s in sample:
-                sam = sam + str(s[0])
                 sam_rot = str(s[0]) + sam_rot
             validity = self.subframe[24:25]
             subcode_data = self.subframe[25:26]
@@ -359,9 +225,9 @@ class Decoder(srd.Decoder):
             parity = self.subframe[27:28]
 
             self.putx(aux_audio_data[0][1], aux_audio_data[3][2], \
-                      [3, ['Aux 0x%x' % int(sam[:4], 2), '0x%x' % int(sam[:4], 2)]])
+                      [3, ['Aux 0x%x' % int(sam_rot[20:], 2), '0x%x' % int(sam_rot[20:], 2)]])
             self.putx(sample[0][1], sample[19][2], \
-                      [3, ['Sample 0x%x' % int(sam, 2), '0x%x' % int(sam, 2)]])
+                      [3, ['Sample 0x%x' % int(sam_rot[:20], 2), '0x%x' % int(sam_rot[:20], 2)]])
             self.putx(aux_audio_data[0][1], sample[19][2], \
                       [4, ['Audio 0x%x' % int(sam_rot, 2), '0x%x' % int(sam_rot, 2)]])
             if validity[0][0] == 0:
@@ -402,6 +268,7 @@ class Decoder(srd.Decoder):
             else:
                 self.puty([1, ['Unknown Preamble', 'Unknown Prea.', 'U']])
             self.preamble = []
+            self.subframe = []
             self.bitcount = 0
             self.first_one = True
 
@@ -410,6 +277,10 @@ class Decoder(srd.Decoder):
     def decode(self):
         if not self.samplerate:
             raise SamplerateError('Cannot decode without samplerate.')
+
+        # The first sample is not 0 if only a region is decoded.
+        self.wait()
+        self.first_sample = self.samplenum
 
         # Throw away first detected edge as it might be mangled data.
         self.wait({0: 'e'})

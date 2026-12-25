@@ -156,7 +156,21 @@ class Decoder(srd.Decoder):
         self.reset()
 
     def reset(self):
-        pass
+        # The last command and its data. CSX can go high between them, so they are
+        # kept until the next command.
+        self.last_cmd = None
+        self.last_cmd_data_sample_startnum = None
+        self.last_cmd_data_sample_endnum = None
+        self.last_cmd_data_list = []
+        self.reset_byte()
+
+    def reset_byte(self):
+        self.bit = None
+        self.bit_start_samplenum = None
+        self.bit_wrx = None
+        self.bit_count = 0
+        self.byte = 0
+        self.byte_sample_startnum = None
 
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
@@ -178,20 +192,69 @@ class Decoder(srd.Decoder):
         else:
             return cmd_str
 
+    def _put_last_cmd(self):
+        if self.last_cmd is not None:
+            self.put(
+                self.last_cmd_data_sample_startnum,
+                self.last_cmd_data_sample_endnum,
+                self.out_ann,
+                [
+                    _get_annotation_index(self.annotations, "cmd_data"),
+                    [self._get_cmd_data_str(self.last_cmd, self.last_cmd_data_list)],
+                ],
+            )
+
+    def _end_bit(self, endnum):
+        self.put(
+            self.bit_start_samplenum,
+            endnum,
+            self.out_ann,
+            [_get_annotation_index(self.annotations, "bit"), [str(self.bit)]],
+        )
+        self.bit = None
+        if self.bit_count == 8:
+            if self.bit_wrx:
+                self.last_cmd_data_sample_endnum = endnum
+                self.last_cmd_data_list.append(self.byte)
+                self.put(
+                    self.byte_sample_startnum,
+                    endnum,
+                    self.out_ann,
+                    [
+                        _get_annotation_index(self.annotations, "data"),
+                        ["Data(%02X)" % self.byte],
+                    ],
+                )
+            else:
+                self.put(
+                    self.byte_sample_startnum,
+                    endnum,
+                    self.out_ann,
+                    [
+                        _get_annotation_index(self.annotations, "command"),
+                        [self._get_cmd_str(self.byte)],
+                    ],
+                )
+
+                self._put_last_cmd()
+                self.last_cmd = self.byte
+                self.last_cmd_data_sample_startnum = self.byte_sample_startnum
+                self.last_cmd_data_sample_endnum = endnum
+                self.last_cmd_data_list = []
+
+            self.reset_byte()
+
+    def end(self):
+        if self.bit is not None:
+            self._end_bit(self.last_samplenum)
+        self._put_last_cmd()
+
     def decode(self):
-        last_cmd = None
-        last_cmd_data_sample_startnum = None
-        last_cmd_data_sample_endnum = None
-        last_cmd_data_list = []
-
         while True:
-            self.wait({self._get_channel_index("CSX"): "f"})
+            # CSX can be low from the first sample on, for example if it is tied to ground.
+            self.wait({self._get_channel_index("CSX"): "l"})
             csx_start_samplenum = self.samplenum
-
-            bit = None
-            bit_count = 0
-            byte = 0
-            byte_sample_startnum = None
+            self.reset_byte()
 
             while True:
                 # FIXME {self._get_channel_index("DCX"): "r"}
@@ -202,6 +265,10 @@ class Decoder(srd.Decoder):
                     ]
                 )
                 if csx == 1:
+                    # In SPI mode 3 the clock stays high after the last bit.
+                    if self.bit is not None:
+                        self._end_bit(self.samplenum)
+
                     self.put(
                         csx_start_samplenum,
                         self.samplenum,
@@ -211,86 +278,18 @@ class Decoder(srd.Decoder):
                             ["Asserted"],
                         ],
                     )
-
-                    if last_cmd is not None:
-                        self.put(
-                            last_cmd_data_sample_startnum,
-                            last_cmd_data_sample_endnum,
-                            self.out_ann,
-                            [
-                                _get_annotation_index(self.annotations, "cmd_data"),
-                                [self._get_cmd_data_str(last_cmd, last_cmd_data_list)],
-                            ],
-                        )
-                        last_cmd = None
-                        last_cmd_data_sample_startnum = None
-                        last_cmd_data_sample_endnum = None
-                        last_cmd_data_list = []
-
                     break
 
-                if dcx == 1 and bit is None:
-                    bit = sdo
-                    bit_start_samplenum = self.samplenum
-                    bit_count += 1
-                    byte = (byte << 1) | bit
-                    if byte_sample_startnum is None:
-                        byte_sample_startnum = self.samplenum
+                if dcx == 1 and self.bit is None:
+                    self.bit = sdo
+                    self.bit_start_samplenum = self.samplenum
+                    # The controller reads WRX together with the last bit of a byte.
+                    # The next clock edge can already belong to the next byte.
+                    self.bit_wrx = wrx
+                    self.bit_count += 1
+                    self.byte = (self.byte << 1) | self.bit
+                    if self.byte_sample_startnum is None:
+                        self.byte_sample_startnum = self.samplenum
 
-                if dcx == 0 and bit is not None:
-                    self.put(
-                        bit_start_samplenum,
-                        self.samplenum,
-                        self.out_ann,
-                        [_get_annotation_index(self.annotations, "bit"), [str(bit)]],
-                    )
-                    bit = None
-                    if bit_count == 8:
-                        if wrx:
-                            last_cmd_data_sample_endnum = self.samplenum
-                            last_cmd_data_list.append(byte)
-                            self.put(
-                                byte_sample_startnum,
-                                self.samplenum,
-                                self.out_ann,
-                                [
-                                    _get_annotation_index(self.annotations, "data"),
-                                    ["Data(%02X)" % byte],
-                                ],
-                            )
-                        else:
-                            self.put(
-                                byte_sample_startnum,
-                                self.samplenum,
-                                self.out_ann,
-                                [
-                                    _get_annotation_index(self.annotations, "command"),
-                                    [self._get_cmd_str(byte)],
-                                ],
-                            )
-
-                            if last_cmd is not None:
-                                self.put(
-                                    last_cmd_data_sample_startnum,
-                                    last_cmd_data_sample_endnum,
-                                    self.out_ann,
-                                    [
-                                        _get_annotation_index(
-                                            self.annotations, "cmd_data"
-                                        ),
-                                        [
-                                            self._get_cmd_data_str(
-                                                last_cmd, last_cmd_data_list
-                                            )
-                                        ],
-                                    ],
-                                )
-                                last_cmd_data_list = []
-
-                            last_cmd = byte
-                            last_cmd_data_sample_startnum = byte_sample_startnum
-                            last_cmd_data_sample_endnum = self.samplenum
-
-                        byte = 0
-                        bit_count = 0
-                        byte_sample_startnum = None
+                if dcx == 0 and self.bit is not None:
+                    self._end_bit(self.samplenum)

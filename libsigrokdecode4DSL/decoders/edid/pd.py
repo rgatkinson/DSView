@@ -108,6 +108,8 @@ class Decoder(srd.Decoder):
         self.extension = 0
         self.ext_sn = [[]]
         self.ext_cache = [[]]
+        # Set by the base block, the extension may come without it
+        self.have_preferred_timing = False
 
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
@@ -121,12 +123,16 @@ class Decoder(srd.Decoder):
             return
 
         if cmd == 'ADDRESS READ' and data == 0x50:
+            # A block can be read in pieces, but the next one is only decoded if
+            # none of the bytes before it is missing
             if self.extension > 0:
-                self.state = 'extensions'
+                missing = 0 in self.ext_sn[self.extension - 1]
+                self.state = 'incomplete' if missing else 'extensions'
                 s = str(self.extension)
                 t = ["Extension: " + s, "X: " + s, s]
             else:
-                self.state = 'header'
+                missing = self.cache[:8] != EDID_HEADER or 0 in self.sn
+                self.state = 'header' if missing else 'edid'
                 t = ["EDID"]
             self.put(ss, es, self.out_ann, [ANN_SECTIONS, t])
             return
@@ -139,8 +145,8 @@ class Decoder(srd.Decoder):
                 ext = self.extension - 1
                 l = len(self.ext_sn[ext])
                 # Truncate or extend to self.cnt.
-                self.sn = self.ext_sn[ext][0:self.cnt] + [0] * max(0, self.cnt - l)
-                self.cache = self.ext_cache[ext][0:self.cnt] + [0] * max(0, self.cnt - l)
+                self.ext_sn[ext] = self.ext_sn[ext][0:self.cnt] + [0] * max(0, self.cnt - l)
+                self.ext_cache[ext] = self.ext_cache[ext][0:self.cnt] + [0] * max(0, self.cnt - l)
             else:
                 l = len(self.sn)
                 self.sn = self.sn[0:self.cnt] + [0] * max(0, self.cnt - l)
@@ -224,7 +230,15 @@ class Decoder(srd.Decoder):
                     csstr = 'WRONG!'
                 self.put(ss, es, self.out_ann, [0, ['Checksum: %d (%s)' % (
                          self.cache[self.cnt-1], csstr)]])
-                self.state = 'extensions'
+                if self.cache[OFF_NUM_EXT]:
+                    # The next byte is the first one of the extension
+                    self.state = 'extensions'
+                    self.extension = 1
+                    self.ext_sn[0] = []
+                    self.ext_cache[0] = []
+                    self.cnt = 0
+                else:
+                    self.restart_base_block()
 
         elif self.state == 'extensions':
             cache = self.ext_cache[self.extension - 1]
@@ -235,6 +249,14 @@ class Decoder(srd.Decoder):
                     self.put(ss, es, self.out_ann, [1, ['Extensions Tag', 'Tag']])
                 else:
                     self.put(ss, es, self.out_ann, [1, ['Bad Tag']])
+            elif self.cnt == 128:
+                checksum = sum(cache) % 256
+                self.put(ss, es, self.out_ann, [0, ['Checksum: %d (%s)' % (
+                         cache[self.cnt-1], 'Wrong' if checksum else 'OK')]])
+                self.restart_base_block()
+            elif cache[0] != 2:
+                # Not a CEA extension, only the place of the checksum is known
+                pass
             elif self.cnt == 2:
                 self.put(ss, es, self.out_ann, [1, ['Version']])
                 self.put(ss, es, self.out_ann, [0, [str(v)]])
@@ -247,24 +269,35 @@ class Decoder(srd.Decoder):
                         "yes" if v & 0x80 else "no",
                         "Basic" if v & 0x40 else "No",
                         ["None", "422", "444", "422+444"][(v & 0x30) >> 4])
-                self.put(ss, es, self.out_ann, [0, ['{0}, DTDs: {1}'.format(support, v & 0xf)]])
+                self.put(ss, es, self.out_ann, [0, ['{0}, Native DTDs: {1}'.format(support, v & 0xf)]])
             elif self.cnt <= cache[2]:
                 if self.cnt == cache[2]:
                     self.put(sn[4][0], es, self.out_ann, [1, ['Data block collection']])
                     self.decode_data_block_collection(cache[4:], sn[4:])
-            elif (self.cnt - cache[2]) % 18 == 0:
-                n = (self.cnt - cache[2]) / 18
-                if n <= cache[3] & 0xf:
+            else:
+                # The descriptors end with the first one that is all zeros. The
+                # count in byte 3 is that of the display's native timings.
+                if cache[2] >= 4:
+                    dtd_end = cache[2]
+                    while dtd_end + 18 <= self.cnt and any(cache[dtd_end:dtd_end + 18]):
+                        dtd_end += 18
+                else:
+                    # No descriptors and no data blocks
+                    dtd_end = 4
+                if dtd_end == self.cnt:
                     self.put(sn[self.cnt - 18][0], es, self.out_ann, [1, ['DTD']])
                     self.decode_descriptors(-18)
+                elif self.cnt == 127:
+                    self.put(sn[dtd_end][0], es, self.out_ann, [1, ['Padding']])
 
-            elif self.cnt == 127:
-                dtd_last = cache[2] + (cache[3] & 0xf) * 18
-                self.put(sn[dtd_last][0], es, self.out_ann, [1, ['Padding']])
-            elif self.cnt == 128:
-                checksum = sum(cache) % 256
-                self.put(ss, es, self.out_ann, [0, ['Checksum: %d (%s)' % (
-                         cache[self.cnt-1], 'Wrong' if checksum else 'OK')]])
+    def restart_base_block(self):
+        # The address counter of the display's EEPROM has wrapped around, or
+        # there is no extension: wait for the header of the base block again
+        self.state = 'header'
+        self.extension = 0
+        self.sn = []
+        self.cache = []
+        self.cnt = 0
 
     def ann_field(self, start, end, annotation):
         annotation = annotation if isinstance(annotation, list) else [annotation]
@@ -322,10 +355,20 @@ class Decoder(srd.Decoder):
         vid = self.cache[offset]
         if vid & 0x80:
             # Digital
-            self.ann_field(offset, offset, 'Video input: VESA DFP 1.')
+            vidstr = 'Video input: Digital'
+            if self.cache[OFF_VERSION] == 1 and self.cache[OFF_VERSION+1] >= 4:
+                depth = (vid & 0x70) >> 4
+                if 1 <= depth <= 6:
+                    vidstr += ', %d bits per color' % (depth * 2 + 4)
+                if 1 <= (vid & 0x0f) <= 5:
+                    vidstr += ', ' + ['DVI', 'HDMI-a', 'HDMI-b', 'MDDI',
+                                      'DisplayPort'][(vid & 0x0f) - 1]
+            elif vid & 0x01:
+                vidstr += ', VESA DFP 1.x compatible'
+            self.ann_field(offset, offset, vidstr)
         else:
             # Analog
-            sls = (vid & 60) >> 5
+            sls = (vid & 0x60) >> 5
             self.ann_field(offset, offset, 'Signal level standard: %.2x' % sls)
             if vid & 0x10:
                 self.ann_field(offset, offset, 'Blank-to-black setup expected')
@@ -396,8 +439,8 @@ class Decoder(srd.Decoder):
         self.ann_field(offset, offset+9, 'Chromacity red: X %1.3f, Y %1.3f' % (
                        self.convert_color(redx), self.convert_color(redy)))
 
-        greenx = (self.cache[offset+4] << 2) + ((self.cache[offset] & 0x0c) >> 6)
-        greeny = (self.cache[offset+5] << 2) + ((self.cache[offset] & 0x03) >> 4)
+        greenx = (self.cache[offset+4] << 2) + ((self.cache[offset] & 0x0c) >> 2)
+        greeny = (self.cache[offset+5] << 2) + (self.cache[offset] & 0x03)
         self.ann_field(offset, offset+9, 'Chromacity green: X %1.3f, Y %1.3f' % (
                        self.convert_color(greenx), self.convert_color(greeny)))
 
@@ -406,8 +449,8 @@ class Decoder(srd.Decoder):
         self.ann_field(offset, offset+9, 'Chromacity blue: X %1.3f, Y %1.3f' % (
                        self.convert_color(bluex), self.convert_color(bluey)))
 
-        whitex = (self.cache[offset+8] << 2) + ((self.cache[offset+1] & 0x0c) >> 6)
-        whitey = (self.cache[offset+9] << 2) + ((self.cache[offset+1] & 0x03) >> 4)
+        whitex = (self.cache[offset+8] << 2) + ((self.cache[offset+1] & 0x0c) >> 2)
+        whitey = (self.cache[offset+9] << 2) + (self.cache[offset+1] & 0x03)
         self.ann_field(offset, offset+9, 'Chromacity white: X %1.3f, Y %1.3f' % (
                        self.convert_color(whitex), self.convert_color(whitey)))
 
@@ -587,7 +630,9 @@ class Decoder(srd.Decoder):
 
         for i in range(offset, 0, 18):
             if cache[i] != 0 or cache[i+1] != 0:
-                self.decode_detailed_timing(cache[i:], sn[i:], i, i == offset)
+                # The preferred timing is the first one of the base block
+                self.decode_detailed_timing(cache[i:], sn[i:], i,
+                                            i == offset and self.extension == 0)
             else:
                 if cache[i+2] == 0 or cache[i+4] == 0:
                     self.decode_descriptor(cache[i:], i)
@@ -604,20 +649,24 @@ class Decoder(srd.Decoder):
         ext_codes = {  0: [ '0: Video Capability Data Block', 'VCDB'],
                        1: [ '1: Vendor Specific Video Data Block', 'VSVDB'],
                       17: ['17: Vendor Specific Audio Data Block', 'VSADB'], }
-        if tag < 7:
+        if tag < 7 or len(cache) == 1:
             code = codes[tag]
             ext_len = 0
             if tag == 1:
                 aformats = { 1: '1 (LPCM)' }
                 rates = [ '192', '176', '96', '88', '48', '44', '32' ]
 
-                aformat = cache[1] >> 3
-                sup_rates = [ i for i in range(0, 8) if (1 << i) & cache[2] ]
+                # One text for each audio format, that is for every 3 bytes
+                data = []
+                for n in range(1, len(cache) - 2, 3):
+                    aformat = cache[n] >> 3
+                    sup_rates = [ i for i in range(0, 8) if (1 << i) & cache[n+1] ]
 
-                data = "Format: {0} Channels: {1}".format(
-                    aformats.get(aformat, aformat), (cache[1] & 0x7) + 1)
-                data += " Rates: " + " ".join(rates[6 - i] for i in sup_rates)
-                data += " Extra: [{0:02X}]".format(cache[3])
+                    text = "Format: {0} Channels: {1}".format(
+                        aformats.get(aformat, aformat), (cache[n] & 0x7) + 1)
+                    text += " Rates: " + " ".join(rates[6 - i] for i in sup_rates)
+                    text += " Extra: [{0:02X}]".format(cache[n+2])
+                    data.append(text)
 
             elif tag ==2:
                 data = "VIC: "
@@ -631,16 +680,20 @@ class Decoder(srd.Decoder):
                 ouis = ouis.get(oui, None)
                 data = "OUI: " + " ".join('{0:02X}'.format(x) for x in oui)
                 data += " ({0})".format(ouis) if ouis else ""
-                data += ", PhyAddr: {0}.{1}.{2}.{3}".format(
-                        cache[4] >> 4, cache[4] & 0xf, cache[5] >> 4, cache[5] & 0xf)
-                data += ", [" + " ".join('{0:02X}'.format(x) for x in cache[6:]) + "]"
+                rest = cache[4:]
+                # Other vendors' blocks have no CEC address
+                if oui == b'\x00\x0c\x03' and len(rest) >= 2:
+                    data += ", PhyAddr: {0}.{1}.{2}.{3}".format(
+                            rest[0] >> 4, rest[0] & 0xf, rest[1] >> 4, rest[1] & 0xf)
+                    rest = rest[2:]
+                data += ", [" + " ".join('{0:02X}'.format(x) for x in rest) + "]"
 
-            elif tag ==4:
+            elif tag == 4 and len(cache) > 2:
                 speakers = [ 'FL/FR', 'LFE', 'FC', 'RL/RR',
                              'RC', 'FLC/FRC', 'RLC/RRC', 'FLW/FRW',
                              'FLH/FRH', 'TC', 'FCH' ]
                 sup_speakers = cache[1] + (cache[2] << 8)
-                sup_speakers = [ i for i in range(0, 8) if (1 << i) & sup_speakers ]
+                sup_speakers = [ i for i in range(0, len(speakers)) if (1 << i) & sup_speakers ]
                 data = "Speakers: " + " ".join(speakers[i] for i in sup_speakers)
 
             else:
@@ -656,13 +709,18 @@ class Decoder(srd.Decoder):
 
         self.put(sn[0][0], sn[0 + ext_len][1], self.out_ann,
                  [ANN_FIELDS, code])
-        self.put(sn[1 + ext_len][0], sn[len(cache) - 1][1], self.out_ann,
-                 [ANN_FIELDS, [data]])
+        if tag == 1:
+            for i, text in enumerate(data):
+                self.put(sn[1 + 3 * i][0], sn[3 + 3 * i][1], self.out_ann,
+                         [ANN_FIELDS, [text]])
+        elif len(cache) > 1 + ext_len:
+            self.put(sn[1 + ext_len][0], sn[len(cache) - 1][1], self.out_ann,
+                     [ANN_FIELDS, [data]])
 
     def decode_data_block_collection(self, cache, sn):
         offset = 0
         while offset < len(cache):
-            length = 1 + cache[offset] & 0x1f
+            length = 1 + (cache[offset] & 0x1f)
             tag = cache[offset] >> 5
             self.decode_data_block(tag, cache[offset:offset + length], sn[offset:])
             offset += length

@@ -28,6 +28,7 @@
 #include <boost/optional.hpp>
 #include <QObject>
 #include <QString>
+#include <memory>
 #include <mutex> 
 
 #include "decode/row.h" 
@@ -107,8 +108,9 @@ public:
 
 	/**
 	 * Extracts sorted annotations between two period into a vector.
+	 * @return the owner of these annotations, see RowData::get_annotation_subset().
 	 */
-	void get_annotation_subset(
+	std::shared_ptr<std::vector<pv::data::decode::Annotation*> > get_annotation_subset(
 		std::vector<pv::data::decode::Annotation*> &dest,
 		const decode::Row &row, uint64_t start_sample,
 		uint64_t end_sample);
@@ -141,6 +143,10 @@ public:
         return _decode_state == Running;
     }
  
+	// Before begin_decode_work(). A stop_decode_work() that comes after this is not lost,
+	// even if the work has not begun yet. SigSession locks a mutex for both.
+	void prepare_decode_work();
+
 	void begin_decode_work();
     
     void stop_decode_work();  
@@ -156,6 +162,7 @@ public:
     void frame_ended();
 
     inline QString error_message(){ 
+	    std::lock_guard<std::mutex> lock(_output_mutex);
 	    return _error_message;
     }
 
@@ -188,8 +195,9 @@ public:
     }
 
 private:
-    void decode_data(const uint64_t decode_start, const uint64_t decode_end, srd_session *const session);
-	void execute_decode_stack();
+    void set_error_message(const QString &message);
+    void decode_data(LogicSnapshot *snapshot, const uint64_t decode_start, const uint64_t decode_end, srd_session *const session);
+	void execute_decode_stack(LogicSnapshot *snapshot);
 	static void annotation_callback(srd_proto_data *pdata, void *self);
     void do_decode_work();
   

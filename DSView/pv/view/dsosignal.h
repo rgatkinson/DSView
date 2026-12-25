@@ -132,6 +132,11 @@ public:
     uint64_t get_vDialValue();
     uint16_t get_vDialSel();
 
+    /**
+      * The volts/div that the samples were taken with. The dial may have been turned since.
+      */
+    uint64_t get_capture_vdiv();
+
     inline uint8_t get_acCoupling(){
         return _acCoupling;
     }
@@ -187,6 +192,11 @@ public:
     void set_zero_vpos(int pos);
     void set_zero_ratio(double ratio);
     double get_voltage(uint64_t index);
+
+    /**
+     * The text for a voltage. It is given as a difference of sample values, or, if scaled is
+     * set, as a distance on the screen, in pixels.
+     */
     QString get_voltage(double v, int p, bool scaled = false);
     QString get_time(double t);
 
@@ -237,7 +247,7 @@ public:
 
     bool mouse_press(int right, const QPoint pt);
 
-    bool mouse_wheel(int right, const QPoint pt, const int shift);
+    bool mouse_wheel(int right, const QPoint pt, const double shift);
 
     inline void set_stop_scale(float v){
         _stop_scale = v;
@@ -260,6 +270,8 @@ private:
         uint64_t num_channels);
 
     void paint_hover_measure(QPainter &p, QColor fore, QColor back);
+    void update_measure();
+    void update_spectrum();
     void auto_set();
 
     void call_auto_end();

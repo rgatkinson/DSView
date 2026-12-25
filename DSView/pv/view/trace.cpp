@@ -51,6 +51,7 @@ const int Trace::LabelHitPadding = 2;
 
 Trace::Trace(QString name, uint16_t index, int type) :
     _view(NULL),
+    _viewport(NULL),
 	_name(name),
     _v_offset(INT_MAX),
     _type(type),
@@ -64,6 +65,7 @@ Trace::Trace(QString name, uint16_t index, int type) :
 
 Trace::Trace(QString name, std::list<int> index_list, int type, int sec_index) :
     _view(NULL),
+    _viewport(NULL),
     _name(name),
     _v_offset(INT_MAX),
     _type(type),
@@ -77,6 +79,7 @@ Trace::Trace(QString name, std::list<int> index_list, int type, int sec_index) :
 
 Trace::Trace(const Trace &t) :
     _view(t._view),
+    _viewport(t._viewport),
     _name(t._name),
     _colour(t._colour),
     _v_offset(t._v_offset),
@@ -138,7 +141,7 @@ void Trace::set_view(pv::view::View *view)
 {
 	assert(view);
 	_view = view;
-    connect(_view, SIGNAL(resize()), this, SLOT(resize()));
+    connect(_view, SIGNAL(resize()), this, SLOT(resize()), Qt::UniqueConnection);
 }
 
 void Trace::set_viewport(pv::view::Viewport *viewport)
@@ -290,6 +293,24 @@ void Trace::paint_type_options(QPainter &p, int right, const QPoint pt, QColor f
     (void)fore;
 }
 
+void Trace::draw_polyline(QPainter &p, const QPointF *points, int count)
+{
+    if (p.device()->devicePixelRatioF() <= 1) {
+        p.drawPolyline(points, count);
+        return;
+    }
+
+    // On a high-resolution screen the pen is wider than a pixel, and drawPolyline() first
+    // makes one shape of all the lines: that can take seconds. Single lines are quick.
+    std::vector<QLineF> lines;
+    lines.reserve(count);
+
+    for (int i = 1; i < count; i++)
+        lines.push_back(QLineF(points[i - 1], points[i]));
+
+    p.drawLines(lines.data(), lines.size());
+}
+
 bool Trace::mouse_double_click(int right, const QPoint pt)
 {
     (void)right;
@@ -304,7 +325,7 @@ bool Trace::mouse_press(int right, const QPoint pt)
     return false;
 }
 
-bool Trace::mouse_wheel(int right, const QPoint pt, const int shift)
+bool Trace::mouse_wheel(int right, const QPoint pt, const double shift)
 {
     (void)right;
     (void)pt;

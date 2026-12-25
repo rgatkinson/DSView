@@ -24,6 +24,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
+#include <chrono>
+#include <thread>
  
 #include "logicsnapshot.h"
 #include "../dsvdef.h"
@@ -119,6 +121,8 @@ void LogicSnapshot::clear()
 
 void LogicSnapshot::first_payload(const sr_datafeed_logic &logic, uint64_t total_sample_count, GSList *channels, bool able_free)
 {
+    std::lock_guard<std::mutex> lock(_mutex);
+
     bool channel_changed = false;
     uint16_t channel_num = 0;
     _able_free = able_free;
@@ -139,6 +143,12 @@ void LogicSnapshot::first_payload(const sr_datafeed_logic &logic, uint64_t total
         }
     }
 
+    if (channel_num == 0 || channel_num > CHANNEL_MAX_COUNT){
+        dsv_err("LogicSnapshot::first_payload, can't store %d channels.", channel_num);
+        _memory_failed = true;
+        return;
+    }
+
     if (total_sample_count != _total_sample_count
         || channel_num != _channel_num
         || channel_changed
@@ -149,35 +159,15 @@ void LogicSnapshot::first_payload(const sr_datafeed_logic &logic, uint64_t total
 
         _total_sample_count = total_sample_count;
         _channel_num = channel_num;
-        uint64_t rootnode_size = (_total_sample_count + RootNodeSamples - 1) / RootNodeSamples;
-
-        if (_is_loop){
-            rootnode_size += 2;
-        }
 
         for (const GSList *l = channels; l; l = l->next) {
             sr_channel *const probe = (sr_channel*)l->data;
 
             if (probe->type == SR_CHANNEL_LOGIC && probe->enabled) {
-                std::vector<struct RootNode> root_vector;
-
-                for (uint64_t j = 0; j < rootnode_size; j++) {
-                    struct RootNode rn;
-                    rn.tog = 0;
-                    rn.first = 0;
-                    rn.last = 0;
-                    memset(rn.lbp, 0, sizeof(rn.lbp));
-                    root_vector.push_back(rn);
-                }
-               
-                _ch_data.push_back(root_vector);
+                // get_write_block() adds more root nodes as they are needed.
+                _ch_data.push_back(std::vector<struct RootNode>(1));
                 _ch_index.push_back(probe->index);
             }
-        }
-
-        if (_ch_index.size() == 0){
-            dsv_info("ERROR: all channels disalbed");
-            assert(0);
         }
     }
     else {
@@ -195,8 +185,6 @@ void LogicSnapshot::first_payload(const sr_datafeed_logic &logic, uint64_t total
         }
     }
 
-    assert(_channel_num < CHANNEL_MAX_COUNT);
-
     _sample_count = 0;
     _ring_sample_count = 0;
 
@@ -207,7 +195,7 @@ void LogicSnapshot::first_payload(const sr_datafeed_logic &logic, uint64_t total
         _cur_ref_block_indexs[i].lbp_index = 0;
     }
 
-    append_payload(logic);
+    append_cross_payload(logic);
     _last_ended = false;
 }
 
@@ -218,10 +206,49 @@ void LogicSnapshot::append_payload(const sr_datafeed_logic &logic)
     append_cross_payload(logic);
 }
 
+// Returns the block that the samples of a channel go to, or NULL if there is no memory for it.
+// It is made when it is needed, and so is its root node: the total count can't be relied on,
+// it may come from a damaged file.
+void *LogicSnapshot::get_write_block(unsigned int order, uint64_t index0, uint64_t index1)
+{
+    if (index0 >= _ch_data[order].size()){
+        for (auto& iter : _ch_data){
+            iter.resize(index0 + 1);
+        }
+    }
+
+    void *lbp = _ch_data[order][index0].lbp[index1];
+    if (lbp == NULL){
+        lbp = malloc(LeafBlockSpace);
+        if (lbp == NULL){
+            dsv_err("LogicSnapshot::get_write_block, Malloc memory failed!");
+            _memory_failed = true;
+            return NULL;
+        }
+        _ch_data[order][index0].lbp[index1] = lbp;
+        memset(lbp, 0, LeafBlockSpace);
+    }
+    return lbp;
+}
+
+// All channels are stored up to this sample. In a loop capture it is counted with those that
+// were given up at the start.
+void LogicSnapshot::set_stored_end(uint64_t end_sample)
+{
+    _ring_sample_count = end_sample - _loop_offset;
+
+    if (_ring_sample_count > _total_sample_count){
+        if (_is_loop){
+            _loop_offset = end_sample - _total_sample_count;
+        }
+        _ring_sample_count = _total_sample_count;
+    }
+    _sample_count = _ring_sample_count;
+}
+
 void LogicSnapshot::append_cross_payload(const sr_datafeed_logic &logic)
 {
     assert(logic.format == LA_CROSS_DATA);
-    assert(logic.length >= ScaleSize * _channel_num);
     assert(logic.data);
 
     uint8_t *data_src_ptr = (uint8_t*)logic.data;
@@ -231,21 +258,23 @@ void LogicSnapshot::append_cross_payload(const sr_datafeed_logic &logic)
     uint64_t offset = 0;
     void *lbp = NULL;
 
-    // samples not accurate, lead to a larger _sampole_count
-    // _sample_count should be fixed in the last packet
-    // so _total_sample_count must be align to LeafBlock
-    uint64_t samples = ceil(logic.length * 8.0 / _channel_num);
+    if (_memory_failed)
+        return;
 
-    if (_sample_count + samples < _total_sample_count){
-        _sample_count += samples;
-    }
-    else{
-        if (_sample_count == _total_sample_count && !_is_loop)
-            return;
-        _sample_count = _total_sample_count;
-    }
+    if (!_is_loop)
+    {
+        // Cut off the samples beyond the total count: a file can hold more than its header
+        // says. The bytes are counted, because a packet can end anywhere in a group of 64
+        // samples of each channel.
+        const uint64_t group_len = ScaleSize * _channel_num;
+        const uint64_t stored_len = _ch_fraction * ScaleSize + _byte_fraction;
+        const uint64_t samples_left = _total_sample_count - _ring_sample_count;
+        const uint64_t groups_left = samples_left / Scale + (samples_left % Scale != 0);
 
-    if (_is_loop)
+        if ((stored_len + len) / group_len >= groups_left)
+            len = groups_left * group_len - stored_len;
+    }
+    else
     {
         if (_loop_offset >= LeafBlockSamples * Scale){     
             move_first_node_to_last();
@@ -263,7 +292,7 @@ void LogicSnapshot::append_cross_payload(const sr_datafeed_logic &logic)
         }
     }
  
-    _ring_sample_count += _loop_offset;
+    uint64_t align_sample_count = _ring_sample_count + _loop_offset;
  
     // bit align
     while ((_ch_fraction != 0 || _byte_fraction != 0) && len > 0) 
@@ -278,46 +307,45 @@ void LogicSnapshot::append_cross_payload(const sr_datafeed_logic &logic)
         while (_byte_fraction != 0 && len > 0);
 
         if (_byte_fraction == 0) {
-            index0 = _ring_sample_count / LeafBlockSamples / RootScale;
-            index1 = (_ring_sample_count / LeafBlockSamples) % RootScale;
-            offset = (_ring_sample_count % LeafBlockSamples) / 8;
+            index0 = align_sample_count / LeafBlockSamples / RootScale;
+            index1 = (align_sample_count / LeafBlockSamples) % RootScale;
+            offset = (align_sample_count % LeafBlockSamples) / 8;
+
+            // It was the last word of this channel's block.
+            if (offset + ScaleSize == LeafBlockSamples / 8){
+                calc_mipmap(_ch_fraction, index0, index1, LeafBlockSamples, true);
+            }
 
             //switch to the next channel.
             _ch_fraction = (_ch_fraction + 1) % _channel_num;
 
-            lbp = _ch_data[_ch_fraction][index0].lbp[index1];
-            if (lbp == NULL){
-                lbp = malloc(LeafBlockSpace);
-                if (lbp == NULL){
-                    dsv_err("LogicSnapshot::append_cross_payload, Malloc memory failed!");
-                    return;
-                }
-                _ch_data[_ch_fraction][index0].lbp[index1] = lbp;
-                memset(lbp, 0, LeafBlockSpace);
-            }
-
-            _dest_ptr = (uint8_t*)lbp + offset;
-
             // The last channel is read end, so the channel index switch to first.
             if (_ch_fraction == 0){
-                _ring_sample_count += Scale;
-
-                if (_ring_sample_count % LeafBlockSamples == 0){
-                    calc_mipmap(_channel_num - 1, index0, index1, LeafBlockSamples, true);
-                }                                
+                align_sample_count += Scale;
                 break;
             }
+
+            lbp = get_write_block(_ch_fraction, index0, index1);
+            if (lbp == NULL)
+                return;
+
+            _dest_ptr = (uint8_t*)lbp + offset;
         }
     } 
+
+    // The packet ended in the group of samples that it began in, or together with it.
+    if (len == 0){
+        set_stored_end(align_sample_count);
+        return;
+    }
 
     // append data 
     assert(_ch_fraction == 0);
     assert(_byte_fraction == 0);
-    assert(_ring_sample_count % Scale == 0);
+    assert(align_sample_count % Scale == 0);
 
-    uint64_t align_sample_count = _ring_sample_count;
     uint64_t *read_ptr = (uint64_t*)data_src_ptr;
-    void *end_read_ptr = (uint8_t*)data_src_ptr + len;
+    void *end_read_ptr = (uint8_t*)data_src_ptr + len / 8 * 8; // The end of the whole words.
   
     uint64_t filled_sample = align_sample_count % LeafBlockSamples;
     uint64_t old_filled_sample = filled_sample;     
@@ -333,19 +361,10 @@ void LogicSnapshot::append_cross_payload(const sr_datafeed_logic &logic)
     index1 = (align_sample_count / LeafBlockSamples) % RootScale;
     offset =  align_sample_count % LeafBlockSamples;
 
-    if (index0 >= _ch_data[0].size()){
-        assert(false);
-    }
-    
-    lbp = _ch_data[fill_chan_index][index0].lbp[index1];
+    lbp = get_write_block(fill_chan_index, index0, index1);
     if (lbp == NULL){
-        lbp = malloc(LeafBlockSpace);
-        if (lbp == NULL){
-            dsv_err("LogicSnapshot::append_cross_payload, Malloc memory failed!");
-            return;
-        }
-        _ch_data[fill_chan_index][index0].lbp[index1] = lbp;
-        memset(lbp, 0, LeafBlockSpace);
+        set_stored_end(align_sample_count);
+        return;
     }
 
     uint64_t *write_ptr = (uint64_t*)lbp + offset / Scale;
@@ -380,15 +399,13 @@ void LogicSnapshot::append_cross_payload(const sr_datafeed_logic &logic)
             filled_sample = align_sample_count % LeafBlockSamples;
             old_filled_sample = filled_sample;
 
-            lbp = _ch_data[fill_chan_index][index0].lbp[index1];
+            if (len < 8)
+                break;
+
+            lbp = get_write_block(fill_chan_index, index0, index1);
             if (lbp == NULL){
-                lbp = malloc(LeafBlockSpace);
-                if (lbp == NULL){
-                    dsv_err("LogicSnapshot::append_cross_payload, Malloc memory failed!");
-                    return;
-                }
-                _ch_data[fill_chan_index][index0].lbp[index1] = lbp;
-                memset(lbp, 0, LeafBlockSpace);
+                set_stored_end(align_sample_count);
+                return;
             }
 
             write_ptr = (uint64_t*)lbp + offset / Scale;
@@ -410,15 +427,13 @@ void LogicSnapshot::append_cross_payload(const sr_datafeed_logic &logic)
             filled_sample = align_sample_count % LeafBlockSamples;
             old_filled_sample = filled_sample;
 
-            lbp = _ch_data[fill_chan_index][index0].lbp[index1];
+            if (len < 8)
+                break;
+
+            lbp = get_write_block(fill_chan_index, index0, index1);
             if (lbp == NULL){
-                lbp = malloc(LeafBlockSpace);
-                if (lbp == NULL){
-                    dsv_err("LogicSnapshot::append_cross_payload, Malloc memory failed!");
-                    return;
-                }
-                _ch_data[fill_chan_index][index0].lbp[index1] = lbp;
-                memset(lbp, 0, LeafBlockSpace);
+                set_stored_end(align_sample_count);
+                return;
             }
 
             write_ptr = (uint64_t*)lbp + offset / Scale;   
@@ -426,31 +441,22 @@ void LogicSnapshot::append_cross_payload(const sr_datafeed_logic &logic)
         }
     }
 
-    _ring_sample_count = align_sample_count;
-    _ring_sample_count -= _loop_offset;
-
-    if (align_sample_count > _total_sample_count){        
-        _loop_offset = align_sample_count - _total_sample_count; 
-        _ring_sample_count = _total_sample_count; 
-    }
+    set_stored_end(align_sample_count);
 
     _ch_fraction = last_chan_index;
 
-    lbp = _ch_data[_ch_fraction][index0].lbp[index1];
-    if (lbp == NULL){
-        lbp = malloc(LeafBlockSpace);
-        if (lbp == NULL){
-            dsv_err("LogicSnapshot::append_cross_payload, Malloc memory failed!");
-            return;
-        }
-        _ch_data[_ch_fraction][index0].lbp[index1] = lbp;
-        memset(lbp, 0, LeafBlockSpace);
-    }
+    if (_ch_fraction == 0 && len == 0)
+        return;
+
+    // The packet ends in a group of samples, so the next one begins there.
+    lbp = get_write_block(_ch_fraction, index0, index1);
+    if (lbp == NULL)
+        return;
 
     _dest_ptr = (uint8_t*)lbp + offset / 8;  
  
     if (len > 0){
-        uint8_t *src_ptr = (uint8_t*)end_read_ptr - len;
+        uint8_t *src_ptr = (uint8_t*)end_read_ptr;
         _byte_fraction += len;
 
         while (len > 0){
@@ -467,22 +473,23 @@ void LogicSnapshot::capture_ended()
     Snapshot::capture_ended();  
 
     _sample_count = _ring_sample_count;
-    _ring_sample_count += _loop_offset;
-    
-    uint64_t index0 = _ring_sample_count / LeafBlockSamples / RootScale;
-    uint64_t index1 = (_ring_sample_count / LeafBlockSamples) % RootScale;
-    uint64_t offset = (_ring_sample_count % LeafBlockSamples) / 8;
 
-    _ring_sample_count -= _loop_offset;
+    // The end of the last word, which can hold more samples than were counted.
+    uint64_t end_sample = (_ring_sample_count + _loop_offset + Scale - 1) / Scale * Scale;
+    
+    uint64_t index0 = end_sample / LeafBlockSamples / RootScale;
+    uint64_t index1 = (end_sample / LeafBlockSamples) % RootScale;
+    uint64_t offset = (end_sample % LeafBlockSamples) / 8;
 
     if (offset > 0)
     {
         for (unsigned int chan=0; chan<_channel_num; chan++)
         { 
-            if (_ch_data[chan][index0].lbp[index1] == NULL){
-                dsv_err("ERROR:LogicSnapshot::capture_ended(),buffer is null.");
-                assert(false);
-            }
+            // A channel whose block is full can be ahead of the others, and calc_mipmap() has
+            // freed the block if there is no edge in it.
+            if (_ch_data[chan][index0].lbp[index1] == NULL)
+                continue;
+
             const uint64_t *end_ptr = (uint64_t*)_ch_data[chan][index0].lbp[index1] + (LeafBlockSamples / Scale);
             uint64_t *ptr = (uint64_t*)((uint8_t*)_ch_data[chan][index0].lbp[index1] + offset);
 
@@ -495,7 +502,7 @@ void LogicSnapshot::capture_ended()
     }
 }
 
-void LogicSnapshot::calc_mipmap(unsigned int order, uint8_t index0, uint8_t index1, uint64_t samples, bool isEnd)
+void LogicSnapshot::calc_mipmap(unsigned int order, uint64_t index0, uint8_t index1, uint64_t samples, bool isEnd)
 {
     void *lbp = _ch_data[order][index0].lbp[index1];
     void *level1_ptr = (uint8_t*)lbp + LeafBlockSamples / 8;
@@ -1257,30 +1264,7 @@ bool LogicSnapshot::block_pre_edge(uint64_t *lbp, uint64_t &index, bool last_sam
 bool LogicSnapshot::pattern_search(int64_t start, int64_t end, int64_t& index,
                         std::map<uint16_t, QString> &pattern, bool isNext)
 {
-    std::lock_guard<std::mutex> lock(_mutex);
-    
-    _is_search_stop = false;
-    start += _loop_offset;
-    end += _loop_offset;
-    index += _loop_offset;
-    _ring_sample_count += _loop_offset;
-
-    bool flag = pattern_search_self(start, end, index, pattern, isNext);
-
-    index -= _loop_offset;
-    _ring_sample_count -= _loop_offset;
-    return flag;
-}
-
-bool LogicSnapshot::pattern_search_self(int64_t start, int64_t end, int64_t &index,
-                    std::map<uint16_t, QString> &pattern, bool isNext)
-{
-    if (pattern.empty()) {
-        return true;
-    }
-  
     char flagList[CHANNEL_MAX_COUNT];
-    char lstValues[CHANNEL_MAX_COUNT];
     int  chanIndexs[CHANNEL_MAX_COUNT];
     int  count = 0;  
     bool bEdgeFlag = false;
@@ -1288,36 +1272,27 @@ bool LogicSnapshot::pattern_search_self(int64_t start, int64_t end, int64_t &ind
     const int64_t to = isNext ? end + 1 : start - 1;
     const int64_t step = isNext ? 1 : -1;
 
-    for (auto it = pattern.begin(); it != pattern.end(); it++){
-         char flag = *(it->second.toStdString().c_str());
-         int channel = it->first;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
 
-         if (flag != 'X' && has_data(channel)){
-             flagList[count]  = flag;
-             chanIndexs[count] = channel;
-             count++;
+        for (auto it = pattern.begin(); it != pattern.end(); it++){
+             char flag = *(it->second.toStdString().c_str());
+             int channel = it->first;
 
-             if (flag == 'R' || flag == 'F' || flag == 'C'){
-                 bEdgeFlag = true;
+             if (flag != 'X' && flag != '\0' && has_data(channel)){
+                 flagList[count]  = flag;
+                 chanIndexs[count] = channel;
+                 count++;
+
+                 if (flag == 'R' || flag == 'F' || flag == 'C'){
+                     bEdgeFlag = true;
+                 }
              }
-         }
+        }
     }
     if (count == 0){
         return true;
     }  
-
-    //find
-    bool ret = false;
-    char val = 0;
-    int macthed = 0;  
-
-    //get first edge values
-    if (bEdgeFlag){
-        for (int i=0; i < count; i++){
-            lstValues[i] =  (char)get_sample_self(index, chanIndexs[i]);
-        }
-        index += step;
-    }
 
     if (index < start){
         index = start;
@@ -1326,25 +1301,88 @@ bool LogicSnapshot::pattern_search_self(int64_t start, int64_t end, int64_t &ind
         index = end;
     }
 
+    // An edge needs two samples, so the first one is only compared with.
+    if (bEdgeFlag){
+        index += step;
+    }
+
+    // Search in pieces of about a millisecond, and leave the data to others in between: the view
+    // is painted from it, and a running capture adds to it.
+    const int64_t piece = (1 << 17) / count;
+
     while (index != to && !_is_search_stop)
+    {
+        int64_t piece_to = index + step * piece;
+
+        if (isNext ? piece_to > to : piece_to < to){
+            piece_to = to;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+
+            for (int i = 0; i < count; i++){
+                if (!has_data(chanIndexs[i])){ // Another capture has begun.
+                    return false;
+                }
+            }
+
+            if (pattern_search_self(index, piece_to, flagList, chanIndexs, count, bEdgeFlag, isNext)){
+                if (!isNext && bEdgeFlag){
+                    index++; // An edge is where the new level begins.
+                }
+                return true;
+            }
+        }
+
+        // A thread that waits for the mutex takes a moment to wake up. If the mutex was locked
+        // again at once, that thread would hardly ever get it.
+        const auto released = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - released < std::chrono::microseconds(50)){
+            std::this_thread::yield();
+        }
+    }
+
+    return false;
+}
+
+// Searches from `index` up to, not including, `to`. For edges, the sample before the first one is
+// compared with.
+bool LogicSnapshot::pattern_search_self(int64_t &index, int64_t to, const char *flagList,
+                    const int *chanIndexs, int count, bool bEdgeFlag, bool isNext)
+{
+    char lstValues[CHANNEL_MAX_COUNT];
+    const int64_t step = isNext ? 1 : -1;
+    bool ret = false;
+    char val = 0;
+    int macthed = 0;
+
+    index += _loop_offset;
+    to += _loop_offset;
+    _ring_sample_count += _loop_offset;
+
+    for (int i=0; i < count; i++){
+        lstValues[i] = bEdgeFlag ? (char)get_sample_self(index - step, chanIndexs[i]) : 0;
+    }
+
+    while (index != to)
     {
         macthed = 0;
 
         for (int i = 0; i < count; i++)
         {
-            if (_is_search_stop){
-                break;
-            }
-
             val = (char)get_sample_self(index, chanIndexs[i]);
+
+            // With an edge, the levels count at the sample behind it, in both directions.
+            const char level = (bEdgeFlag && !isNext) ? lstValues[i] : val;
 
             if (flagList[i] == '0')
             {
-                macthed += !val;
+                macthed += !level;
             }
             else if (flagList[i] == '1')
             {
-                macthed += val;
+                macthed += level;
             } 
             else if (flagList[i] == 'R')
             {
@@ -1374,15 +1412,14 @@ bool LogicSnapshot::pattern_search_self(int64_t start, int64_t end, int64_t &ind
         if (macthed == count)
         {
             ret = true;
-            if (!isNext){
-                index++; //move to prev position
-            }
             break;
         }
 
         index += step;
     }
 
+    index -= _loop_offset;
+    _ring_sample_count -= _loop_offset;
     return ret;
 }
 
@@ -1438,7 +1475,7 @@ uint64_t LogicSnapshot::get_block_size_unlock(int block_index)
             return LeafBlockSamples / 8;
         }
         else if (block_index == 0){
-            if (align_sample_count + _loop_offset <= LeafBlockSamples){
+            if (block_num == 1){
                 return align_sample_count / 8;
             }
             else{ 

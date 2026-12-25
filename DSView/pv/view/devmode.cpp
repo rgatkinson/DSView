@@ -236,8 +236,16 @@ void DevMode::on_close()
         assert(false);
     }
 
+    // Another device can become the current one while the question is open.
+    const ds_device_handle handle = _device_agent->handle();
+
     if (_bFile && MsgBox::Confirm(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_CLOSE_DEVICE), "Are you sure to close the device?"))){
-        _session->close_file(_device_agent->handle());
+        const bool is_current = handle == _device_agent->handle();
+        _session->close_file(handle);
+
+        // Only a change of the current device renews the list by itself.
+        if (!is_current)
+            _session->broadcast_msg(DSV_MSG_DEVICE_LIST_UPDATED);
     }
 }
 

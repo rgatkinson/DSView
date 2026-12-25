@@ -4,7 +4,8 @@
   common.lib: what the other projects share, the zip library (minizip) and the log (xlog).
 
   The sources are common_SOURCES in CMakeLists.txt. Add a new one in both places. The other .c
-  files in minizip\ belong to the programs there, minizip.vcxproj and miniunz.vcxproj.
+  files in minizip\ belong to the programs there, minizip.vcxproj and miniunz.vcxproj, except
+  mztools.c, which nothing uses.
 -->
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">

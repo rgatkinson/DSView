@@ -46,7 +46,11 @@ public:
     QMessageBox *mBox(); 
 
     int exec();
-    
+
+    // Whether the caller of a box still waits for the answer. That is a little longer than the
+    // box can be seen.
+    static bool IsAnyRunning(){return _running > 0;}
+
     inline int IsYes(){return _bClickYes;}
 
 protected:
@@ -66,6 +70,7 @@ private:
  
     QPoint              _startPos;
     bool                _bClickYes;
+    static int          _running; // boxes whose exec() has not returned
 };
 
 } // namespace dialogs

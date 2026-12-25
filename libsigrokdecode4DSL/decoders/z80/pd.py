@@ -322,10 +322,11 @@ class Decoder(srd.Decoder):
         if self.want_read < 2:
             self.mnemonic = '{ro:02X}'
             self.ann_dasm = Ann.ROP
-        if self.want_write > 0:
-            return self.state_WOP1
+        # EX (SP),HL reads both bytes before it writes.
         if self.want_read > 1:
             return self.state_ROP2
+        if self.want_write > 0:
+            return self.state_WOP1
         if self.op_repeat and self.prev_cycle in (Cycle.MEMRD, Cycle.IORD):
             return self.state_ROP1
         return self.state_RESTART
@@ -340,8 +341,6 @@ class Decoder(srd.Decoder):
 
     def state_WOP1(self):
         self.arg_write = self.pend_data
-        if self.want_read > 1:
-            return self.state_ROP2
         if self.want_write > 1:
             return self.state_WOP2
         self.mnemonic = '{wo:02X}'

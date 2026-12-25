@@ -33,7 +33,7 @@ command_codes = {
     # Reserved
     0b01000: ('ACK', 0, 0),
     0b01001: ('NACK (Target Error)', 0, 0),
-    0b01010: ('Read Answer with ACK', 4, 4),
+    0b01010: ('Read Answer with ACK', 0, 4),
     # Reserved
     0b01100: ('Trigger with ACK', 0, 0),
     # Reserved
@@ -172,8 +172,10 @@ class Decoder(srd.Decoder):
             self.put_payload(data[byte_idx:-2])
             byte_idx += payload_len
 
-        ss = data[byte_idx][0]
-        es = data[byte_idx + 1][1]
+        # In a frame that is too short for its command, the warning goes over
+        # the last two bytes.
+        ss = data[min(byte_idx, len(data) - 2)][0]
+        es = data[min(byte_idx + 1, len(data) - 1)][1]
         if byte_idx == len(data) - 2:
             # CRC is calculated over header + payload bytes
             self.put_crc(ss, es, (data[byte_idx][2] << 8) + data[byte_idx + 1][2], data[0:-2])

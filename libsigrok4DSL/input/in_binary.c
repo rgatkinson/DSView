@@ -35,6 +35,11 @@
 #define CHUNKSIZE             (512 * 1024)
 #define DEFAULT_NUM_PROBES    8
 
+/* Windows would take the file for a text otherwise. */
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+
 struct context {
 	uint64_t samplerate;
 };
@@ -109,7 +114,7 @@ static int loadfile(struct sr_input *in, const char *filename)
 	ctx = in->internal;
     packet.status = SR_PKT_OK;
 
-	if ((fd = open(filename, O_RDONLY)) == -1)
+	if ((fd = open(filename, O_RDONLY | O_BINARY)) == -1)
 		return SR_ERR;
 
 	num_probes = g_slist_length(in->sdi->channels);
@@ -132,7 +137,8 @@ static int loadfile(struct sr_input *in, const char *filename)
 	packet.payload = &logic;
 	logic.unitsize = (num_probes + 7) / 8;
 	logic.data = buffer;
-	while ((size = read(fd, buffer, CHUNKSIZE)) > 0) {
+	/* Only whole samples in each chunk. */
+	while ((size = read(fd, buffer, CHUNKSIZE / logic.unitsize * logic.unitsize)) > 0) {
 		logic.length = size;
 		ds_data_forward(in->sdi, &packet);
 	}

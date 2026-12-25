@@ -51,11 +51,11 @@ void DeviceAgent::update()
         _di = info.di;
         _is_new_device = info.actived_times == 1;
 
-        _dev_name = QString::fromLocal8Bit(info.name);
-        _driver_name = QString::fromLocal8Bit(info.driver_name);
+        _dev_name = QString::fromUtf8(info.name);
+        _driver_name = QString::fromUtf8(info.driver_name);
 
         if (info.path[0] != '\0'){
-            _path = QString::fromLocal8Bit(info.path);
+            _path = QString::fromUtf8(info.path);
         } 
     }
 }
@@ -417,6 +417,19 @@ bool DeviceAgent::set_config(int key, GVariant *data, const sr_channel *ch, cons
         return false;
     }
     return true;
+ }
+
+ bool DeviceAgent::get_config_int64(int key, int64_t &value, const sr_channel *ch, const sr_channel_group *cg)
+ {
+    GVariant* gvar = get_config(key, ch, cg);
+    
+    if (gvar != NULL) {
+        value = g_variant_get_int64(gvar);
+        g_variant_unref(gvar);
+        return true;
+    }
+
+    return false;
  }
 
  bool DeviceAgent::get_config_string(int key, QString &value, const sr_channel *ch, const sr_channel_group *cg)

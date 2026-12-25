@@ -85,17 +85,15 @@ SpectrumTrace::SpectrumTrace(pv::SigSession *session,
     _session(session), 
     _enable(false),
     _view_mode(0),
+    _vmax(0),
+    _vmin(0),
     _hover_en(false),
     _scale(1),
     _offset(0)
 {
     _typeWidth = 0;
 
-    for(auto s : _session->get_signals()) {
-        if (s->signal_type() == SR_CHANNEL_DSO && index == s->get_index()){
-            _colour = s->get_colour();
-        }
-    }
+    update_colour();
   
     _spectrum_stack = spectrum_stack;
 
@@ -110,6 +108,19 @@ SpectrumTrace::~SpectrumTrace()
 bool SpectrumTrace::enabled()
 {
     return _enable;
+}
+
+// The trace has the colour of its channel, until the user chooses another one for it.
+void SpectrumTrace::update_colour()
+{
+    for(auto s : _session->get_signals()) {
+        if (s->signal_type() == SR_CHANNEL_DSO && get_index() == s->get_index()){
+            if (_colour == _signal_colour)
+                _colour = s->get_colour();
+            _signal_colour = s->get_colour();
+            break;
+        }
+    }
 }
 
 void SpectrumTrace::set_enable(bool enable)
@@ -299,6 +310,7 @@ void SpectrumTrace::paint_mid(QPainter &p, int left, int right, QColor fore, QCo
         if(samples.empty())
             return;
 
+        update_colour();
         QColor trace_colour = _colour;
         trace_colour.setAlpha(View::ForeAlpha);
         p.setPen(trace_colour);
@@ -306,7 +318,7 @@ void SpectrumTrace::paint_mid(QPainter &p, int left, int right, QColor fore, QCo
         const int full_size = (_spectrum_stack->get_sample_num()/2);
         const double view_off = full_size * _offset;
         const int view_start = floor(view_off);
-        const int view_size = full_size*_scale;
+        const double view_size = full_size*_scale;
         QPointF *points = new QPointF[samples.size()];
         QPointF *point = points;
 
@@ -359,7 +371,7 @@ void SpectrumTrace::paint_mid(QPainter &p, int left, int right, QColor fore, QCo
             sample++;
         }while(x<right && sample < samples.size());
 
-        p.drawPolyline(points, point - points);
+        draw_polyline(p, points, point - points);
         delete[] points;
     }
 }
@@ -425,6 +437,10 @@ void SpectrumTrace::paint_fore(QPainter &p, int left, int right, QColor fore, QC
                                              AlignLeft | AlignTop, freq_str).width();
     blank_right = min(delta_left, blank_right);
 
+    // Its limits come from paint_mid(), which sets them when there is a spectrum.
+    if (_spectrum_stack->get_fft_spectrum(0) < 0 || _vmax <= _vmin)
+        return;
+
     // Vertical ruler
     const double vRange = _vmax - _vmin;
     const double vOffset = _vmin;
@@ -450,13 +466,14 @@ void SpectrumTrace::paint_fore(QPainter &p, int left, int right, QColor fore, QC
     } while(y > 0);
 
     // Hover measure
-    if (_hover_en) {
+    // The mouse can have left the view, and the spectrum can have become shorter since measure().
+    if (_hover_en && get_view_rect().contains(_viewport->get_mouse_point())) {
         const std::vector<double> samples(_spectrum_stack->get_fft_spectrum());
-        if(samples.empty())
+        if(_hover_index >= samples.size())
             return;
         const int full_size = (_spectrum_stack->get_sample_num()/2);
         const double view_off = full_size * _offset;
-        const int view_size = full_size*_scale;
+        const double view_size = full_size*_scale;
         const double scale = height / (_vmax - _vmin);
         const double pixels_per_sample = width/view_size;
         double x = (_hover_index-view_off)*pixels_per_sample;
@@ -492,6 +509,12 @@ void SpectrumTrace::paint_fore(QPainter &p, int left, int right, QColor fore, QC
         p.setBrush(fore);
         p.drawEllipse(_hover_point, HoverPointSize, HoverPointSize);
     }
+}
+
+void SpectrumTrace::paint_label(QPainter &p, int right, const QPoint pt, QColor fore)
+{
+    update_colour();
+    Trace::paint_label(p, right, pt, fore);
 }
 
 void SpectrumTrace::paint_type_options(QPainter &p, int right, const QPoint pt, QColor fore)

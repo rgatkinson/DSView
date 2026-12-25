@@ -138,7 +138,7 @@ class Decoder(srd.Decoder):
             self.putp(['Power Control Hold-off: %dms' % self.packet[1],
                        'PCH: %d' % self.packet[1], 'PCH'])
         elif self.packet[0] == 0x51: # Configuration
-            powerclass = (self.packet[1] & 0xc0) >> 7
+            powerclass = (self.packet[1] & 0xc0) >> 6
             maxpower = self.packet[1] & 0x3f
             prop = (self.packet[3] & 0x80) >> 7
             count = self.packet[3] & 0x07
@@ -159,7 +159,7 @@ class Decoder(srd.Decoder):
                        'Device = %s' % (version, mancode, devid),
                        'ID: %s %s %s' % (version, mancode, devid), 'ID'])
         elif self.packet[0] == 0x81: # Extended Identification
-            edevid = '%02x%02x%02x%02x%02x%02x%02x%02x' % self.packet[1:-1]
+            edevid = '%02x%02x%02x%02x%02x%02x%02x%02x' % tuple(self.packet[1:-1])
             self.putp(['Extended Identification: %s' % edevid,
                        'EI: %s' % edevid, 'EI'])
         elif self.packet[0] in (0x18, 0x19, 0x28, 0x29, 0x38, 0x48, 0x58, 0x68,
@@ -170,7 +170,7 @@ class Decoder(srd.Decoder):
         self.put(self.bytesi[-1], self.samplenum, self.out_ann,
                  [6, ['Checksum OK', 'OK']] if \
                  calc_checksum(self.packet) == self.packet[-1]
-                 else [6, ['Checksum error', 'ERR']])
+                 else [7, ['Checksum error', 'ERR']])
 
     def process_byte(self):
         self.put(self.bytestart, self.bitsi[0], self.out_ann,

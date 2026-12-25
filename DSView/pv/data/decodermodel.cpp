@@ -72,7 +72,7 @@ QVariant DecoderModel::data(const QModelIndex &index, int role) const
         if (_decoder_stack) {
             pv::data::decode::Annotation ann;
             if (_decoder_stack->list_annotation(&ann, index.column(), index.row())) {
-                return ann.annotations().at(0);
+                return ann.first_text();
             }
         }
     }

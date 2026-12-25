@@ -144,15 +144,13 @@ class Decoder(srd.Decoder):
                 self.reset()
                 return
 
-            # Output command and parity annotations
+            # Output type annotation
             if (type == frame_type_16bit_pos):
                 self.put_ann(type_ss, type_es, ann_type, ['16 bit Position Frame', '16 bit Pos', 'Pos', 'P'])
             if (type == frame_type_18bit_pos):
                 self.put_ann(type_ss, type_es, ann_type, ['18 bit Position Frame', '18 bit Pos', 'Pos', 'P'])
             if (type == frame_type_command):
                 self.put_ann(type_ss, type_es, ann_type, ['Command Frame', 'Command', 'C'])
-
-            self.put_ann(par_ss, par_es, ann_parity, parity_status)
 
             # Output value
             if (type == frame_type_16bit_pos) or (type == frame_type_18bit_pos):
@@ -166,7 +164,7 @@ class Decoder(srd.Decoder):
                    pos = pos if pos < 32768 else pos - 65536
                else:
                    count = 17
-                   for ss, es, value in self.bits[3:19]:
+                   for ss, es, value in self.bits[1:19]:
                        pos |= value << count
                        count -= 1
                    pos = pos if pos < 131072 else pos - 262144
@@ -189,6 +187,9 @@ class Decoder(srd.Decoder):
                    param |= value << count
                    count -= 1
                self.put_ann(cmd_es, par_ss, ann_parameter, ['Parameter 0x%X / %d' % (param, param), '0x%X / %d' % (param, param),'0x%X' % param])
+
+            # Output parity, the last bit of the frame
+            self.put_ann(par_ss, par_es, ann_parity, parity_status)
 
             self.reset()
 

@@ -115,6 +115,8 @@ private:
 
     LRESULT hitTest(HWND hWnd, WPARAM wParam, LPARAM lParam);
 
+    void sendKeyToView(bool pressed, WPARAM wParam, LPARAM lParam);
+
 private: 
     MainFrame*  _childWidget;
     HWND        _childWindow;

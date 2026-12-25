@@ -36,7 +36,7 @@ struct context {
 	GArray *channelindices;
 	uint8_t *prevsample;
 	gboolean header_done;
-	int period;
+	uint64_t period; /* Units of the time stamps in a second. */
 	int *channel_index;
 	uint64_t samplerate;
 	uint64_t samplecount;
@@ -103,11 +103,11 @@ static GString *gen_header(const struct sr_output *o)
 	GSList *l;
 	time_t t;
     int num_channels, i, p;
-	char *samplerate_s, *frequency_s, *timestamp;
+	char *samplerate_s, *frequency_s, *timestamp, *name;
 
 	ctx = o->priv;
 	header = g_string_sized_new(512);
-	num_channels = g_slist_length(o->sdi->channels);
+	num_channels = o->device_channel_num;
 
 	/* timestamp */
 	t = time(NULL);
@@ -146,7 +146,14 @@ static GString *gen_header(const struct sr_output *o)
 		ctx->period = SR_MHZ(1);
 	else
 		ctx->period = SR_KHZ(1);
-	frequency_s = sr_period_string(ctx->period);
+	/* Pulses would get different widths if a sample took, say, 2.5 units. */
+	while (ctx->samplerate != 0 && ctx->period % ctx->samplerate != 0
+			&& ctx->period < SR_GHZ(1000))
+		ctx->period *= 1000;
+	if (ctx->period == SR_GHZ(1000))
+		frequency_s = g_strdup("1 ps"); /* sr_period_string() has no picoseconds. */
+	else
+		frequency_s = sr_period_string(ctx->period);
 	g_string_append_printf(header, "$timescale %s $end\n", frequency_s);
 	g_free(frequency_s);
 
@@ -161,14 +168,27 @@ static GString *gen_header(const struct sr_output *o)
 			continue;
 		if (!ch->enabled)
 			continue;
+		/* A space would end the name. */
+		name = g_strdelimit(g_strdup(ch->name), " \t\r\n", '_');
 		g_string_append_printf(header, "$var wire 1 %c %s $end\n",
-                (char)('!' + p), ch->name);
+                (char)('!' + p), name);
+		g_free(name);
         p++;
 	}
 
 	g_string_append(header, "$upscope $end\n$enddefinitions $end\n");
 
 	return header;
+}
+
+/* The time stamp of a sample. */
+static uint64_t sample_time(const struct context *ctx, uint64_t sample)
+{
+	uint64_t seconds = sample / ctx->samplerate;
+	uint64_t rest = sample % ctx->samplerate;
+
+	return seconds * ctx->period
+		+ (uint64_t)((double)rest * ctx->period / ctx->samplerate + 0.5);
 }
 
 static int receive(const struct sr_output *o, const struct sr_datafeed_packet *packet,
@@ -237,9 +257,8 @@ static int receive(const struct sr_output *o, const struct sr_datafeed_packet *p
 
 				/* Output timestamp of subsequent signal changes. */
 				if (!timestamp_written)
-					g_string_append_printf(*out, "#%.0f",
-						(double)ctx->samplecount /
-							ctx->samplerate * ctx->period);
+					g_string_append_printf(*out, "#%llu",
+						(u64_t)sample_time(ctx, ctx->samplecount));
 
 				/* Output which signal changed to which value. */
 				g_string_append_c(*out, ' ');
@@ -259,8 +278,8 @@ static int receive(const struct sr_output *o, const struct sr_datafeed_packet *p
 	case SR_DF_END:
 		/* Write final timestamp as length indicator. */
 		*out = g_string_sized_new(512);
-		g_string_printf(*out, "#%.0f\n",
-				(double)ctx->samplecount / ctx->samplerate * ctx->period);
+		g_string_printf(*out, "#%llu\n",
+				(u64_t)sample_time(ctx, ctx->samplecount));
 		break;
 	}
 

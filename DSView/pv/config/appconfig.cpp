@@ -99,7 +99,7 @@ static void setFiled(const char *key, QSettings &st, bool f){
 
 static void getFiled(const char *key, QSettings &st, float &f, float dv)
 {
-    f = st.value(key, dv).toInt();
+    f = st.value(key, dv).toFloat();
 }
 
 static void setFiled(const char *key, QSettings &st, float f)
@@ -112,7 +112,6 @@ static void _loadApp(AppOptions &o, QSettings &st)
 {
     st.beginGroup("Application"); 
     getFiled("quickScroll", st, o.quickScroll, true);
-    getFiled("warnofMultiTrig", st, o.warnofMultiTrig, true);
     getFiled("originalData", st, o.originalData, false);
     getFiled("ableSaveLog", st, o.ableSaveLog, false);
     getFiled("appendLogMode", st, o.appendLogMode, false);
@@ -125,7 +124,7 @@ static void _loadApp(AppOptions &o, QSettings &st)
     getFiled("autoScrollLatestData", st, o.autoScrollLatestData, true);
     getFiled("version", st, o.version, 1);
 
-    o.warnofMultiTrig = true;
+    o.warnofMultiTrig = true; // Can only be switched off until the program ends.
 
     QString fmt;
     getFiled("protocalFormats", st, fmt, "");
@@ -149,7 +148,6 @@ static void _saveApp(AppOptions &o, QSettings &st)
 {
     st.beginGroup("Application");
     setFiled("quickScroll", st, o.quickScroll);
-    setFiled("warnofMultiTrig", st, o.warnofMultiTrig);
     setFiled("originalData", st, o.originalData);
     setFiled("ableSaveLog", st, o.ableSaveLog);
     setFiled("appendLogMode", st, o.appendLogMode);
@@ -383,12 +381,9 @@ void AppConfig::SetProtocolFormat(const std::string &protocolName, const std::st
 
     if (!bChange)
     {
-        if (appOptions.m_protocolFormats.size() > MAX_PROTOCOL_FORMAT_LIST)
+        while (appOptions.m_protocolFormats.size() >= MAX_PROTOCOL_FORMAT_LIST)
         {
-            while (appOptions.m_protocolFormats.size() < MAX_PROTOCOL_FORMAT_LIST)
-            {
-                appOptions.m_protocolFormats.erase(appOptions.m_protocolFormats.begin());
-            }
+            appOptions.m_protocolFormats.erase(appOptions.m_protocolFormats.begin());
         }
         appOptions.m_protocolFormats.push_back(StringPair(protocolName, value));
         bChange = true;

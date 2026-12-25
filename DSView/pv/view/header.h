@@ -26,6 +26,7 @@
 
 #include <list>
 #include <utility>
+#include <QPointer>
 #include <QWidget>
 #include "../ui/uimanager.h"
 #include "../dock/keywordlineedit.h"
@@ -75,6 +76,12 @@ public:
     int get_nameEditWidth();
     void header_resize();
 
+    /**
+     * Lets go of traces that are no longer shown: those that follow the mouse, and the one
+     * whose name is being edited.
+     */
+    void drop_deleted_traces();
+
     inline bool mouse_is_down(){
         return _mouse_is_down;
     }
@@ -98,8 +105,9 @@ private:
 	QPoint _mouse_point;
 	QPoint _mouse_down_point;
     PopupLineEdit *nameEdit;
-    std::list<std::pair<Trace*, int> > _drag_traces;
-    Trace *_context_trace;
+    // A trace can be deleted at any time, also by the decode thread.
+    std::list<std::pair<QPointer<Trace>, int> > _drag_traces;
+    QPointer<Trace> _context_trace;
     bool    _mouse_is_down;
 };
 

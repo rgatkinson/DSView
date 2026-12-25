@@ -122,7 +122,8 @@ class Decoder(srd.Decoder):
 #			self.put(self.byte_start, self.es_block, self.out_ann, [4, ["%s" % "Header"]])
 
 		self.byte_cnt += 1
-		if(self.byte_cnt > 18):
+		# If the CRC ends with five ones, one more stuffed bit follows it.
+		if(self.byte_cnt > 18 and self.bit_one_cnt != 5):
 			self.bit_stuffing = False
 			
 
@@ -147,6 +148,8 @@ class Decoder(srd.Decoder):
 		else:
 			bstuff = 1
 			self.put(self.ss_block, self.es_block, self.out_ann, [ann_bit_stuff, ["%s" % "S"]])
+			if(self.byte_cnt > 18):
+				self.bit_stuffing = False
 		
 		if value == 0:
 			self.bit_one_cnt = 0
@@ -228,7 +231,7 @@ class Decoder(srd.Decoder):
 				is_upper = False
 				out = ""
 				while (len(self.nible) > 0):
-					ch1 = self.nible[3] << 8 | self.nible[1] << 4 | self.nible[0];
+					ch1 = self.nible[3] << 8 | self.nible[0] << 4 | self.nible[1];
 					ch2 = self.nible[4] << 8 | self.nible[5] << 4 | self.nible[2];
 					out += "%04u %04u" % (ch1, ch2)
 					for x in range(0, 6):

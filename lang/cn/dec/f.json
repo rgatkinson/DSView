@@ -84,6 +84,10 @@
         "text": "远程使能"
     },
     {
+        "id": "dec_gpib_opt_sample_total",
+        "text": "采样总数"
+    },
+    {
         "id": "dec_graycode_opt_edges",
         "text": "跳变沿"
     },
@@ -250,6 +254,10 @@
     {
         "id": "dec_ir_nec_opt_cd_freq",
         "text": "载波频率"
+    },
+    {
+        "id": "dec_ir_nec_opt_extended",
+        "text": "扩展NEC协议"
     },
     {
         "id": "dec_ir_rc5_chan_ir",

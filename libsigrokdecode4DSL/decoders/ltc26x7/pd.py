@@ -92,6 +92,11 @@ class Decoder(srd.Decoder):
             nums.append(0)
         return list(reversed(nums))
 
+    def is_ltc26x7_addr(self, addr):
+        # CA2 to CA0 select one of the 7-bit addresses 0x10 to 0x13, 0x20 to
+        # 0x23 and so on up to 0x72. 0x73 is the global address.
+        return 0x10 <= addr <= 0x73 and (addr & 0x0C) == 0
+
     def handle_slave_addr(self, data):
         if data == 0x73:
             ann = ['Global address', 'Global addr', 'Glob addr', 'GA']
@@ -123,20 +128,22 @@ class Decoder(srd.Decoder):
         self.dac_val = (data & 0x0F)
         sm = (self.ss + self.es) // 2
 
-        self.put(self.ss, sm, self.out_ann, [1, commands[cmd_val]])
-        self.put(sm, self.es, self.out_ann, [2, addresses[self.dac_val]])
+        self.put(self.ss, sm, self.out_ann, [1, commands.get(cmd_val,
+            ['Unknown command (0x%X)' % cmd_val, 'Unknown (0x%X)' % cmd_val])])
+        self.put(sm, self.es, self.out_ann, [2, addresses.get(self.dac_val,
+            ['Unknown address (0x%X)' % self.dac_val, 'Unknown (0x%X)' % self.dac_val])])
 
     def handle_data(self, data):
         self.data = (self.data << 8) & 0xFF00
         self.data += data
         if self.options['chip'] == 'ltc2617':
             self.data = (self.data >> 2)
-            self.data = (self.options['vref'] * self.data) / 0x3FFF
+            self.data = (self.options['vref'] * self.data) / 0x4000
         elif self.options['chip'] == 'ltc2627':
             self.data = (self.data >> 4)
-            self.data = (self.options['vref'] * self.data) / 0x0FFF
+            self.data = (self.options['vref'] * self.data) / 0x1000
         else:
-            self.data = (self.options['vref'] * self.data) / 0xFFFF
+            self.data = (self.options['vref'] * self.data) / 0x10000
         ann = []
         for format in input_voltage_format:
             ann.append(format % self.data)
@@ -145,7 +152,7 @@ class Decoder(srd.Decoder):
         if self.dac_val == 0x0F: # All DACs (A and B).
             self.put(self.ss, self.es, self.out_ann, [3 + 0, ann])
             self.put(self.ss, self.es, self.out_ann, [3 + 1, ann])
-        else:
+        elif self.dac_val in addresses:
             self.put(self.ss, self.es, self.out_ann, [3 + self.dac_val, ann])
 
     def decode(self, ss, es, data):
@@ -153,14 +160,16 @@ class Decoder(srd.Decoder):
         self.es = es
 
         # State machine.
-        if self.state == 'IDLE':
-            # Wait for an I²C START condition.
-            if cmd != 'START':
-                return
+        if cmd in ('START', 'START REPEAT'):
+            self.ss = -1
             self.state = 'GET SLAVE ADDR'
         elif self.state == 'GET SLAVE ADDR':
             # Wait for an address write operation.
             if cmd != 'ADDRESS WRITE':
+                return
+            if not self.is_ltc26x7_addr(databyte):
+                # Another chip, wait for the next START condition.
+                self.state = 'IDLE'
                 return
             self.ss = ss
             self.handle_slave_addr(databyte)

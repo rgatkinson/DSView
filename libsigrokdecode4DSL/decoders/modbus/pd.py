@@ -25,6 +25,16 @@ RX = 0
 TX = 1
 rxtx_channels = ('RX', 'TX')
 
+# Some instruction manuals use a long form name for addresses. By function code,
+# the name of address 0 of the coils, discrete inputs, input registers or
+# holding registers that the function reads or writes.
+long_address_offsets = {
+    1: 1, 5: 1, 15: 1,
+    2: 10001,
+    4: 30001,
+    3: 40001, 6: 40001, 16: 40001, 22: 40001, 23: 40001,
+}
+
 class No_more_data(Exception):
     '''This exception is a signal that we should stop parsing an ADU as there
     is no more data to parse.'''
@@ -112,10 +122,9 @@ class Modbus_ADU:
                   message.format(self.data[-1].data))
 
     def close(self, message_overflow):
-        '''Function to be called when next message is started. As there is
-        always space between one message and the next, we can use that space
-        for errors at the end.'''
-        # TODO: Figure out how to make this happen for last message.
+        '''Function to be called when next message is started, or at the end
+        of the capture. As there is always space between one message and the
+        next, we can use that space for errors at the end.'''
         data = self.data
         if len(data) < self.minimum_length:
             if len(data) == 0:
@@ -189,7 +198,8 @@ class Modbus_ADU:
 
         address = self.half_word(2)
         self.puti(3, 'address',
-            'Address 0x{:X} / {:d}'.format(address, address + 10000))
+            'Address 0x{:X} / {:d}'.format(address,
+                                           address + long_address_offsets[5]))
 
         raw_value = self.half_word(4)
         value = 'Invalid Coil Value'
@@ -209,7 +219,8 @@ class Modbus_ADU:
 
         address = self.half_word(2)
         self.puti(3, 'address',
-            'Address 0x{:X} / {:d}'.format(address, address + 30000))
+            'Address 0x{:X} / {:d}'.format(address,
+                                           address + long_address_offsets[6]))
 
         value = self.half_word(4)
         value_formatted = 'Register Value 0x{0:X} / {0:d}'.format(value)
@@ -262,7 +273,8 @@ class Modbus_ADU:
 
         address = self.half_word(2)
         self.puti(3, 'address',
-            'Address 0x{:X} / {:d}'.format(address, address + 30001))
+            'Address 0x{:X} / {:d}'.format(address,
+                                           address + long_address_offsets[22]))
 
         self.half_word(4) # To make sure we don't oveflow data.
         and_mask_1 = data[4].data
@@ -310,7 +322,7 @@ class Modbus_ADU_SC(Modbus_ADU):
             if 1 <= server_id <= 247:
                 message = 'Slave ID: {}'.format(server_id)
             else:
-                message = 'Slave ID {} is invalid'
+                message = 'Slave ID {} is invalid'.format(server_id)
             self.puti(0, 'server-id', message)
 
             function = data[1].data
@@ -336,7 +348,7 @@ class Modbus_ADU_SC(Modbus_ADU):
                 self.parse_report_server_id()
             elif function == 22:
                 self.parse_mask_write_register()
-            elif function in {21, 21, 24, 43}:
+            elif function in {20, 21, 24, 43}:
                 self.parse_not_implemented()
             elif function > 0x80:
                 self.parse_error()
@@ -354,7 +366,7 @@ class Modbus_ADU_SC(Modbus_ADU):
             pass
 
     def parse_read_bits(self):
-        self.mimumum_length = 5
+        self.minimum_length = 5
 
         data = self.data
         function = data[1].data
@@ -374,7 +386,7 @@ class Modbus_ADU_SC(Modbus_ADU):
         self.check_crc(bytecount + 4)
 
     def parse_read_registers(self):
-        self.mimumum_length = 5
+        self.minimum_length = 5
 
         data = self.data
 
@@ -406,7 +418,7 @@ class Modbus_ADU_SC(Modbus_ADU):
         self.check_crc(bytecount + 4)
 
     def parse_read_exception_status(self):
-        self.mimumum_length = 5
+        self.minimum_length = 5
 
         self.puti(1, 'function', 'Function 7: Read Exception Status')
         exception_status = self.data[2].data
@@ -415,7 +427,7 @@ class Modbus_ADU_SC(Modbus_ADU):
         self.check_crc(4)
 
     def parse_get_comm_event_counter(self):
-        self.mimumum_length = 8
+        self.minimum_length = 8
 
         self.puti(1, 'function', 'Function 11: Get Comm Event Counter')
 
@@ -432,7 +444,7 @@ class Modbus_ADU_SC(Modbus_ADU):
         self.check_crc(7)
 
     def parse_get_comm_event_log(self):
-        self.mimumum_length = 11
+        self.minimum_length = 11
         self.puti(1, 'function', 'Function 12: Get Comm Event Log')
 
         data = self.data
@@ -441,7 +453,7 @@ class Modbus_ADU_SC(Modbus_ADU):
         self.puti(2, 'length', 'Bytecount: {}'.format(bytecount))
         # The bytecount is the length of everything except the slaveID,
         # function code, bytecount and CRC.
-        self.mimumum_length = 5 + bytecount
+        self.minimum_length = 5 + bytecount
 
         status = self.half_word(3)
         if status == 0x0000:
@@ -465,17 +477,15 @@ class Modbus_ADU_SC(Modbus_ADU):
     def parse_write_multiple(self):
         '''Function 15 and 16 are almost the same, so we can parse them both
         using one function.'''
-        self.mimumum_length = 8
+        self.minimum_length = 8
 
         function = self.data[1].data
         if function == 15:
             data_unit = 'Coils'
             max_outputs = 0x07B0
-            long_address_offset = 10001
         elif function == 16:
             data_unit = 'Registers'
             max_outputs = 0x007B
-            long_address_offset = 30001
 
         self.puti(1, 'function',
             'Function {}: Write Multiple {}'.format(function, data_unit))
@@ -483,7 +493,7 @@ class Modbus_ADU_SC(Modbus_ADU):
         starting_address = self.half_word(2)
         # Some instruction manuals use a long form name for addresses, this is
         # listed here for convienience.
-        address_name = long_address_offset + starting_address
+        address_name = long_address_offsets[function] + starting_address
         self.puti(3, 'address',
             'Start at address 0x{:X} / {:d}'.format(starting_address,
                                                     address_name))
@@ -508,11 +518,12 @@ class Modbus_ADU_SC(Modbus_ADU):
         # 1 byte Run Indicator Status (counts for bytecount)
         # bytecount - 2 bytes of device specific data (counts for bytecount)
         # 2 bytes of CRC
-        self.mimumum_length = 7
+        self.minimum_length = 7
         data = self.data
         self.puti(1, 'function', 'Function 17: Report Server ID')
 
         bytecount = data[2].data
+        self.minimum_length = 5 + bytecount
         self.puti(2, 'length', 'Data is {} bytes long'.format(bytecount))
 
         self.puti(3, 'data', 'serverID: {}'.format(data[3].data))
@@ -533,7 +544,7 @@ class Modbus_ADU_SC(Modbus_ADU):
 
     def parse_error(self):
         '''Parse a Modbus error message.'''
-        self.mimumum_length = 5
+        self.minimum_length = 5
         # The function code of an error is always 0x80 above the function call
         # that caused it.
         functioncode = self.data[1].data - 0x80
@@ -601,21 +612,23 @@ class Modbus_ADU_CS(Modbus_ADU):
             function = data[1].data
             if function >= 1 and function <= 4:
                 self.parse_read_data_command()
-            if function == 5:
+            elif function == 5:
                 self.parse_write_single_coil()
-            if function == 6:
+            elif function == 6:
                 self.parse_write_single_register()
-            if function in {7, 11, 12, 17}:
+            elif function in {7, 11, 12, 17}:
                 self.parse_single_byte_request()
             elif function == 8:
                 self.parse_diagnostics()
-            if function in {15, 16}:
+            elif function in {15, 16}:
                 self.parse_write_multiple()
             elif function == 22:
                 self.parse_mask_write_register()
             elif function == 23:
                 self.parse_read_write_registers()
-            elif function in {21, 21, 24, 43}:
+            elif function == 20:
+                self.parse_read_file_record()
+            elif function in {21, 24, 43}:
                 self.parse_not_implemented()
             else:
                 self.puti(1, 'error',
@@ -649,8 +662,8 @@ class Modbus_ADU_CS(Modbus_ADU):
         starting_address = self.half_word(2)
         # Some instruction manuals use a long form name for addresses, this is
         # listed here for convienience.
-        # Example: holding register 60 becomes 30061.
-        address_name = 10000 * function + 1 + starting_address
+        # Example: holding register 60 becomes 40061.
+        address_name = long_address_offsets[function] + starting_address
         self.puti(3, 'address',
             'Start at address 0x{:X} / {:d}'.format(starting_address,
                                                     address_name))
@@ -675,19 +688,17 @@ class Modbus_ADU_CS(Modbus_ADU):
     def parse_write_multiple(self):
         '''Function 15 and 16 are almost the same, so we can parse them both
         using one function.'''
-        self.mimumum_length = 9
+        self.minimum_length = 9
 
         function = self.data[1].data
         if function == 15:
             data_unit = 'Coils'
             max_outputs = 0x07B0
             ratio_bytes_data = 1/8
-            long_address_offset = 10001
         elif function == 16:
             data_unit = 'Registers'
             max_outputs = 0x007B
             ratio_bytes_data = 2
-            long_address_offset = 30001
 
         self.puti(1, 'function',
             'Function {}: Write Multiple {}'.format(function, data_unit))
@@ -695,7 +706,7 @@ class Modbus_ADU_CS(Modbus_ADU):
         starting_address = self.half_word(2)
         # Some instruction manuals use a long form name for addresses, this is
         # listed here for convienience.
-        address_name = long_address_offset + starting_address
+        address_name = long_address_offsets[function] + starting_address
         self.puti(3, 'address',
             'Start at address 0x{:X} / {:d}'.format(starting_address,
                                                     address_name))
@@ -717,7 +728,7 @@ class Modbus_ADU_CS(Modbus_ADU):
             self.puti(6, 'error',
                 'Bad byte count, is {}, should be {}'.format(bytecount,
                                                              proper_bytecount))
-        self.mimumum_length = bytecount + 9
+        self.minimum_length = bytecount + 9
 
         self.putl('data', 'Value 0x{:X}', 6 + bytecount)
 
@@ -781,8 +792,8 @@ class Modbus_ADU_CS(Modbus_ADU):
         starting_address = self.half_word(2)
         # Some instruction manuals use a long form name for addresses, this is
         # listed here for convienience.
-        # Example: holding register 60 becomes 30061.
-        address_name = 30001 + starting_address
+        # Example: holding register 60 becomes 40061.
+        address_name = long_address_offsets[23] + starting_address
         self.puti(3, 'address',
             'Read starting at address 0x{:X} / {:d}'.format(starting_address,
                                                             address_name))
@@ -790,6 +801,7 @@ class Modbus_ADU_CS(Modbus_ADU):
         self.puti(5, 'length', 'Read {:d} units of data'.format(self.half_word(4)))
 
         starting_address = self.half_word(6)
+        address_name = long_address_offsets[23] + starting_address
         self.puti(7, 'address',
             'Write starting at address 0x{:X} / {:d}'.format(starting_address,
                                                              address_name))
@@ -806,7 +818,7 @@ class Modbus_ADU_CS(Modbus_ADU):
             self.puti(10, 'error',
                 'Bad byte count, is {}, should be {}'.format(bytecount,
                                                              proper_bytecount))
-        self.mimumum_length = bytecount + 13
+        self.minimum_length = bytecount + 13
 
         self.putl('data', 'Data, value 0x{:02X}', 10 + bytecount)
 
@@ -848,7 +860,7 @@ class Decoder(srd.Decoder):
         {'id': 'scchannel', 'desc': 'Server -> client channel',
             'default': rxtx_channels[0], 'values': rxtx_channels, 'idn':'dec_modbus_opt_scchannel'},
         {'id': 'cschannel', 'desc': 'Client -> server channel',
-            'default': rxtx_channels[1], 'values': rxtx_channels, 'idn':'dec_modbus_opt_cschannel'},
+            'default': rxtx_channels[0], 'values': rxtx_channels, 'idn':'dec_modbus_opt_cschannel'},
         {'id': 'framegap', 'desc': 'Inter-frame bit gap', 'default': 28, 'idn':'dec_modbus_opt_framegap'},
     )
 
@@ -926,6 +938,12 @@ class Decoder(srd.Decoder):
             ADU.startNewFrame = True
             # Restart this function, it will make a new ADU for us.
             self.decode_adu(ss, es, data, direction)
+
+    def end(self):
+        # There is no next message that closes the last one.
+        for ADU in (self.ADUSc, self.ADUCs):
+            if ADU is not None and len(ADU.data) > 0:
+                ADU.close(ADU.data[-1].end + self.bitlength * 3)
 
     def decode(self, ss, es, data):
         ptype, rxtx, pdata = data

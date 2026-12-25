@@ -38,7 +38,7 @@
 
 #include "../../log.h"
 
-extern char DS_USR_PATH[500];
+extern char DS_USR_PATH[DS_MAX_PATH_SIZE];
 
 static uint64_t samplerates_file[1];
 static uint64_t samplecounts_file[1];
@@ -165,22 +165,24 @@ static int vdev_init(struct sr_dev_inst *sdi)
     return SR_OK;
 }
 
-static void dso_status_update(struct session_vdev *vdev)
+/**
+ * Measure one channel, and put the results into the fields of channel 0.
+ * The samples are those of a packet, in which it has every channels-th one.
+ */
+static void dso_measure_channel(struct sr_status *status, const uint8_t *samples, int count, int channels, int hw_offset)
 {
-    struct sr_status *status = (struct sr_status*)&vdev->mstatus;
-    struct session_packet_buffer *pack_buffer = vdev->packet_buffer;
-
     uint8_t ch_max = DSO_MID_VAL;
     uint8_t ch_min = DSO_MID_VAL;
     uint32_t total_val = 0;
+    uint64_t total_square = 0;
 
-    gboolean temp_plevel;
+    gboolean temp_plevel = FALSE;
     gboolean first_plevel = FALSE;
     uint32_t temp_llen = 0;
 
-    for(int i = 0 ; i<DSO_PACKET_LEN ; i += 2)
+    for(int i = 0 ; i<count ; i++)
     {
-        uint8_t val = *(uint8_t*)(pack_buffer->post_buf +i);
+        uint8_t val = samples[i * channels];
         if (val >  ch_max){
             ch_max = val;
         }
@@ -188,102 +190,195 @@ static void dso_status_update(struct session_vdev *vdev)
             ch_min = val;
         }
     }
-    status->ch0_max = status->ch1_max = status->ch0_high_level = status->ch1_high_level = ch_max;
-    status->ch0_min = status->ch1_min = status->ch0_low_level = status->ch1_low_level = ch_min;
+    status->ch0_max = status->ch0_high_level = ch_max;
+    status->ch0_min = status->ch0_low_level = ch_min;
 
-    status->ch0_cyc_tlen = status->ch1_cyc_tlen = 0;
-    status->ch0_cyc_llen = status->ch1_cyc_llen = 0;
-    status->ch0_cyc_cnt = status->ch1_cyc_cnt = 0;
-    status->ch0_cyc_rlen =  status->ch1_cyc_rlen = 0;
-    status->ch0_cyc_flen =  status->ch1_cyc_flen = 0;
-    status->ch0_cyc_plen =  status->ch1_cyc_plen = 0;
+    status->ch0_cyc_tlen = 0;
+    status->ch0_cyc_llen = 0;
+    status->ch0_cyc_cnt = 0;
+    status->ch0_cyc_rlen = 0;
+    status->ch0_cyc_flen = 0;
+    status->ch0_cyc_plen = 0;
 
-    status->ch0_level_valid = status->ch1_level_valid = 1;
-    status->ch0_acc_mean = status->ch1_acc_mean =  0;
+    status->ch0_level_valid = 1;
 
-    for(uint16_t i = 0 ; i<DSO_PACKET_LEN ; i += 2)
+    for(int i = 0 ; i<count ; i++)
     {
-        if(i <= pack_buffer->post_len || vdev->instant)
+        uint8_t val = samples[i * channels];
+        if (first_plevel)
         {
-            uint8_t val = *(uint8_t*)(pack_buffer->post_buf +i);
-            if (first_plevel)
+            if(val <= DSO_MID_VAL)
             {
-                if(val <= DSO_MID_VAL)
-                {
-                    status->ch0_cyc_plen++;
-                    status->ch1_cyc_plen++;
-                }
-                temp_llen++;
+                status->ch0_cyc_plen++;
+            }
+            temp_llen++;
 
-                if(temp_plevel)
+            if(temp_plevel)
+            {
+                status->ch0_cyc_rlen++;
+                if(val == ch_max)
                 {
-                    status->ch0_cyc_rlen++;
-                    status->ch1_cyc_rlen++;
-                    if(val == ch_max)
+                    temp_plevel = !temp_plevel;
+                    if(status->ch0_plevel == temp_plevel)
                     {
-                        temp_plevel = !temp_plevel;
-                        if(status->ch0_plevel == temp_plevel)
-                        {
-                            status->ch0_cyc_cnt++;
-                            status->ch1_cyc_cnt++;
-                            status->ch0_cyc_tlen = status->ch1_cyc_tlen += temp_llen;
-                            status->ch0_cyc_llen = status->ch1_cyc_llen = 0;
-                            temp_llen = 0;
-                        }
-                        else{
-                            status->ch0_cyc_llen = status->ch1_cyc_llen = temp_llen;
-                        }
+                        status->ch0_cyc_cnt++;
+                        status->ch0_cyc_tlen += temp_llen;
+                        status->ch0_cyc_llen = 0;
+                        temp_llen = 0;
                     }
-                }
-                else
-                {
-                    status->ch0_cyc_flen++;
-                    status->ch1_cyc_flen++;
-                    if(val == ch_min)
-                    {
-                        temp_plevel = !temp_plevel;
-                        if(status->ch0_plevel == temp_plevel)
-                        {
-                            status->ch0_cyc_cnt++;
-                            status->ch1_cyc_cnt++;
-                            status->ch0_cyc_tlen = status->ch1_cyc_tlen += temp_llen;
-                            status->ch0_cyc_llen = status->ch1_cyc_llen = 0;
-                            temp_llen = 0;
-                        }
-                        else{
-                            status->ch0_cyc_llen = status->ch1_cyc_llen = temp_llen;
-                        }
+                    else{
+                        status->ch0_cyc_llen = temp_llen;
                     }
                 }
             }
             else
             {
-                if(val == ch_max || val == ch_min)
+                status->ch0_cyc_flen++;
+                if(val == ch_min)
                 {
-                    if(val == ch_max){
-                        temp_plevel = status->ch0_plevel = status->ch1_plevel = FALSE;
+                    temp_plevel = !temp_plevel;
+                    if(status->ch0_plevel == temp_plevel)
+                    {
+                        status->ch0_cyc_cnt++;
+                        status->ch0_cyc_tlen += temp_llen;
+                        status->ch0_cyc_llen = 0;
+                        temp_llen = 0;
                     }
                     else{
-                        temp_plevel = status->ch0_plevel = status->ch1_plevel = TRUE;
+                        status->ch0_cyc_llen = temp_llen;
                     }
-                    first_plevel = TRUE;
                 }
             }
-            total_val += val;
         }
         else
-            break;
+        {
+            if(val == ch_max || val == ch_min)
+            {
+                if(val == ch_max){
+                    temp_plevel = status->ch0_plevel = FALSE;
+                }
+                else{
+                    temp_plevel = status->ch0_plevel = TRUE;
+                }
+                first_plevel = TRUE;
+            }
+        }
+        total_val += val;
+        total_square += (val - hw_offset) * (val - hw_offset);
     }
-    status->ch0_cyc_rlen = status->ch1_cyc_rlen /=2;
-    status->ch0_cyc_flen = status->ch1_cyc_flen /=2;
 
-    if(vdev->sample_generator != PATTERN_RANDOM){
-        status->ch0_acc_mean = status->ch1_acc_mean =  DSO_MID_VAL*pack_buffer->post_len/2;
+    // If one channel is on alone, DsoSignal takes the times for numbers of sample pairs.
+    status->ch0_cyc_tlen /= DSO_DEFAULT_NUM_PROBE / channels;
+    status->ch0_cyc_llen /= DSO_DEFAULT_NUM_PROBE / channels;
+    status->ch0_cyc_plen /= DSO_DEFAULT_NUM_PROBE / channels;
+    status->ch0_cyc_rlen /= DSO_DEFAULT_NUM_PROBE / channels * 2;
+    status->ch0_cyc_flen /= DSO_DEFAULT_NUM_PROBE / channels * 2;
+
+    status->ch0_acc_mean = total_val;
+    status->ch0_acc_square = total_square;
+}
+
+/**
+ * Measure the enabled channels, whose samples were sent.
+ */
+static void dso_status_update(const struct sr_dev_inst *sdi, const uint8_t *samples, int count)
+{
+    struct session_vdev *vdev = sdi->priv;
+    struct sr_status *status = &vdev->mstatus;
+    struct sr_status ch1;
+    struct sr_channel *probe;
+    GSList *l;
+
+    memset(&ch1, 0, sizeof(struct sr_status));
+
+    for (l = sdi->channels; l; l = l->next)
+    {
+        probe = l->data;
+        if(!probe->enabled){
+            continue;
+        }
+
+        if(probe->index == 0){
+            dso_measure_channel(status, samples++, count, vdev->enabled_probes, probe->hw_offset);
+            continue;
+        }
+
+        dso_measure_channel(&ch1, samples++, count, vdev->enabled_probes, probe->hw_offset);
+        status->ch1_max = ch1.ch0_max;
+        status->ch1_min = ch1.ch0_min;
+        status->ch1_cyc_cnt = ch1.ch0_cyc_cnt;
+        status->ch1_cyc_tlen = ch1.ch0_cyc_tlen;
+        status->ch1_cyc_plen = ch1.ch0_cyc_plen;
+        status->ch1_cyc_llen = ch1.ch0_cyc_llen;
+        status->ch1_level_valid = ch1.ch0_level_valid;
+        status->ch1_plevel = ch1.ch0_plevel;
+        status->ch1_low_level = ch1.ch0_low_level;
+        status->ch1_high_level = ch1.ch0_high_level;
+        status->ch1_cyc_rlen = ch1.ch0_cyc_rlen;
+        status->ch1_cyc_flen = ch1.ch0_cyc_flen;
+        status->ch1_acc_square = ch1.ch0_acc_square;
+        status->ch1_acc_mean = ch1.ch0_acc_mean;
     }
-    else{
-        status->ch0_acc_mean = status->ch1_acc_mean =  total_val;
+}
+
+/**
+ * Copy samples of the enabled channels out of the buffer, which always has those of both. The
+ * sample store takes a packet for the samples of the enabled channels, as the hardware sends it.
+ */
+static void dso_copy_samples(const struct sr_dev_inst *sdi, uint8_t *dest, uint64_t first, uint64_t count)
+{
+    struct session_vdev *vdev = sdi->priv;
+    const uint8_t *src = vdev->packet_buffer->post_buf;
+    struct sr_channel *probe = sdi->channels->data;
+    uint64_t index;
+    int order;
+
+    if(vdev->enabled_probes != 1)
+    {
+        memcpy(dest, src + first * DSO_DEFAULT_NUM_PROBE, count * DSO_DEFAULT_NUM_PROBE);
+        return;
     }
-    status->ch0_acc_square = status->ch1_acc_square =  ch_max*pack_buffer->post_len/2*7;
+
+    order = probe->enabled ? 0 : 1;
+
+    for(uint64_t i = first; i < first + count; i++)
+    {
+        index = i;
+        // The waves are made for up to 100 MHz, the most for two channels. One alone gets more.
+        if(vdev->samplerate > SR_MHZ(100)){
+            index = i * SR_MHZ(100) / vdev->samplerate;
+        }
+        *dest++ = src[index * DSO_DEFAULT_NUM_PROBE + order];
+    }
+}
+
+/**
+ * Set the level that 0 V has in the samples of a channel. It belongs to the samples, so this is
+ * done when they are made: a channel can be moved, or get another volts/div or coupling, while
+ * the capture is stopped.
+ */
+static void update_hw_offset(const struct sr_dev_inst *sdi, gboolean is_new_wave)
+{
+    struct sr_channel *ch;
+    GSList *l;
+
+    for (l = sdi->channels; l; l = l->next)
+    {
+        ch = l->data;
+        if(sdi->mode == DSO && ch->vdiv <= SR_mV(200))
+        {
+            // Here the wave is made for the channel's position.
+            if(is_new_wave){
+                ch->hw_offset = ch->offset;
+            }
+        }
+        else if(ch->coupling == 0){
+            ch->hw_offset = ANALOG_DC_COUL_OFFSET;
+        }
+        else{
+            ch->hw_offset = ANALOG_AC_COUL_OFFSET;
+        }
+    }
 }
 
 static void logic_adjust_samplerate(struct session_vdev * vdev)
@@ -410,67 +505,20 @@ static const char* get_pattern_name(uint8_t device_mode, int index)
 }
 
 /**
- * Read the header of a logic pattern file, and the samplerate in it.
- * Returns NULL if the file can't be read, or if its samplerate is of no use.
+ * Read the header of a logic pattern file, and the samplerate and the number of samples in it.
+ * Returns NULL if the file can't be read, or if one of these is of no use.
  */
-static GKeyFile *read_pattern_header(const char *path, uint64_t *samplerate)
+static GKeyFile *read_pattern_header(const char *path, uint64_t *samplerate, uint64_t *samplecount)
 {
     GKeyFile *kf;
-    unzFile archive;
-    char szFilePath[15];
-    unz_file_info64 fileInfo;
-    char *metafile;
 
-    archive = unzOpen64(path);
-    if (NULL == archive)
-    {
-        sr_err("%s: Load file error:\"%s\"", __func__, path);
-        return NULL;
-    }
-    if (unzLocateFile(archive, "header", 0) != UNZ_OK)
-    {
-        unzClose(archive);
-        sr_err("%s: unzLocateFile error.", __func__);
-        return NULL;
-    }
-    if (unzGetCurrentFileInfo64(archive, &fileInfo, szFilePath,
-                                sizeof(szFilePath), NULL, 0, NULL, 0) != UNZ_OK)
-    {
-        unzClose(archive);
-        sr_err("%s: unzGetCurrentFileInfo64 error.", __func__);
-        return NULL;
-    }
-    if (unzOpenCurrentFile(archive) != UNZ_OK)
-    {
-        sr_err("%s: Cant't open zip inner file.", __func__);
-        unzClose(archive);
-        return NULL;
-    }
-
-    if (!(metafile = g_try_malloc0(fileInfo.uncompressed_size)))
-    {
-        sr_err("%s: metafile malloc failed", __func__);
-        unzClose(archive);
-        return NULL;
-    }
-
-    unzReadCurrentFile(archive, metafile, fileInfo.uncompressed_size);
-    unzCloseCurrentFile(archive);
-    unzClose(archive);
-
-    kf = g_key_file_new();
-    if (!g_key_file_load_from_data(kf, metafile, fileInfo.uncompressed_size, 0, NULL))
-    {
-        sr_err("Failed to parse metadata.");
-        g_key_file_free(kf);
-        kf = NULL;
-    }
-    else if (sr_read_header_samplerate(kf, path, samplerate) != SR_OK)
+    kf = sr_read_header(path);
+    if (kf != NULL && (sr_read_header_samplerate(kf, path, samplerate) != SR_OK
+                        || sr_read_header_samplecount(kf, path, samplecount) != SR_OK))
     {
         g_key_file_free(kf);
         kf = NULL;
     }
-    g_free(metafile);
 
     return kf;
 }
@@ -483,9 +531,10 @@ static gboolean is_pattern_usable(const char *dir_path, const char *filename)
     char *path;
     GKeyFile *kf;
     uint64_t samplerate;
+    uint64_t samplecount;
 
     path = g_build_filename(dir_path, filename, NULL);
-    kf = read_pattern_header(path, &samplerate);
+    kf = read_pattern_header(path, &samplerate, &samplecount);
     if (kf == NULL)
     {
         sr_err("The pattern is left out, its file can't be used:\"%s\"", path);
@@ -502,8 +551,7 @@ static gboolean is_pattern_usable(const char *dir_path, const char *filename)
 static int get_pattern_mode_from_file(const char *sub_dir, struct demo_mode_pattern* info, int max_count)
 {
     const gchar * filename = NULL;
-    char dir_path_buf[500];
-    char *dir_path = dir_path_buf;
+    char *dir_path;
     const char *file_path = NULL;
     int i;
     int num;
@@ -520,15 +568,14 @@ static int get_pattern_mode_from_file(const char *sub_dir, struct demo_mode_patt
     num = 1;
     info->count = num;
 
-    strcpy(dir_path, DS_USR_PATH); 
-    strcat(dir_path,"/demo/");
-    strcat(dir_path, sub_dir);
+    dir_path = g_build_filename(DS_USR_PATH, "demo", sub_dir, NULL);
  
     GDir *dir  = NULL;
     dir = g_dir_open(dir_path,0,NULL);
     if(dir == NULL)
     {  
         sr_err("Faild to open dir:%s", dir_path);
+        g_free(dir_path);
         return SR_ERR;
     }
 
@@ -538,9 +585,9 @@ static int get_pattern_mode_from_file(const char *sub_dir, struct demo_mode_patt
         {   
             file_path = filename; 
 
-            if(strstr(file_path,".demo") != NULL)
+            if(g_str_has_suffix(file_path, ".demo"))
             {       
-                // The other modes have fixed samplerates, whatever their files say.
+                // The other modes never read the headers of their files.
                 if (info == &demo_pattern_array[LOGIC] && !is_pattern_usable(dir_path, filename)){
                     continue;
                 }
@@ -554,6 +601,7 @@ static int get_pattern_mode_from_file(const char *sub_dir, struct demo_mode_patt
         }
     }
     g_dir_close(dir);
+    g_free(dir_path);
 
     info->count = num;
 
@@ -756,8 +804,10 @@ static const GSList *hw_dev_mode_list(const struct sr_dev_inst *sdi)
 {
     (void)sdi;
 
-    GSList *l = NULL;
+    static GSList *l = NULL; // It stays here, the callers only read it.
     unsigned int i;
+
+    g_safe_free_list(l);
 
     for (i = 0; i < ARRAY_SIZE(sr_mode_list); i++) 
     {
@@ -1125,16 +1175,7 @@ static int config_set(int id, GVariant *data, struct sr_dev_inst *sdi,
         ch->offset = g_variant_get_uint16(data);
         if(sdi->mode == DSO && ch->vdiv <= SR_mV(200))
         {
-            ch->hw_offset = ch->offset;
             vdev->offset_change = TRUE;
-        }
-        else{
-            if(ch->coupling == 0){
-                ch->hw_offset = ANALOG_DC_COUL_OFFSET;
-            }
-            else{
-                ch->hw_offset = ANALOG_AC_COUL_OFFSET;
-            }
         }
         break;
     case SR_CONF_PROBE_HW_OFFSET:
@@ -1152,21 +1193,7 @@ static int config_set(int id, GVariant *data, struct sr_dev_inst *sdi,
     case SR_CONF_PROBE_COUPLING:
         if(sdi->mode != LOGIC)
         {
-            if(sdi->mode == DSO && ch->vdiv <= SR_mV(200))
-            {
-                ch->coupling = g_variant_get_byte(data);
-                ch->hw_offset = ch->offset;
-            }
-            else
-            {
-                ch->coupling = g_variant_get_byte(data);
-                if(ch->coupling == 0){
-                    ch->hw_offset = ANALOG_DC_COUL_OFFSET;
-                }
-                else{
-                    ch->hw_offset = ANALOG_AC_COUL_OFFSET;
-                }       
-            }
+            ch->coupling = g_variant_get_byte(data);
         }
         break;
     case SR_CONF_TRIGGER_SOURCE:
@@ -1180,19 +1207,28 @@ static int config_set(int id, GVariant *data, struct sr_dev_inst *sdi,
         ch->map_default = g_variant_get_boolean(data);
         if (ch->map_default)
         {
-            ch->map_unit = probeMapUnits[0];
+            sr_channel_map_unit_set(ch, probeMapUnits[0]);
             ch->map_min = -(ch->vdiv * ch->vfactor * DS_CONF_DSO_VDIVS / 2000.0);
             ch->map_max = ch->vdiv * ch->vfactor * DS_CONF_DSO_VDIVS / 2000.0;
         }
         break;
     case SR_CONF_PROBE_MAP_UNIT:
-        ch->map_unit = g_variant_get_string(data, NULL);
+        if (ch->map_default)
+            sr_channel_map_unit_set(ch, probeMapUnits[0]);
+        else
+            sr_channel_map_unit_set(ch, g_variant_get_string(data, NULL));
         break;
     case SR_CONF_PROBE_MAP_MIN:
-        ch->map_min = g_variant_get_double(data);
+        if (ch->map_default)
+            ch->map_min = -(ch->vdiv * ch->vfactor * DS_CONF_DSO_VDIVS / 2000.0);
+        else
+            ch->map_min = g_variant_get_double(data);
         break;
     case SR_CONF_PROBE_MAP_MAX:
-        ch->map_max = g_variant_get_double(data);
+        if (ch->map_default)
+            ch->map_max = ch->vdiv * ch->vfactor * DS_CONF_DSO_VDIVS / 2000.0;
+        else
+            ch->map_max = g_variant_get_double(data);
         break;
     case SR_CONF_NUM_BLOCKS:
         vdev->num_blocks = g_variant_get_uint64(data);
@@ -1340,10 +1376,19 @@ static int hw_dev_acquisition_start(struct sr_dev_inst *sdi,
     vdev = sdi->priv;
     vdev->enabled_probes = 0;
     vdev->cur_block = 0;
+    vdev->end_by_error = FALSE;
 
     sr_info("mode:%d, generator:%d", sdi->mode, vdev->sample_generator);
 
     safe_free(vdev->data_buf);
+
+    // Discard what the last capture has left of its block and of its packet.
+    if (vdev->packet_buffer != NULL)
+    {
+        vdev->packet_buffer->block_data_len = 0;
+        vdev->packet_buffer->block_chan_read_pos = 0;
+        vdev->packet_buffer->post_len = 0;
+    }
 
     if (sdi->mode == LOGIC)
     {
@@ -1390,6 +1435,7 @@ static int hw_dev_acquisition_start(struct sr_dev_inst *sdi,
     if(sdi->mode == LOGIC)
     {
         vdev->post_data_len = 0;
+        vdev->logic_sel_probe_num = 0;
         vdev->packet_len = LOGIC_PACKET_LEN(vdev->samplerate);
         vdev->packet_time = LOGIC_PACKET_TIME(LOGIC_PACKET_NUM_PER_SEC);
         if(vdev->packet_len < LOGIC_MIN_PACKET_LEN)
@@ -1415,7 +1461,6 @@ static int hw_dev_acquisition_start(struct sr_dev_inst *sdi,
             vdev->packet_time = vdev->samplerate/8;
             packet_num = ceil(vdev->packet_time/(gdouble)vdev->packet_len);
             vdev->packet_time = 1/(gdouble)packet_num;
-            vdev->logic_sel_probe_num = 0;        
         }
         
         if(vdev->sample_generator == PATTERN_RANDOM)
@@ -1449,6 +1494,8 @@ static int hw_dev_acquisition_start(struct sr_dev_inst *sdi,
             vdev->post_data_len = 0;
 
             gdouble total_time = vdev->timebase /(gdouble)SR_SEC(1)*(gdouble)10;
+            // The view paints the samples while they come, so don't end before it could do that.
+            total_time = max(total_time, DSO_INSTANT_MIN_TIME);
             uint64_t post_data_per_sec = DSO_PACKET_LEN/total_time;
             vdev->packet_len = 2;
             uint64_t packet_num = post_data_per_sec/vdev->packet_len;
@@ -1479,8 +1526,8 @@ static int hw_dev_acquisition_start(struct sr_dev_inst *sdi,
             }
             vdev->packet_time = ANALOG_PACKET_TIME(ANALOG_PACKET_NUM_PER_SEC);
         }
-        if(vdev->sample_generator == PATTERN_RANDOM){
-            init_analog_random_data(vdev);
+        if(vdev->sample_generator == PATTERN_RANDOM && init_analog_random_data(vdev) != SR_OK){
+            return SR_ERR_MALLOC;
         }
 
         vdev->analog_read_pos = 0;
@@ -1501,7 +1548,7 @@ static int hw_dev_acquisition_stop(const struct sr_dev_inst *sdi, void *cb_data)
     struct sr_datafeed_packet packet;
     packet.status = SR_PKT_OK;
 
-    if(sdi->mode != LOGIC)
+    if(sdi->mode != LOGIC && !vdev->end_by_error)
     {
         packet.type = SR_DF_END;
         ds_data_forward(sdi, &packet);
@@ -1568,9 +1615,10 @@ static int receive_data_logic(int fd, int revents, const struct sr_dev_inst *sdi
         }
     }
 
+    packet.status = SR_PKT_OK;
+
     if(!bToEnd)
     {
-        packet.status = SR_PKT_OK;
         packet.type = SR_DF_LOGIC;
         packet.payload = &logic;
         logic.format = LA_CROSS_DATA;
@@ -1614,7 +1662,7 @@ static int receive_data_logic(int fd, int revents, const struct sr_dev_inst *sdi
 
         if(vdev->logic_mem_limit)
         {
-            uint16_t target_packet = (LOGIC_BLOCK_LEN/vdev->packet_len);
+            uint64_t target_packet = (LOGIC_BLOCK_LEN/vdev->packet_len);
             if(vdev->logci_cur_packet_num % target_packet == 0)
             {
                 vdev->logic_sel_probe_num = rand()%vdev->enabled_probes+1;
@@ -1672,8 +1720,9 @@ static int receive_data_logic_decoder(int fd, int revents, const struct sr_dev_i
     struct session_vdev *vdev = NULL;
     struct sr_datafeed_packet packet;
     struct sr_datafeed_logic logic;
+    struct sr_channel *probe;
+    GSList *l;
 
-    int ret;
     char file_name[32];
     int ch_index, malloc_chan_index;
     struct session_packet_buffer *pack_buffer;
@@ -1692,7 +1741,6 @@ static int receive_data_logic_decoder(int fd, int revents, const struct sr_dev_i
     (void)fd;
     (void)revents;
 
-    ret = 0;
     bToEnd = 0;
     packet.status = SR_PKT_OK;
 
@@ -1726,7 +1774,8 @@ static int receive_data_logic_decoder(int fd, int revents, const struct sr_dev_i
         if (vdev->packet_buffer == NULL)
         {
             sr_err("%s: vdev->packet_buffer malloc failed", __func__);
-            return SR_ERR_MALLOC;
+            send_error_packet(sdi, vdev, &packet);
+            return FALSE;
         }
         memset(vdev->packet_buffer, 0, sizeof(struct session_packet_buffer));
 
@@ -1742,7 +1791,8 @@ static int receive_data_logic_decoder(int fd, int revents, const struct sr_dev_i
         if (vdev->packet_buffer->post_buf == NULL)
         {
             sr_err("%s: vdev->packet_buffer->post_buf malloc failed", __func__);
-            return SR_ERR_MALLOC;
+            send_error_packet(sdi, vdev, &packet);
+            return FALSE;
         }
 
         pack_buffer = vdev->packet_buffer;
@@ -1779,7 +1829,8 @@ static int receive_data_logic_decoder(int fd, int revents, const struct sr_dev_i
         if (pack_buffer->post_buf == NULL)
         {
             sr_err("%s: pack_buffer->post_buf malloc failed", __func__);
-            return SR_ERR_MALLOC;
+            send_error_packet(sdi, vdev, &packet);
+            return FALSE;
         }
 
         pack_buffer->post_len = 0;
@@ -1798,9 +1849,16 @@ static int receive_data_logic_decoder(int fd, int revents, const struct sr_dev_i
                 break;
             }
 
-            for (ch_index = 0; ch_index < chan_num; ch_index++)
+            ch_index = 0;
+
+            for (l = sdi->channels; l && ch_index < chan_num; l = l->next)
             {
-                snprintf(file_name, sizeof(file_name)-1, "L-%d/%d", ch_index, vdev->cur_block);
+                probe = l->data;
+                if (!probe->enabled){
+                    continue;
+                }
+
+                snprintf(file_name, sizeof(file_name)-1, "L-%d/%d", probe->index, vdev->cur_block);
 
                 if (unzLocateFile(vdev->archive, file_name, 0) != UNZ_OK)
                 {
@@ -1819,6 +1877,13 @@ static int receive_data_logic_decoder(int fd, int revents, const struct sr_dev_i
 
                 if (ch_index == 0){
                     pack_buffer->block_data_len = fileInfo.uncompressed_size;
+
+                    if (pack_buffer->block_data_len == 0)
+                    {
+                        sr_err("The block is empty:%s", file_name);
+                        send_error_packet(sdi, vdev, &packet);
+                        return FALSE;
+                    }
 
                     if (pack_buffer->block_data_len > pack_buffer->block_buf_len)
                     {
@@ -1852,22 +1917,14 @@ static int receive_data_logic_decoder(int fd, int revents, const struct sr_dev_i
                 }
 
                 // Read the data to buffer.
-                if (unzOpenCurrentFile(vdev->archive) != UNZ_OK)
-                {
-                    sr_err("can't open zip inner file:\"%s\"", file_name);
-                    send_error_packet(sdi, vdev, &packet);
-                    return FALSE;
-                }
-
-                ret = unzReadCurrentFile(vdev->archive, pack_buffer->block_bufs[ch_index], pack_buffer->block_data_len);
-                if (-1 == ret)
+                if (sr_read_inner_file(vdev->archive, pack_buffer->block_bufs[ch_index], pack_buffer->block_data_len) != SR_OK)
                 {
                     sr_err("read zip inner file error:\"%s\"", file_name);
                     send_error_packet(sdi, vdev, &packet);
                     return FALSE;
                 }
-                unzCloseCurrentFile(vdev->archive);
                 pack_buffer->block_read_positions[ch_index] = 0; // Reset the read position.
+                ch_index++;
             }
             vdev->cur_block++;
             pack_buffer->block_chan_read_pos = 0;
@@ -1952,7 +2009,6 @@ static int receive_data_dso(int fd, int revents, const struct sr_dev_inst *sdi)
     struct sr_datafeed_dso dso;
     struct sr_channel *probe;
 
-    int ret;
     char file_name[32];
     int ch_index, malloc_chan_index;
     struct session_packet_buffer *pack_buffer;
@@ -1968,6 +2024,9 @@ static int receive_data_dso(int fd, int revents, const struct sr_dev_inst *sdi)
     uint16_t tem;
     uint8_t val = 0;
     uint64_t vdiv;
+    uint8_t samples[DSO_PACKET_LEN];
+    gboolean instant;
+    gboolean is_new_wave;
 
     assert(sdi);
     assert(sdi->priv);
@@ -1977,7 +2036,6 @@ static int receive_data_dso(int fd, int revents, const struct sr_dev_inst *sdi)
 
     sr_detail("Feed chunk.");
 
-    ret = 0;
     bToEnd = 0;
     packet.status = SR_PKT_OK;
 
@@ -2011,7 +2069,8 @@ static int receive_data_dso(int fd, int revents, const struct sr_dev_inst *sdi)
         if (vdev->packet_buffer == NULL)
         {
             sr_err("%s: vdev->packet_buffer malloc failed", __func__);
-            return SR_ERR_MALLOC;
+            send_error_packet(sdi, vdev, &packet);
+            return FALSE;
         }
         memset(vdev->packet_buffer, 0, sizeof(struct session_packet_buffer));
 
@@ -2027,7 +2086,8 @@ static int receive_data_dso(int fd, int revents, const struct sr_dev_inst *sdi)
         if (vdev->packet_buffer->post_buf == NULL)
         {
             sr_err("%s: vdev->packet_buffer->post_buf malloc failed", __func__);
-            return SR_ERR_MALLOC;
+            send_error_packet(sdi, vdev, &packet);
+            return FALSE;
         }
 
         pack_buffer = vdev->packet_buffer;
@@ -2047,7 +2107,8 @@ static int receive_data_dso(int fd, int revents, const struct sr_dev_inst *sdi)
         if (pack_buffer->post_buf == NULL)
         {
             sr_err("%s: pack_buffer->post_buf malloc failed", __func__);
-            return SR_ERR_MALLOC;
+            send_error_packet(sdi, vdev, &packet);
+            return FALSE;
         }
 
         pack_buffer->post_len = 0;
@@ -2071,8 +2132,20 @@ static int receive_data_dso(int fd, int revents, const struct sr_dev_inst *sdi)
 
     // Make packet.
     read_chan_index = 0;
+    instant = vdev->instant;
 
-    if(vdev->vdiv_change || vdev->timebase_change ||vdev->offset_change)
+    is_new_wave = vdev->vdiv_change || vdev->timebase_change || vdev->offset_change;
+    if(is_new_wave)
+    {
+        // Before the settings are read: one that changes from now on needs another wave.
+        vdev->vdiv_change = FALSE;
+        vdev->timebase_change = FALSE;
+        vdev->offset_change = FALSE;
+    }
+
+    update_hw_offset(sdi, is_new_wave);
+
+    if(is_new_wave)
     {
         if(vdev->sample_generator == PATTERN_RANDOM)
         {
@@ -2122,6 +2195,13 @@ static int receive_data_dso(int fd, int revents, const struct sr_dev_inst *sdi)
                             if (ch_index == 0){
                                 pack_buffer->block_data_len = fileInfo.uncompressed_size;
 
+                                if (pack_buffer->block_data_len == 0)
+                                {
+                                    sr_err("The block is empty:%s", file_name);
+                                    send_error_packet(sdi, vdev, &packet);
+                                    return FALSE;
+                                }
+
                                 if (pack_buffer->block_data_len > pack_buffer->block_buf_len)
                                 {
                                     for (malloc_chan_index = 0; malloc_chan_index < chan_num; malloc_chan_index++){
@@ -2154,21 +2234,12 @@ static int receive_data_dso(int fd, int revents, const struct sr_dev_inst *sdi)
                             }
 
                             // Read the data to buffer.
-                            if (unzOpenCurrentFile(vdev->archive) != UNZ_OK)
-                            {
-                                sr_err("cant't open zip inner file:\"%s\"", file_name);
-                                send_error_packet(sdi, vdev, &packet);
-                                return FALSE;
-                            }
-
-                            ret = unzReadCurrentFile(vdev->archive, pack_buffer->block_bufs[ch_index], pack_buffer->block_data_len);
-                            if (-1 == ret)
+                            if (sr_read_inner_file(vdev->archive, pack_buffer->block_bufs[ch_index], pack_buffer->block_data_len) != SR_OK)
                             {
                                 sr_err("read zip inner file error:\"%s\"", file_name);
                                 send_error_packet(sdi, vdev, &packet);
                                 return FALSE;
                             }
-                            unzCloseCurrentFile(vdev->archive);
                             pack_buffer->block_read_positions[ch_index] = 0; // Reset the read position.
                         }
                         vdev->cur_block++;
@@ -2211,7 +2282,7 @@ static int receive_data_dso(int fd, int revents, const struct sr_dev_inst *sdi)
             
         }
 
-        if(vdev->timebase_change || vdev->vdiv_change || vdev->offset_change)
+        if(is_new_wave)
         {
             dso_wavelength_updata(vdev);
 
@@ -2271,7 +2342,7 @@ static int receive_data_dso(int fd, int revents, const struct sr_dev_inst *sdi)
                     }
 
                     high_gate =  DSO_EXPAND_MID_VAL(SR_mV(200)/vdiv);
-                    high_gate -= probe->offset;
+                    high_gate -= probe->hw_offset;
                     low_gate = high_gate + DSO_LIMIT;
                     if(tem <=high_gate){
                         tem = DSO_MAX_VAL;
@@ -2286,10 +2357,6 @@ static int receive_data_dso(int fd, int revents, const struct sr_dev_inst *sdi)
                     *((uint8_t*)pack_buffer->post_buf + i) = (uint8_t)tem;
                 }
             }
-
-            vdev->offset_change = FALSE;
-            vdev->timebase_change = FALSE;
-            vdev->vdiv_change = FALSE;
         }
     }
 
@@ -2362,11 +2429,14 @@ static int receive_data_dso(int fd, int revents, const struct sr_dev_inst *sdi)
         dso.trig_flag = FALSE; // The demo has no trigger.
         dso.trig_ch = 0;
         dso.num_samples = pack_buffer->post_len / chan_num;
+        dso.data = samples;
         if (vdev->instant){
-            dso.data = pack_buffer->post_buf+vdev->post_data_len;
+            // post_data_len is already behind this packet.
+            dso_copy_samples(sdi, samples, (vdev->post_data_len - pack_buffer->post_len) / chan_num, dso.num_samples);
         }
         else{
-            dso.data = pack_buffer->post_buf;
+            dso_copy_samples(sdi, samples, 0, dso.num_samples);
+            dso_status_update(sdi, samples, dso.num_samples);
         }
         ds_data_forward(sdi, &packet);
         if (vdev->instant){
@@ -2377,13 +2447,16 @@ static int receive_data_dso(int fd, int revents, const struct sr_dev_inst *sdi)
             delay_time(vdev);
             g_timer_start(packet_interval);
         }
-
-        
-        dso_status_update(vdev);
     }
 
     if (bToEnd || revents == -1)
     {
+        if (instant)
+        {
+            // The measurements are read at the end, and are those of all packets.
+            dso_copy_samples(sdi, samples, 0, vdev->post_data_len / chan_num);
+            dso_status_update(sdi, samples, vdev->post_data_len / chan_num);
+        }
         packet.type = SR_DF_END;
         ds_data_forward(sdi, &packet);
         sr_session_source_remove(-1);
@@ -2399,9 +2472,12 @@ static int receive_data_analog(int fd, int revents, const struct sr_dev_inst *sd
     struct sr_datafeed_packet packet;
     struct sr_datafeed_analog analog;
     struct sr_channel *probe = NULL;
+    unz_file_info64 fileInfo;
+    char szFilePath[15];
+    uint64_t post_len;
+    uint64_t copy_len;
 
     char file_name[32];
-    int ret;
 
     assert(sdi);
     assert(sdi->priv);
@@ -2417,18 +2493,13 @@ static int receive_data_analog(int fd, int revents, const struct sr_dev_inst *sd
 
     g_timer_start(packet_interval);
 
+    update_hw_offset(sdi, vdev->load_data);
+
     if(vdev->load_data)
     {
         if(vdev->sample_generator != PATTERN_RANDOM)
         {
             vdev->data_buf_len = 0;
-
-            void* analog_data = g_try_malloc0(ANALOG_DATA_LEN_PER_CYCLE);
-            if(analog_data == NULL)
-            {
-                sr_err("%s:analog_data malloc failed",__func__);
-                return SR_ERR_MALLOC;
-            }
 
             snprintf(file_name, sizeof(file_name)-1, "%s-%d/%d", "A",
                          0, 0);
@@ -2439,17 +2510,28 @@ static int receive_data_analog(int fd, int revents, const struct sr_dev_inst *sd
                 send_error_packet(sdi, vdev, &packet);
                 return FALSE;
             }
-            if (unzOpenCurrentFile(vdev->archive) != UNZ_OK)
+            if (unzGetCurrentFileInfo64(vdev->archive, &fileInfo, szFilePath,
+                                sizeof(szFilePath), NULL, 0, NULL, 0) != UNZ_OK
+                    || fileInfo.uncompressed_size < ANALOG_DATA_LEN_PER_CYCLE)
             {
-                sr_err("can't open zip inner file:\"%s\"", file_name);
+                sr_err("The zip inner file is too short:\"%s\"", file_name);
                 send_error_packet(sdi, vdev, &packet);
                 return FALSE;
             }
 
-            ret = unzReadCurrentFile(vdev->archive, analog_data, ANALOG_DATA_LEN_PER_CYCLE);
-            if (-1 == ret)
+            // Only the first cycle is used, but damage shows when all of it is read.
+            void* analog_data = g_try_malloc(fileInfo.uncompressed_size);
+            if(analog_data == NULL)
+            {
+                sr_err("%s:analog_data malloc failed",__func__);
+                send_error_packet(sdi, vdev, &packet);
+                return FALSE;
+            }
+
+            if (sr_read_inner_file(vdev->archive, analog_data, fileInfo.uncompressed_size) != SR_OK)
             {
                 sr_err("read zip inner file error:\"%s\"", file_name);
+                g_free(analog_data);
                 send_error_packet(sdi, vdev, &packet);
                 return FALSE;
             }
@@ -2458,6 +2540,8 @@ static int receive_data_analog(int fd, int revents, const struct sr_dev_inst *sd
             if(total_buf_len % ANALOG_DATA_LEN_PER_CYCLE != 0){
                 total_buf_len = total_buf_len / ANALOG_DATA_LEN_PER_CYCLE * ANALOG_DATA_LEN_PER_CYCLE;
             }
+            // At least one cycle, however short the capture is.
+            total_buf_len = max(total_buf_len, ANALOG_DATA_LEN_PER_CYCLE);
 
             
             safe_free(vdev->data_buf);
@@ -2465,7 +2549,9 @@ static int receive_data_analog(int fd, int revents, const struct sr_dev_inst *sd
             if (vdev->data_buf == NULL)
             {
                 sr_err("%s: vdev->data_buf malloc failed", __func__);
-                return SR_ERR_MALLOC;
+                g_free(analog_data);
+                send_error_packet(sdi, vdev, &packet);
+                return FALSE;
             }
 
             vdev->data_buf_len = total_buf_len;
@@ -2538,23 +2624,21 @@ static int receive_data_analog(int fd, int revents, const struct sr_dev_inst *sd
         if(vdev->analog_post_buf == NULL)
         {
             sr_err("%s: buf malloc failed", __func__);
-            return SR_ERR_MALLOC;
+            send_error_packet(sdi, vdev, &packet);
+            return FALSE;
         }
         vdev->analog_post_buf_len = vdev->packet_len;
     }
 
-    if(vdev->analog_read_pos + vdev->packet_len >= vdev->data_buf_len - 1 )
+    // The wave of a short capture has to be repeated within a packet.
+    for(post_len = 0; post_len < vdev->packet_len; post_len += copy_len)
     {
-        uint64_t back_len = vdev->data_buf_len - vdev->analog_read_pos;
-        uint64_t front_len = vdev->packet_len - back_len;
-        memcpy(vdev->analog_post_buf , vdev->data_buf + vdev->analog_read_pos , back_len);
-        memcpy(vdev->analog_post_buf+ back_len , vdev->data_buf, front_len);
-        vdev->analog_read_pos = front_len;
-    }
-    else
-    {
-        memcpy(vdev->analog_post_buf,vdev->data_buf + vdev->analog_read_pos,vdev->packet_len);
-        vdev->analog_read_pos += vdev->packet_len;
+        copy_len = min(vdev->packet_len - post_len, vdev->data_buf_len - vdev->analog_read_pos);
+        memcpy(vdev->analog_post_buf + post_len, vdev->data_buf + vdev->analog_read_pos, copy_len);
+        vdev->analog_read_pos += copy_len;
+        if(vdev->analog_read_pos >= vdev->data_buf_len){
+            vdev->analog_read_pos = 0;
+        }
     }
 
     packet.type = SR_DF_ANALOG;
@@ -2582,14 +2666,15 @@ static void send_error_packet(const struct sr_dev_inst *cb_sdi, struct session_v
     ds_data_forward(cb_sdi, packet);
     sr_session_source_remove(-1);
     close_archive(vdev);
+    free_temp_buffer(vdev);
+    vdev->end_by_error = TRUE;
 }
 
 static int close_archive(struct session_vdev *vdev)
 {
-    if(vdev->sample_generator != PATTERN_RANDOM)
+    // The random pattern has none, and after an error it is closed already.
+    if(vdev->archive != NULL)
     {
-        assert(vdev->archive);
-
         if (vdev->capfile)
         {
             unzCloseCurrentFile(vdev->archive);
@@ -2614,6 +2699,7 @@ static int load_virtual_device_session(struct sr_dev_inst *sdi)
     struct sr_channel *probe;
     int i, j;
     uint64_t tmp_u64;
+    uint64_t samplecount;
     char **sections, **keys, *val;
     int channel_type = SR_CHANNEL_LOGIC;
     struct session_vdev * vdev = sdi->priv;
@@ -2629,7 +2715,7 @@ static int load_virtual_device_session(struct sr_dev_inst *sdi)
         kf = NULL;
         if(vdev->sample_generator != PATTERN_RANDOM)
         {
-            kf = read_pattern_header(sdi->path, &tmp_u64);
+            kf = read_pattern_header(sdi->path, &tmp_u64, &samplecount);
             if (kf == NULL)
             {
                 // It could be used when the patterns were listed, but has changed since.
@@ -2643,6 +2729,11 @@ static int load_virtual_device_session(struct sr_dev_inst *sdi)
         {
             vdev->samplerate = tmp_u64;
             samplerates_file[0] = vdev->samplerate;
+            vdev->total_samples = samplecount;
+            samplecounts_file[0] = vdev->total_samples;
+
+            // The channels are those of the file now, so the random pattern has to load its own.
+            vdev->channel_mode_change = FALSE;
 
             sections = g_key_file_get_groups(kf, NULL);
 
@@ -2656,13 +2747,12 @@ static int load_virtual_device_session(struct sr_dev_inst *sdi)
                     {
                         val = g_key_file_get_string(kf, sections[i], keys[j], NULL);
 
-                        if (!strcmp(keys[j], "total samples"))
-                        {
-                            tmp_u64 = strtoull(val, NULL, 10);
-                            vdev->total_samples = tmp_u64;
-                            samplecounts_file[0] = vdev->total_samples;
+                        // Not UTF-8.
+                        if (val == NULL){
+                            continue;
                         }
-                        else if (!strcmp(keys[j], "total blocks"))
+
+                        if (!strcmp(keys[j], "total blocks"))
                         {
                             tmp_u64 = strtoull(val, NULL, 10);
                             vdev->num_blocks = tmp_u64;
@@ -2686,6 +2776,8 @@ static int load_virtual_device_session(struct sr_dev_inst *sdi)
 
                             sdi->channels = g_slist_append(sdi->channels, probe);
                         }
+
+                        g_free(val);
                     }
                     adjust_samplerate(sdi);
                     g_strfreev(keys);
@@ -2764,7 +2856,7 @@ static int load_virtual_device_session(struct sr_dev_inst *sdi)
             probe->offset = ANALOG_DEFAULT_OFFSET;
             probe->trig_value = ANALOG_DEFAULT_TRIG_VAL;
             probe->map_default = ANALOG_DEFAULT_MAP_DEFAULT;
-            probe->map_unit = ANALOG_DEFAULT_MAP_UNIT;
+            sr_channel_map_unit_set(probe, ANALOG_DEFAULT_MAP_UNIT);
             probe->map_min =  ANALOG_DEFAULT_MAP_MIN;
             probe->map_max = ANALOG_DEFAULT_MAP_MAX;
 

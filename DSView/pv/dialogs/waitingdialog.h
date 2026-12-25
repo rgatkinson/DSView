@@ -58,6 +58,11 @@ public:
     
     int start();
 
+    // Another device was selected while the dialog was open, or this one was unplugged.
+    inline bool is_device_updated(){
+        return _is_device_updated;
+    }
+
 protected:
 	void accept();
     void reject();
@@ -78,6 +83,7 @@ private:
     QTimer *timer;
     QLabel *tips;
     DeviceAgent *_device_agent;
+    bool _is_device_updated;
 };
 
 } // namespace dialogs

@@ -121,6 +121,8 @@ public:
      **/
     void paint_fore(QPainter &p, int left, int right, QColor fore, QColor back);
 
+    void paint_label(QPainter &p, int right, const QPoint pt, QColor fore);
+
     QRect get_view_rect();
 
     void update_lang_text();
@@ -131,6 +133,7 @@ protected:
     void paint_type_options(QPainter &p, int right, const QPoint pt, QColor fore);
 
 private:
+    void update_colour();
 
 private slots:
 
@@ -140,6 +143,7 @@ private:
 
     bool _enable;
     int _view_mode;
+    QColor _signal_colour;
 
     double _vmax;
     double _vmin;

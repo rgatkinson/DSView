@@ -59,8 +59,27 @@ SR_PRIV struct sr_channel *sr_channel_new(uint16_t index, int type, gboolean ena
 	if (name)
 		probe->name = g_strdup(name);
     probe->vga_ptr = NULL;
+	probe->map_unit = g_strdup("V");
 
 	return probe;
+}
+
+/**
+ * Set the unit that the values of an analog channel are shown in.
+ *
+ * @param probe The channel. It keeps a copy of the string.
+ * @param unit The unit, for example "V".
+ *
+ * @private
+ */
+SR_PRIV void sr_channel_map_unit_set(struct sr_channel *probe, const char *unit)
+{
+	char *copy;
+
+	/* Copied first: 'unit' may be the string that is replaced. */
+	copy = g_strdup(unit);
+	g_free(probe->map_unit);
+	probe->map_unit = copy;
 }
 
 /**
@@ -218,6 +237,7 @@ SR_PRIV void sr_dev_probes_free(struct sr_dev_inst *sdi)
         safe_free(probe->name);
         safe_free(probe->trigger);
 		safe_free(probe->vga_ptr);
+		safe_free(probe->map_unit);
         g_free(probe);
     }
 	g_safe_free_list(sdi->channels);
@@ -259,9 +279,12 @@ SR_PRIV struct sr_usb_dev_inst *sr_usb_dev_inst_new(uint8_t bus, uint8_t address
 /** @private */
 SR_PRIV void sr_usb_dev_inst_free(struct sr_usb_dev_inst *usb)
 {
-	(void)usb;
+	if (usb == NULL)
+		return;
 
-	/* Nothing to do for this device instance type. */
+	if (usb->usb_dev != NULL)
+		libusb_unref_device(usb->usb_dev);
+	g_free(usb);
 }
 
 /**

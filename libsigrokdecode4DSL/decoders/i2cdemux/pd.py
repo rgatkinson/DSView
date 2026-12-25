@@ -67,12 +67,11 @@ class Decoder(srd.Decoder):
             self.stream = self.streamcount
             self.streamcount += 1
         elif cmd == 'STOP':
-            if self.stream == -1:
-                raise Exception('Invalid stream!') # FIXME?
-
-            # Send the whole chunk of I²C packets to the correct stream.
-            for p in self.packets:
-                self.put(p[0], p[1], self.out_python[self.stream], p[2])
+            # Send the whole chunk of I²C packets to the correct stream. There is
+            # none if no address was sent, or if its start is not in the capture.
+            if self.stream != -1:
+                for p in self.packets:
+                    self.put(p[0], p[1], self.out_python[self.stream], p[2])
 
             self.packets = []
             self.stream = -1

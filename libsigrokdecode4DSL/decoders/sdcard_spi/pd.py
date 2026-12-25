@@ -32,6 +32,9 @@ a = ['CMD%d' % i for i in range(64)] + ['ACMD%d' % i for i in range(64)] + \
     ['R' + r.upper() for r in responses] + ['BIT', 'BIT_WARNING']
 Ann = SrdIntEnum.from_list('Ann', a)
 
+class ChannelError(Exception):
+    pass
+
 class Decoder(srd.Decoder):
     api_version = 3
     id = 'sdcard_spi'
@@ -67,13 +70,19 @@ class Decoder(srd.Decoder):
         self.cmd_token_bits = []
         self.is_acmd = False # Indicates CMD vs. ACMD
         self.blocklen = 0
-        self.read_buf = []
         self.cmd_str = ''
+        self.end_data_block()
+        self.busy_first_byte = False
+
+    def end_data_block(self):
+        # Neither a data block nor the CSD register follows (any more).
+        self.read_buf = []
+        self.is_cmd9 = False
+        self.cmd9_start_token_found = False
         self.is_cmd24 = False
         self.cmd24_start_token_found = False
         self.is_cmd17 = False
         self.cmd17_start_token_found = False
-        self.busy_first_byte = False
 
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
@@ -121,7 +130,9 @@ class Decoder(srd.Decoder):
 
         t = self.cmd_token
 
-        # CMD or ACMD?
+        # CMD or ACMD? There is no ACMD55, it is CMD55 in ACMD mode, too.
+        if t[0] & 0x3f == 55:
+            self.is_acmd = False
         s = 'ACMD' if self.is_acmd else 'CMD'
 
         def tb(byte, bit):
@@ -165,13 +176,14 @@ class Decoder(srd.Decoder):
             self.putb([Ann.BIT_WARNING, ['End bit: %d (Warning: Must be 1!)' % bit]])
 
         # Handle command.
-        if cmd in (0, 1, 9, 16, 17, 24, 41, 49, 55, 59):
+        if cmd in (0, 1, 9, 16, 17, 24, 41, 49, 55, 59) and \
+                hasattr(self, 'handle_%s%d' % (s.lower(), cmd)):
             self.state = 'HANDLE CMD%d' % cmd
             self.cmd_str = '%s%d (%s)' % (s, cmd, self.cmd_name(cmd))
         else:
             self.state = 'HANDLE CMD999'
             a = '%s%d: {$}' % (s, cmd)
-            self.putx([cmd, [a, '@' + '%02x %02x %02x %02x %02x %02x' % (tuple(t))]])
+            self.putx([Ann.ACMD0 + cmd if self.is_acmd else cmd, [a, '@' + '%02x %02x %02x %02x %02x %02x' % (tuple(t))]])
 
     def handle_cmd0(self):
         # CMD0: GO_IDLE_STATE
@@ -190,20 +202,8 @@ class Decoder(srd.Decoder):
     def handle_cmd9(self):
         # CMD9: SEND_CSD (128 bits / 16 bytes)
         self.putc(Ann.CMD9, 'Ask card to send its card specific data (CSD)')
-        if len(self.read_buf) == 0:
-            self.ss_cmd = self.ss
-        self.read_buf.append(self.miso)
-        # FIXME
-        ### if len(self.read_buf) < 16:
-        if len(self.read_buf) < 16 + 4:
-            return
-        self.es_cmd = self.es
-        self.read_buf = self.read_buf[4:] # TODO: Document or redo.
-        self.putx([Ann.CMD9, ['CSD: %s' % self.read_buf]])
-        # TODO: Decode all bits.
-        self.read_buf = []
-        ### self.state = 'GET RESPONSE R1'
-        self.state = 'IDLE'
+        self.is_cmd9 = True
+        self.state = 'GET RESPONSE R1'
 
     def handle_cmd10(self):
         # CMD10: SEND_CID (128 bits / 16 bytes)
@@ -225,13 +225,13 @@ class Decoder(srd.Decoder):
 
     def handle_cmd17(self):
         # CMD17: READ_SINGLE_BLOCK
-        self.putc(Ann.CMD17, 'Read a block from address {$}', self.arg)
+        self.putx([Ann.CMD17, ['%s: Read a block from address {$}' % self.cmd_str, '@%04X' % self.arg]])
         self.is_cmd17 = True
         self.state = 'GET RESPONSE R1'
 
     def handle_cmd24(self):
         # CMD24: WRITE_BLOCK
-        self.putc(Ann.CMD24, 'Write a block to address {$}', self.arg)
+        self.putx([Ann.CMD24, ['%s: Write a block to address {$}' % self.cmd_str, '@%04X' % self.arg]])
         self.is_cmd24 = True
         self.state = 'GET RESPONSE R1'
 
@@ -257,6 +257,9 @@ class Decoder(srd.Decoder):
         self.state = 'GET RESPONSE R1'
 
     def handle_cmd999(self):
+        self.state = 'GET RESPONSE R1'
+
+    def handle_acmd999(self):
         self.state = 'GET RESPONSE R1'
 
     def handle_cid_register(self):
@@ -329,16 +332,22 @@ class Decoder(srd.Decoder):
         putbit(4, ['%srror in the sequence of erase commands' % s])
 
         # Bit 5: 'Address error' bit
-        s = 'M' if (res & (1 << 4)) else 'No m'
+        s = 'M' if (res & (1 << 5)) else 'No m'
         putbit(5, ['%sisaligned address used in command' % s])
 
         # Bit 6: 'Parameter error' bit
-        s = '' if (res & (1 << 4)) else 'not '
+        s = '' if (res & (1 << 6)) else 'not '
         putbit(6, ['Command argument %soutside allowed range' % s])
 
         # Bit 7: Always set to 0
         putbit(7, ['Bit 7 (always 0)'])
 
+        # If one of the error bits 2 to 6 is set, no data block follows.
+        if res & 0x7c:
+            self.end_data_block()
+
+        if self.is_cmd9:
+            self.state = 'HANDLE DATA BLOCK CMD9'
         if self.is_cmd17:
             self.state = 'HANDLE DATA BLOCK CMD17'
         if self.is_cmd24:
@@ -363,6 +372,30 @@ class Decoder(srd.Decoder):
     def handle_response_r7(self, res):
         # TODO
         pass
+
+    def handle_data_cmd9(self, miso):
+        # CMD9 returns one byte R1, then some bytes 0xff, then a Start Block
+        # (single byte 0xfe), then the 16 bytes of the CSD register, then
+        # 2 bytes of CRC.
+        if self.cmd9_start_token_found:
+            if len(self.read_buf) == 0:
+                self.ss_data = self.ss
+            self.read_buf.append(miso)
+            if len(self.read_buf) < 16:
+                return
+            self.put(self.ss_data, self.es, self.out_ann, [Ann.CMD9, ['CSD: %s' % self.read_buf]])
+            # TODO: Decode all bits.
+            self.end_data_block()
+            self.state = 'IDLE'
+        elif miso == 0xfe:
+            self.cmd9_start_token_found = True
+        elif miso != 0xff:
+            self.handle_data_error()
+
+    def handle_data_error(self):
+        # The card sent a data error token instead of the Start Block.
+        self.end_data_block()
+        self.state = 'IDLE'
 
     def handle_data_cmd17(self, miso):
         # CMD17 returns one byte R1, then some bytes 0xff, then a Start Block
@@ -389,10 +422,13 @@ class Decoder(srd.Decoder):
                 self.es_crc = self.es
                 # TODO: Check CRC.
                 self.put(self.ss_crc, self.es_crc, self.out_ann, [Ann.CMD17, ['CRC']])
+                self.end_data_block()
                 self.state = 'IDLE'
         elif miso == 0xfe:
             self.put(self.ss, self.es, self.out_ann, [Ann.CMD17, ['Start Block']])
             self.cmd17_start_token_found = True
+        elif miso != 0xff:
+            self.handle_data_error()
 
     def handle_data_cmd24(self, mosi):
         if self.cmd24_start_token_found:
@@ -456,16 +492,16 @@ class Decoder(srd.Decoder):
     def wait_while_busy(self, miso):
         if miso != 0x00:
             cls = Ann.CMD24 if self.is_cmd24 else None
-            if cls is not None:
+            if cls is not None and not self.busy_first_byte:
                 self.put(self.ss_busy, self.es_busy, self.out_ann, [cls, ['Card is busy']])
+            self.end_data_block()
             self.state = 'IDLE'
             return
         else:
             if self.busy_first_byte:
                 self.ss_busy = self.ss
                 self.busy_first_byte = False
-            else:
-                self.es_busy = self.es
+            self.es_busy = self.es
 
     def decode(self, ss, es, data):
         ptype, mosi, miso = data
@@ -480,6 +516,9 @@ class Decoder(srd.Decoder):
             self.miso_bits, self.mosi_bits = miso, mosi
             return
 
+        if mosi is None:
+            raise ChannelError('MOSI pin required.')
+
         self.ss, self.es = ss, es
 
         # State machine.
@@ -493,6 +532,8 @@ class Decoder(srd.Decoder):
             self.handle_command_token(mosi, miso)
         elif self.state.startswith('HANDLE CMD'):
             self.miso, self.mosi = miso, mosi
+            # This byte is not looked at: the response comes after at least one more byte,
+            # and this one can be wrong if the pull-up of MISO is weak.
             # Call the respective handler method for the command.
             a, cmdstr = 'a' if self.is_acmd else '', self.state[10:].lower()
             handle_cmd = getattr(self, 'handle_%scmd%s' % (a, cmdstr))
@@ -503,8 +544,18 @@ class Decoder(srd.Decoder):
             if self.is_acmd and cmdstr != '55':
                 self.is_acmd = False
         elif self.state.startswith('GET RESPONSE'):
+            if miso is None: # Not connected. The host sends a data block all the same.
+                self.state = 'HANDLE DATA BLOCK CMD24' if self.is_cmd24 else 'IDLE'
+                if not self.is_cmd24:
+                    self.end_data_block()
+                return
             # Ignore stray 0xff bytes, some devices seem to send those!?
             if miso == 0xff: # TODO?
+                # The host goes on with the next command if the card doesn't answer.
+                if mosi & 0xc0 == 0x40:
+                    self.end_data_block()
+                    self.state = 'GET COMMAND TOKEN'
+                    self.handle_command_token(mosi, miso)
                 return
             # Call the respective handler method for the response.
             # Assume return to IDLE state, but allow response handlers
@@ -513,11 +564,19 @@ class Decoder(srd.Decoder):
             handle_response = getattr(self, s)
             self.state = 'IDLE'
             handle_response(miso)
+        elif self.state == 'HANDLE DATA BLOCK CMD9':
+            self.handle_data_cmd9(miso)
         elif self.state == 'HANDLE DATA BLOCK CMD17':
             self.handle_data_cmd17(miso)
         elif self.state == 'HANDLE DATA BLOCK CMD24':
             self.handle_data_cmd24(mosi)
         elif self.state == 'DATA RESPONSE':
+            if miso is None: # Only pass over the two CRC bytes.
+                self.read_buf.append(mosi)
+                if len(self.read_buf) == 2:
+                    self.end_data_block()
+                    self.state = 'IDLE'
+                return
             self.handle_data_response(miso)
         elif self.state == 'WAIT WHILE CARD BUSY':
             self.wait_while_busy(miso)

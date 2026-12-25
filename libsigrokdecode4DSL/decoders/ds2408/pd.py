@@ -88,26 +88,42 @@ class Decoder(srd.Decoder):
                     self.ss, self.es = ss, es
                     self.putx([0, ['Data: 0x%02x' % self.bytes[-1]]])
             elif 0xf5 == self.bytes[0]: # Channel Access Read
-                if 2 == len(self.bytes):
-                    self.ss = ss
-                elif 2 < len(self.bytes):
+                # Repeated groups of 32 samples and their CRC16.
+                n = (len(self.bytes) - 2) % 34
+                if 32 > n:
                     self.ss, self.es = ss, es
                     self.putx([0, ['PIO sample: 0x%02x' % self.bytes[-1]]])
-            elif 0x5a == self.bytes[0]: # Channel Access Write
-                if 2 == len(self.bytes):
+                elif 32 == n:
                     self.ss = ss
-                elif 3 == len(self.bytes):
+                else:
+                    self.es = es
+                    self.putx([0, ['CRC: 0x%04x'
+                                   % ((self.bytes[-1] << 8) + self.bytes[-2])]])
+            elif 0x5a == self.bytes[0]: # Channel Access Write
+                # Repeated groups of data, inverted data, confirmation, pin state.
+                n = (len(self.bytes) - 2) % 4
+                if 0 == n:
+                    self.ss = ss
+                elif 1 == n:
                     self.es = es
                     if (self.bytes[-1] == (self.bytes[-2] ^ 0xff)):
                       self.putx([0, ['Data: 0x%02x (bit-inversion correct: 0x%02x)' % (self.bytes[-2], self.bytes[-1])]])
                     else:
                       self.putx([0, ['Data error: second byte (0x%02x) is not bit-inverse of first (0x%02x)' % (self.bytes[-1], self.bytes[-2])]])
-                elif 3 < len(self.bytes):
+                elif 2 == n:
                     self.ss, self.es = ss, es
                     if 0xaa == self.bytes[-1]:
                       self.putx([0, ['Success']])
                     elif 0xff == self.bytes[-1]:
                       self.putx([0, ['Fail New State']])
+                      # Only ones follow until the next reset, so the next byte
+                      # is again in the place of a confirmation.
+                      self.bytes.pop()
+                    else:
+                      self.putx([0, ['Invalid byte']])
+                else:
+                    self.ss, self.es = ss, es
+                    self.putx([0, ['PIO pin state: 0x%02x' % self.bytes[-1]]])
             elif 0xcc == self.bytes[0]: # Write Conditional Search Register
                 if 2 == len(self.bytes):
                     self.ss = ss
@@ -119,11 +135,8 @@ class Decoder(srd.Decoder):
                     self.ss, self.es = ss, es
                     self.putx([0, ['Data: 0x%02x' % self.bytes[-1]]])
             elif 0xc3 == self.bytes[0]: # Reset Activity Latches
-                if 2 == len(self.bytes):
-                    self.ss = ss
-                elif 2 < len(self.bytes):
-                    self.ss, self.es = ss, es
-                    if 0xaa == self.bytes[-1]:
-                      self.putx([0, ['Success']])
-                    else:
-                      self.putx([0, ['Invalid byte']])
+                self.ss, self.es = ss, es
+                if 0xaa == self.bytes[-1]:
+                  self.putx([0, ['Success']])
+                else:
+                  self.putx([0, ['Invalid byte']])

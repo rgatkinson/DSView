@@ -19,7 +19,7 @@
 ## along with this program.  If not, see <http://www.gnu.org/licenses/>.
 ##
 
-cmake_minimum_required(VERSION 2.8.6)
+cmake_minimum_required(VERSION 3.12...3.31)
 
 project(DSView)
 
@@ -59,23 +59,24 @@ endif()
 #= User Options
 #-------------------------------------------------------------------------------
 
-set(DISABLE_WERROR TRUE) #Build without -Werror
+option(DISABLE_WERROR "Build without -Werror" TRUE)
 set(ENABLE_SIGNALS TRUE) #Build with UNIX signals
 set(ENABLE_COTIRE FALSE) #Enable cotire
 set(ENABLE_TESTS  FALSE) #Enable unit tests
-set(STATIC_PKGDEPS_LIBS FALSE) #Statically link to (pkg-config) libraries
 
 if(WIN32)
 	# On Windows/MinGW we need to statically link to libraries.
 	# This option is user configurable, but enable it by default on win32.
-	set(STATIC_PKGDEPS_LIBS TRUE)
+	option(STATIC_PKGDEPS_LIBS "Statically link to (pkg-config) libraries" TRUE)
 
 	# Windows does not support UNIX signals.
 	set(ENABLE_SIGNALS FALSE)
+else()
+	option(STATIC_PKGDEPS_LIBS "Statically link to (pkg-config) libraries" FALSE)
 endif()
 
 if(NOT CMAKE_BUILD_TYPE)
-  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING
+  set(CMAKE_BUILD_TYPE Release CACHE STRING
       "Choose the type of build, options are: None Debug Release RelWithDebInfo MinSizeRel."
       FORCE)
 endif()
@@ -577,7 +578,7 @@ if(NOT DISABLE_WERROR)
         add_definitions(-Werror)
 endif()
 
-set (CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++11")
+# Qt decides which C++ is needed: Qt 6 asks for C++17 itself.
 set (CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -std=c99")
 
 
@@ -598,11 +599,8 @@ endif()
 #===============================================================================
 #= Release flags
 #-------------------------------------------------------------------------------
-set(CMAKE_CXX_FLAGS "-Wall -Wextra")
-set(CMAKE_BUILD_TYPE Release)
-set(CMAKE_CXX_FLAGS_DEBUG "-g")
+# CMake's own flags would add -DNDEBUG, which switches the assertions off.
 set(CMAKE_CXX_FLAGS_RELEASE "-O3")
-add_compile_options(-O3)
 
 #===============================================================================
 #= Linker Configuration
@@ -700,7 +698,22 @@ set(CPACK_PACKAGE_VERSION_MINOR ${DS_VERSION_MINOR})
 set(CPACK_PACKAGE_VERSION_PATCH ${DS_VERSION_MICRO})
 set(CPACK_PACKAGE_DESCRIPTION_FILE ${CMAKE_CURRENT_SOURCE_DIR}/DSView/README)
 set(CPACK_RESOURCE_FILE_LICENSE ${CMAKE_CURRENT_SOURCE_DIR}/DSView/COPYING)
-set(CPACK_SOURCE_IGNORE_FILES ${CMAKE_CURRENT_BINARY_DIR} ".gitignore" ".git")
+# These are regular expressions, looked for in whole paths. What they match must not depend on the
+# names of the folders that the source is in.
+set(CPACK_VERBATIM_VARIABLES TRUE)
+string(REGEX REPLACE "([][+.*()^$?|{}])" "\\\\\\1" SOURCE_DIR_REGEX "${CMAKE_CURRENT_SOURCE_DIR}")
+string(REGEX REPLACE "([][+.*()^$?|{}])" "\\\\\\1" BINARY_DIR_REGEX "${CMAKE_CURRENT_BINARY_DIR}")
+set(CPACK_SOURCE_IGNORE_FILES "/\\.git(/|ignore$)" "^${SOURCE_DIR_REGEX}/build\\.dir/")
+if(NOT CMAKE_CURRENT_BINARY_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+	list(APPEND CPACK_SOURCE_IGNORE_FILES "^${BINARY_DIR_REGEX}/")
+else()
+	# 'cmake .' puts what it generates among the sources.
+	list(APPEND CPACK_SOURCE_IGNORE_FILES
+		"^${SOURCE_DIR_REGEX}/(CMakeFiles|_CPack_Packages)/"
+		"^${SOURCE_DIR_REGEX}/(CMakeCache\\.txt|Makefile|cmake_install\\.cmake|install_manifest\\.txt|CPack(Source)?Config\\.cmake)$"
+		"^${SOURCE_DIR_REGEX}/DSView/config\\.h$"
+		"/(moc|qrc)_[^/]*\\.cpp[^/]*$" "\\.depends$" "\\.tar\\.gz$")
+endif()
 set(CPACK_SOURCE_PACKAGE_FILE_NAME
 	"${CMAKE_PROJECT_NAME}-${DS_VERSION_MAJOR}.${DS_VERSION_MINOR}.${DS_VERSION_MICRO}")
 set(CPACK_SOURCE_GENERATOR "TGZ")

@@ -153,6 +153,8 @@ class Decoder(srd.Decoder):
         self.edgepins = None
         self.consecutive_ones = 0
         self.bits = None
+        self.low_speed_hub = False # True once a low-speed PREamble was seen.
+        self.idle_length = 0 # Number of samples in the last J before a SOP.
         self.state = 'IDLE'
 
     def start(self):
@@ -211,7 +213,35 @@ class Decoder(srd.Decoder):
         self.set_new_target_samplenum()
         self.putpx(['SOP', None])
         self.putx([4, ['SOP', 'S']])
+        # Within a full-speed packet no state lasts for 8 bits, so this is no
+        # K in the middle of a packet that had an error.
+        if self.low_speed_hub and self.signalling == 'full-speed' and \
+                self.idle_length > 8 * self.bitwidth:
+            self.state = 'GET SPEED'
+        else:
+            self.state = 'GET BIT'
+
+    def get_speed(self):
+        # What a low-speed device behind a hub sends comes at low speed as
+        # well, but without a PREamble (USB 2.0 spec, 8.6.5). Such a packet
+        # starts with a K of one low-speed bit, that is 8 full-speed bits,
+        # a full-speed packet with a K of one full-speed bit.
+        sop = self.samplenum
+        half_bit = int(float(self.samplerate) / bitrates['low-speed'] / 2)
+        (dp, dm) = self.wait([{0: 'e'}, {1: 'e'}, {'skip': half_bit}])
+        if self.matched & 0b11:
+            # Full-speed. Handle the bits that are over by now, they are all K.
+            while self.samplenum_target < self.samplenum:
+                self.get_bit('K')
+            if self.samplenum_edge == self.samplenum:
+                self.edgepins = (dp, dm)
+        else:
+            self.signalling = 'low-speed-rp'
+            self.update_bitrate()
+            self.samplepos = sop - (self.bitwidth / 2) + 0.5
+            self.set_new_target_samplenum()
         self.state = 'GET BIT'
+        return (dp, dm)
 
     def handle_bit(self, b):
         if self.consecutive_ones == 6:
@@ -270,6 +300,7 @@ class Decoder(srd.Decoder):
             self.putpx(['EOP', None])
             self.state = 'IDLE'
             self.signalling = 'low-speed-rp'
+            self.low_speed_hub = True
             self.update_bitrate()
             self.oldsym = 'J'
         if b == '0':
@@ -308,8 +339,14 @@ class Decoder(srd.Decoder):
         if not self.samplerate:
             raise SamplerateError('Cannot decode without samplerate.')
 
+        # DP and DM don't change at the very same time. Both can be low for up to
+        # 14 ns at full speed, which is no SE0 (USB 2.0 spec, 7.1.4.1). A third of
+        # a full-speed bit is more than that, and less than the shortest EOP (82 ns).
+        max_skew = max(1, int(self.samplerate / bitrates['full-speed'] / 3))
+
         # Seed internal state from the very first sample.
         (dp, dm) = self.wait()
+        self.samplenum_lastedge = self.samplenum
         sym = symbols[self.options['signalling']][(dp, dm)]
         self.handle_idle(sym)
 
@@ -317,7 +354,10 @@ class Decoder(srd.Decoder):
             # State machine.
             if self.state == 'IDLE':
                 # Wait for any edge on either DP and/or DM.
+                is_j, last = symbols[self.signalling][(dp, dm)] == 'J', self.samplenum
                 (dp, dm) = self.wait([{0: 'e'}, {1: 'e'}])
+                if is_j:
+                    self.idle_length = self.samplenum - last
                 sym = symbols[self.signalling][(dp, dm)]
                 if sym == 'SE0':
                     self.samplenum_lastedge = self.samplenum
@@ -325,6 +365,8 @@ class Decoder(srd.Decoder):
                 else:
                     self.wait_for_sop(sym)
                 self.edgepins = (dp, dm)
+            elif self.state == 'GET SPEED':
+                (dp, dm) = self.get_speed()
             elif self.state in ('GET BIT', 'GET EOP'):
                 # Wait until we're in the middle of the desired bit.
                 if (self.samplenum_edge > self.samplenum):
@@ -343,10 +385,11 @@ class Decoder(srd.Decoder):
                 (dp, dm) = self.wait()
                 while not dp and not dm:
                     (dp, dm) = self.wait([{0: 'h'}, {1: 'h'}])
-                if self.samplenum - self.samplenum_lastedge > 1:
+                if self.samplenum - self.samplenum_lastedge > max_skew:
                     sym = symbols[self.options['signalling']][(dp, dm)]
                     self.handle_idle(sym)
                 else:
+                    self.state = 'IDLE'
                     sym = symbols[self.signalling][(dp, dm)]
                     self.wait_for_sop(sym)
                 self.edgepins = (dp, dm)

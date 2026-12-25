@@ -23,6 +23,7 @@
 
 #include <stdexcept>
 #include <algorithm>
+#include <new>
 #include <assert.h>
 
 #include "decoderstack.h"
@@ -64,7 +65,9 @@ DecoderStack::DecoderStack(pv::SigSession *session,
     _no_memory = false;
     _mark_index = -1;
     _decoder_status = decoder_status;
-    _stask_stauts = NULL; 
+    _stask_stauts = new decode_task_status();
+    _stask_stauts->_bStop = false;
+    _stask_stauts->_decoder = this;
     _is_capture_end = true;
     _snapshot = NULL;
     _progress = 0;
@@ -80,6 +83,7 @@ DecoderStack::~DecoderStack()
 {   
     //release resource talbe
     DESTROY_OBJECT(_decoder_status);
+    DESTROY_OBJECT(_stask_stauts);
 
     //release source
     for (auto &kv : _rows)
@@ -216,15 +220,17 @@ int64_t DecoderStack::samples_decoded()
 	return _samples_decoded;
 }
 
-void DecoderStack::get_annotation_subset(
+std::shared_ptr<std::vector<pv::data::decode::Annotation*> > DecoderStack::get_annotation_subset(
 	std::vector<pv::data::decode::Annotation*> &dest,
 	const Row &row, uint64_t start_sample,
 	uint64_t end_sample)
 {  
     auto iter = _rows.find(row);
     if (iter != _rows.end())
-        (*iter).second->get_annotation_subset(dest,
+        return (*iter).second->get_annotation_subset(dest,
 			start_sample, end_sample);
+
+    return std::shared_ptr<std::vector<pv::data::decode::Annotation*> >();
 }
 
 
@@ -369,13 +375,18 @@ void DecoderStack::clear()
     init();
 }
 
+// A decode that is still running goes on, with the snapshot it has got, until it sees its stop flag.
 void DecoderStack::init()
 {
+    {
+        std::lock_guard<std::mutex> lock(_output_mutex);
+        _samples_decoded = 0;
+        _error_message = QString();
+        _snapshot = NULL;
+    }
+
     _sample_count = 0; 
-    _samples_decoded = 0;
-    _error_message = QString();
     _no_memory = false;
-    _snapshot = NULL;
     _result_count = 0;
 
     for (auto i = _rows.begin();i != _rows.end(); i++) { 
@@ -385,12 +396,21 @@ void DecoderStack::init()
     set_mark_index(-1);
 }
  
+void DecoderStack::prepare_decode_work()
+{
+    _stask_stauts->_bStop = false;
+}
+
+void DecoderStack::set_error_message(const QString &message)
+{
+    std::lock_guard<std::mutex> lock(_output_mutex);
+    _error_message = message;
+}
+ 
 void DecoderStack::stop_decode_work()
 {  
     //set the flag to exit from task thread 
-     if (_stask_stauts){
-         _stask_stauts->_bStop = true;
-     }
+    _stask_stauts->_bStop = true;
     _decode_state = Stopped; 
 }
 
@@ -398,7 +418,7 @@ void DecoderStack::begin_decode_work()
 {
      assert(_decode_state == Stopped);
 
-     _error_message = "";
+     set_error_message("");
      _decode_state = Running;
       do_decode_work();
      _decode_state = Stopped;
@@ -417,14 +437,8 @@ bool DecoderStack::check_required_probes()
 
 void DecoderStack::do_decode_work()
 {
-    //set the flag to exit from task thread 
-     if (_stask_stauts){
-         _stask_stauts->_bStop = true;
-     }
-     _stask_stauts = new decode_task_status();
-     _stask_stauts->_bStop = false;
-     _stask_stauts->_decoder = this;
-     _decoder_status->clear(); //clear old items
+    LogicSnapshot *snapshot = NULL;
+    QString errMsg;
 
     if (!_options_changed)
     {  
@@ -434,14 +448,14 @@ void DecoderStack::do_decode_work()
     _options_changed = false;
 
     init();
-
-    _snapshot = NULL;
+    _decoder_status->clear(); //clear old items, after the annotations that refer to them
 
 	// Check that all decoders have the required channels
     if (!check_required_probes()) {
-        _error_message = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_DECODERSTACK_DECODE_WORK_ERROR),
+        errMsg = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_DECODERSTACK_DECODE_WORK_ERROR),
                             "One or more required channels have not been specified");
-        dsv_err("ERROR:%s", _error_message.toStdString().c_str());
+        dsv_err("ERROR:%s", errMsg.toStdString().c_str());
+        set_error_message(errMsg);
         return;
 	}
 
@@ -450,42 +464,41 @@ void DecoderStack::do_decode_work()
 	// LogicSignals have the same data/snapshot
     for (auto dec : _stack) {
         if (dec->have_probes()) {
-            for(auto s :  _session->get_signals()) {
-                if(s->get_index() == dec->first_probe_index() && s->signal_type() == SR_CHANNEL_LOGIC)
-                { 
-                    _snapshot = ((pv::view::LogicSignal*)s)->data();
-                    if (_snapshot != NULL)
-                        break;
-                }
-            }
-            if (_snapshot != NULL)
+            snapshot = _session->get_logic_channel_data(dec->first_probe_index());
+            if (snapshot != NULL)
                 break;
         }
     }
 
-	if (_snapshot == NULL)
+	if (snapshot == NULL)
     {   
-        _error_message = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_DECODERSTACK_DECODE_WORK_ERROR),
+        errMsg = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_DECODERSTACK_DECODE_WORK_ERROR),
                              "One or more required channels have not been specified");
-        dsv_err("ERROR:%s", _error_message.toStdString().c_str());
+        dsv_err("ERROR:%s", errMsg.toStdString().c_str());
+        set_error_message(errMsg);
         return;
     }		
 
-    if (_session->is_realtime_refresh() == false && _snapshot->empty())
+    {
+        std::lock_guard<std::mutex> lock(_output_mutex);
+        _snapshot = snapshot;
+    }
+
+    if (_session->is_realtime_refresh() == false && snapshot->empty())
     { 
         dsv_err("ERROR:Decode data is empty.");
         return;
     }
 
     // Get the samplerate
-	_samplerate = _snapshot->samplerate();
+	_samplerate = snapshot->samplerate();
     if (_samplerate == 0.0)
     {
         dsv_err("ERROR:Decode data got an invalid sample rate.");
         return;
     }
      
-    execute_decode_stack();   
+    execute_decode_stack(snapshot);
 }
 
 uint64_t DecoderStack::get_max_sample_count()
@@ -499,7 +512,7 @@ uint64_t DecoderStack::get_max_sample_count()
 	return max_sample_count;
 }
 
-void DecoderStack::decode_data(const uint64_t decode_start, const uint64_t decode_end, srd_session *const session)
+void DecoderStack::decode_data(LogicSnapshot *snapshot, const uint64_t decode_start, const uint64_t decode_end, srd_session *const session)
 {
     decode_task_status *status = _stask_stauts;
 
@@ -539,11 +552,7 @@ void DecoderStack::decode_data(const uint64_t decode_start, const uint64_t decod
     _progress = 0;
     _is_decoding = true;
 
-    void* lbp_array[35];
-
-    for (int j =0 ; j < logic_di->dec_num_channels; j++){
-        lbp_array[j] = NULL;
-    }
+    std::vector<void*> lbp_array(logic_di->dec_num_channels, (void*)NULL);
 
     while(i <= end_index && !_no_memory && !status->_bStop)
     {
@@ -555,7 +564,7 @@ void DecoderStack::decode_data(const uint64_t decode_start, const uint64_t decod
             if (!bCheckEnd){
                 bCheckEnd = true;
 
-                uint64_t align_sample_count = _snapshot->get_ring_sample_count();
+                uint64_t align_sample_count = snapshot->get_ring_sample_count();
 
                 if (align_sample_count == 0){
                     dsv_info("Have no data to decode.");
@@ -569,12 +578,16 @@ void DecoderStack::decode_data(const uint64_t decode_start, const uint64_t decod
                 }
 
                 if (i >= align_sample_count){
-                    dsv_info("ERROR: the decoding sample index is out of range.");
+                    // Stopped early, and the decoder has already seen all there is.
+                    if (decoded_sample_count > 0)
+                        bEndTime = true;
+                    else
+                        dsv_info("ERROR: the decoding sample index is out of range.");
                     break;
                 }
             }
         }
-        else if (i >= _snapshot->get_ring_sample_count())
+        else if (i >= snapshot->get_ring_sample_count())
         {   
             // Wait the data is ready.
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -592,24 +605,24 @@ void DecoderStack::decode_data(const uint64_t decode_start, const uint64_t decod
                 chunk_const.push_back(0);
             }
             else {
-                if (_snapshot->has_data(sig_index)) {
-                    const uint8_t *data_ptr = _snapshot->get_samples(i, chunk_end, sig_index, &lbp);
-                    bool flag = _snapshot->get_sample(i, sig_index);
+                if (snapshot->has_data(sig_index)) {
+                    const uint8_t *data_ptr = snapshot->get_samples(i, chunk_end, sig_index, &lbp);
+                    bool flag = snapshot->get_sample(i, sig_index);
                     chunk.push_back(data_ptr);
                     chunk_const.push_back(flag);
 
-                    if (_snapshot->is_able_free() == false)
+                    if (snapshot->is_able_free() == false)
                     {
                         if (lbp_array[j] != lbp){
                             if (lbp_array[j] != NULL)
-                                _snapshot->free_decode_lpb(lbp_array[j]);
+                                snapshot->free_decode_lpb(lbp_array[j]);
                             lbp_array[j] = lbp;
                         }
                     }
                 }
                 else {
-                    _error_message = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_DECODERSTACK_DECODE_DATA_ERROR),
-                                     "At least one of selected channels are not enabled.");
+                    set_error_message(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_DECODERSTACK_DECODE_DATA_ERROR),
+                                     "At least one of selected channels are not enabled."));
                     return;
                 }
             }
@@ -638,7 +651,7 @@ void DecoderStack::decode_data(const uint64_t decode_start, const uint64_t decod
                 &error) != SRD_OK){
 
             if (error){
-                _error_message = QString::fromLocal8Bit(error);
+                set_error_message(QString::fromUtf8(error));
                 dsv_err("ERROR: Failed to call srd_session_send:%s", error);
                 g_free(error);
                 error = NULL;
@@ -649,7 +662,7 @@ void DecoderStack::decode_data(const uint64_t decode_start, const uint64_t decod
         }
 
         decoded_sample_count += chunk_end - i; 
-        _progress = (int)(decoded_sample_count * 100 / end_index);
+        _progress = (int)(decoded_sample_count * 100 / (end_index - decode_start + 1));
         i = chunk_end;   
  
         //use mutex
@@ -674,7 +687,7 @@ void DecoderStack::decode_data(const uint64_t decode_start, const uint64_t decod
        srd_session_end(session, &error);
 
         if (error != NULL){
-            _error_message = QString::fromLocal8Bit(error);
+            set_error_message(QString::fromUtf8(error));
             dsv_err("Failed to call srd_session_end:%s", error);
         }
     }
@@ -690,14 +703,14 @@ void DecoderStack::decode_data(const uint64_t decode_start, const uint64_t decod
     dsv_info("Decoded sample count:%llu", decoded_sample_count);
 }
 
-void DecoderStack::execute_decode_stack()
+void DecoderStack::execute_decode_stack(LogicSnapshot *snapshot)
 {  
 	srd_session *session = NULL;
 	srd_decoder_inst *prev_di = NULL;
     uint64_t decode_start = 0;
     uint64_t decode_end = 0;
 
-	assert(_snapshot);
+	assert(snapshot);
 
 	// Create the session
     // one decoderstatck onwer one session
@@ -710,7 +723,7 @@ void DecoderStack::execute_decode_stack()
     }
     
     // Get the intial sample count
-    _sample_count = _snapshot->get_ring_sample_count();
+    _sample_count = snapshot->get_ring_sample_count();
  
     // Create the decoders
     for(auto dec : _stack)
@@ -719,8 +732,8 @@ void DecoderStack::execute_decode_stack()
 
 		if (!di)
 		{
-			_error_message =L_S(STR_PAGE_MSG, S_ID(IDS_MSG_DECODERSTACK_DECODE_STACK_ERROR), 
-                            "Failed to create decoder instance");
+			set_error_message(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_DECODERSTACK_DECODE_STACK_ERROR),
+                            "Failed to create decoder instance"));
 			srd_session_destroy(session);
 			return;
 		}
@@ -741,7 +754,8 @@ void DecoderStack::execute_decode_stack()
             (u64_t)decode_start, (u64_t)decode_end, (u64_t)(decode_end - decode_start + 1));
 
 	// Start the session
-	srd_session_metadata_set(session, SRD_CONF_SAMPLERATE,
+	// A decoder that can't use the sample rate must not run, srd_session_start() has its message.
+	const int metadata_ret = srd_session_metadata_set(session, SRD_CONF_SAMPLERATE,
 		g_variant_new_uint64((uint64_t)_samplerate));
 
 	srd_pd_output_callback_add(
@@ -751,12 +765,14 @@ void DecoderStack::execute_decode_stack()
                     _stask_stauts);
 
     char *error = NULL;
-    if (srd_session_start(session, &error) == SRD_OK){
+    if (srd_session_start(session, &error) == SRD_OK && metadata_ret == SRD_OK){
        //need a lot time
-        decode_data(decode_start, decode_end, session);
+        decode_data(snapshot, decode_start, decode_end, session);
     }
     else if (error != NULL){
-        _error_message = QString::fromLocal8Bit(error);
+        set_error_message(QString::fromUtf8(error));
+        dsv_err("Failed to start the decoders:%s", error);
+        new_decode_data(); //shows the message
     }
 
 	// Destroy the session
@@ -769,6 +785,8 @@ void DecoderStack::execute_decode_stack()
 
 uint64_t DecoderStack::sample_count()
 {
+    std::lock_guard<std::mutex> lock(_output_mutex);
+
     if (_snapshot)
         return _snapshot->get_sample_count();
     else
@@ -803,12 +821,15 @@ void DecoderStack::annotation_callback(srd_proto_data *pdata, void *self)
         return;
     }
 
-    Annotation *a = new Annotation(pdata, d->_decoder_status);
-    if (a == NULL){
+    Annotation *a = NULL;
+
+    // No exception may pass through the library and Python, which called this.
+    try {
+        a = new Annotation(pdata, d->_decoder_status);
+    } catch (const std::bad_alloc&) {
         d->_no_memory = true;
         return;     
     }
-    d->_result_count++;
 
 	// Find the row
 	assert(pdata->pdo);
@@ -829,16 +850,21 @@ void DecoderStack::annotation_callback(srd_proto_data *pdata, void *self)
         row_iter = d->_rows.find(Row(decc));
 	}
 
-    assert(row_iter != d->_rows.end());
+    // The decoder has put this class in none of its rows, so there is no place to show it.
     if (row_iter == d->_rows.end()) {
         dsv_err("Unexpected annotation: decoder = 0x%x, format = %d", (void*)decc, a->format());
-        assert(0);
+        delete a;
         return;
     }
 
 	// Add the annotation 
-    if (!(*row_iter).second->push_annotation(a))
+    if (!(*row_iter).second->push_annotation(a)) {
+        delete a;
         d->_no_memory = true; 
+        return;
+    }
+
+    d->_result_count++;
 }
  
 void DecoderStack::frame_ended()

@@ -196,8 +196,19 @@ MainFrame::MainFrame()
   
 }
   
+// Wayland does not let a program place its windows, and Qt ignores the position there. Only
+// the system can move the window, and resize it at its left and top borders.
+static bool IsWayland()
+{
+    return QGuiApplication::platformName().startsWith("wayland");
+}
+
 void MainFrame::MoveWindow(int x, int y)
 {
+    if (IsWayland()){
+        return;
+    }
+
 #ifdef _WIN32
     assert(_parentNativeWidget == NULL); // move the window by system.
 #endif
@@ -226,16 +237,33 @@ bool MainFrame::ParentIsMaxsized()
 
 void MainFrame::MoveBegin()
 {
- 
+#if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
+    if (IsWayland() && windowHandle()->startSystemMove()){
+        // The system has the mouse now, so the title bar will not see the button's release.
+        QApplication::postEvent(_titleBar, new QMouseEvent(QEvent::MouseButtonRelease, QPointF(), QPointF(),
+                                                    Qt::LeftButton, Qt::NoButton, Qt::NoModifier));
+    }
+#endif
 }
  
+// The highest place for the window's top. On macOS, a screen above the main one has negative
+// coordinates.
+static int GetTopLimit()
+{
+#ifdef Q_OS_DARWIN
+    return QGuiApplication::primaryScreen()->virtualGeometry().top();
+#else
+    return 0;
+#endif
+}
+
 void MainFrame::MoveEnd()
 {
     QRect rc = GetFormRegion();
 
-    if (rc.top() < 0){
+    if (rc.top() < GetTopLimit()){
         dsv_info("The top is out of range.");
-        rc.setY(0);
+        rc.moveTop(GetTopLimit());
         SetFormRegion(rc.x(), rc.y(), rc.width(), rc.height());
     }
 
@@ -464,6 +492,26 @@ bool MainFrame::eventFilter(QObject *object, QEvent *event)
             return QFrame::eventFilter(object, event);
     }
 
+#if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
+    if (IsWayland() && type != QEvent::Leave){
+        Qt::Edges edges;
+
+        if (object == _top_left || object == _top || object == _top_right)
+            edges |= Qt::TopEdge;
+        if (object == _bottom_left || object == _bottom || object == _bottom_right)
+            edges |= Qt::BottomEdge;
+        if (object == _top_left || object == _left || object == _bottom_left)
+            edges |= Qt::LeftEdge;
+        if (object == _top_right || object == _right || object == _bottom_right)
+            edges |= Qt::RightEdge;
+
+        if (edges && type == QEvent::MouseButtonPress && mouse_event->button() == Qt::LeftButton){
+            windowHandle()->startSystemResize(edges);
+        }
+        return QFrame::eventFilter(object, event);
+    }
+#endif
+
   if (type == QEvent::MouseMove) {
  
         QPoint pt;
@@ -477,8 +525,8 @@ bool MainFrame::eventFilter(QObject *object, QEvent *event)
         
         int l = _dragStartRegion.left();
         int t = _dragStartRegion.top();
-        int r = _dragStartRegion.right();
-        int b = _dragStartRegion.bottom();
+        int r = l + _dragStartRegion.width();
+        int b = t + _dragStartRegion.height();
 
          if(mouse_event->buttons().testFlag(Qt::LeftButton)) {
 
@@ -649,8 +697,8 @@ void MainFrame::ShowFormInit()
 { 
     ReadSettings();
 
-    if (_initWndInfo.r.y < 0){
-        _initWndInfo.r.y = 0;
+    if (_initWndInfo.r.y < GetTopLimit()){
+        _initWndInfo.r.y = GetTopLimit();
     }
 
     int x = _initWndInfo.r.x;
@@ -673,14 +721,11 @@ void MainFrame::ShowFormInit()
     isWin32 = true;
 #endif
 
-    if (_initWndInfo.isMaxSize){
-        move(x, y);
-        if (isWin32 &&_is_win32_parent_window){
-            resize(w, h);
-        }
-        else{
-            showMaximized();
-        }      
+    if (_initWndInfo.isMaxSize && !(isWin32 && _is_win32_parent_window)){
+        // Restore gives the window this place and size.
+        move(_normalRegion.x, _normalRegion.y);
+        resize(_normalRegion.w, _normalRegion.h);
+        showMaximized();
     }
     else{
         move(x, y);
@@ -725,9 +770,12 @@ void MainFrame::AttachNativeWindow()
     QScreen *scr = nativeWindow->GetPointScreen();
     if (scr != NULL){
         QRect full_rc = scr->availableGeometry();
+        QRect all_rc = scr->virtualGeometry();
         PopupDlgList::SetCurrentScreen(scr);
 
-        if (full_rc.width() - _normalRegion.w < 100 && !_initWndInfo.isMaxSize)
+        //From larger screens, or more of them. The borders may reach a little past the edges.
+        if ((_normalRegion.w - all_rc.width() > 100 || _normalRegion.h - all_rc.height() > 100)
+            && !_initWndInfo.isMaxSize)
         {  
             int w1 = full_rc.width() / 1.5;
             int h1 = full_rc.height() / 1.5;
@@ -737,7 +785,7 @@ void MainFrame::AttachNativeWindow()
             int y2 = full_rc.top() + (full_rc.height() - h1) / 2 * k; 
 
             this->move(x1, y1);
-            this->resize(w1,w1);
+            this->resize(w1,h1);
             nativeWindow->setGeometry(x2 , y2 , w1 * k, h1 *k);
 
             dsv_info("%s:Reset the normal region, x:%d, y:%d, w:%d, h:%d",
@@ -952,6 +1000,12 @@ void MainFrame::ReadSettings()
         _normalRegion.y = y;
         _normalRegion.w = right-left;
         _normalRegion.h = bottom-top;
+
+        // There is no normal size yet if the window has always been closed while maximized.
+        if (_normalRegion.w < MainWindow::Min_Width || _normalRegion.h < MainWindow::Min_Height){
+            _normalRegion.w = full_rect.width() / 1.5;
+            _normalRegion.h = full_rect.height() / 1.5;
+        }
 
         QRect inrc = full_rect.intersected(winRc);
         if (inrc.width() < 70 || inrc.height() < 70 || winRc.width() < 100){

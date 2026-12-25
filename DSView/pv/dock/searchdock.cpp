@@ -143,6 +143,30 @@ void SearchDock::paintEvent(QPaintEvent *)
 {
 }
 
+// Returns false, after telling the user, if the pattern asks nothing of a channel that has data.
+bool SearchDock::check_pattern(data::LogicSnapshot *snapshot, bool &has_edge)
+{
+    bool usable = false;
+    has_edge = false;
+
+    for (auto& iter : _pattern) {
+        const QString &flag = iter.second;
+
+        if (flag.isEmpty() || flag == "X" || !snapshot->has_data(iter.first))
+            continue;
+
+        usable = true;
+        if (flag == "R" || flag == "F" || flag == "C")
+            has_edge = true;
+    }
+
+    if (!usable) {
+        QString strMsg(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_NO_SEARCH_PATTERN), "Set a pattern to search for first!"));
+        MsgBox::Show(strMsg);
+    }
+    return usable;
+}
+
 void SearchDock::on_previous()
 {
     if (_is_busy){
@@ -151,7 +175,8 @@ void SearchDock::on_previous()
     }
 
     _is_cancel = false;
-    bool ret;
+    bool ret = false;
+    bool has_edge;
     int64_t last_pos;
     bool last_hit;
     const auto snapshot = _session->get_snapshot(SR_CHANNEL_LOGIC);
@@ -164,6 +189,9 @@ void SearchDock::on_previous()
         return;
     }
 
+    if (!check_pattern(logic_snapshot, has_edge))
+        return;
+
     const int64_t end = logic_snapshot->get_sample_count() - 1;
     last_pos = _view.get_search_pos();
     last_hit = _view.get_search_hit();
@@ -175,11 +203,12 @@ void SearchDock::on_previous()
     else {
         QFuture<void> future;
 
+        logic_snapshot->prepare_search();
+        _is_busy = true;
+
         future = QtConcurrent::run([&]{
             last_pos -= last_hit;
-            _is_busy = true;
             ret = logic_snapshot->pattern_search(0, end, last_pos, _pattern, false);
-            _is_busy = false;
         });
 
         Qt::WindowFlags flags = Qt::CustomizeWindowHint;
@@ -195,6 +224,10 @@ void SearchDock::on_previous()
         connect(&dlg, SIGNAL(canceled()), SLOT(on_progress_cancel()));
         watcher.setFuture(future);
         dlg.exec();
+
+        // A cancelled search may still be running, and it uses the variables here.
+        future.waitForFinished();
+        _is_busy = false;
 
         if (!ret) {
             QString strMsg(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_PATTERN_NOT_FOUND), "Pattern not found!"));
@@ -217,7 +250,8 @@ void SearchDock::on_next()
 
     _is_cancel = false;
 
-    bool ret;
+    bool ret = false;
+    bool has_edge;
     int64_t last_pos;
     const auto snapshot = _session->get_snapshot(SR_CHANNEL_LOGIC);
     assert(snapshot);
@@ -229,9 +263,17 @@ void SearchDock::on_next()
         return;
     }
 
+    if (!check_pattern(logic_snapshot, has_edge))
+        return;
+
     const int64_t end = logic_snapshot->get_sample_count() - 1;
-    last_pos = _view.get_search_pos() + _view.get_search_hit();
-    if (last_pos >= end) {
+    last_pos = _view.get_search_pos();
+
+    // Another edge may follow right behind the one that was hit: that needs the hit's own level.
+    if (_view.get_search_hit() && !has_edge)
+        last_pos++;
+
+    if (last_pos > end || (last_pos == end && has_edge)) {
         QString strMsg(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_SEARCH_AT_END), "Search cursor at the end position!"));
         MsgBox::Show(strMsg);
         return;
@@ -239,10 +281,11 @@ void SearchDock::on_next()
     else {
         QFuture<void> future;
 
+        logic_snapshot->prepare_search();
+        _is_busy = true;
+
         future = QtConcurrent::run([&]{
-            _is_busy = true;
             ret = logic_snapshot->pattern_search(0, end, last_pos, _pattern, true);
-            _is_busy = false;
         });
 
         Qt::WindowFlags flags = Qt::CustomizeWindowHint;
@@ -258,6 +301,10 @@ void SearchDock::on_next()
         connect(&dlg, SIGNAL(canceled()), SLOT(on_progress_cancel()));
         watcher.setFuture(future);
         dlg.exec();
+
+        // A cancelled search may still be running, and it uses the variables here.
+        future.waitForFinished();
+        _is_busy = false;
 
         if (!ret) {
             QString strMsg(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_PATTERN_NOT_FOUND), "Pattern not found!"));

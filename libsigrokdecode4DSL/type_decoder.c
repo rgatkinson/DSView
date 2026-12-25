@@ -41,6 +41,7 @@ SRD_PRIV const char *output_type_name(unsigned int idx)
 		"OUTPUT_PYTHON",
 		"OUTPUT_BINARY",
 		"OUTPUT_META",
+		"OUTPUT_LOGIC",
 		"(invalid)"
 	};
 
@@ -62,15 +63,17 @@ static int py_parse_ann_data(PyObject *list_obj, char ***out_strv, int list_size
 	PyGILState_STATE gstate;
 	int ret = SRD_ERR_PYTHON;
 	int text_num = 0;
-	PyObject* text_items[10];
 	PyObject *py_tmp;
 	PyObject *py_numobj = NULL;	
-	int i; 
+	PyObject *py_numtext = NULL;
+	int i, k;
 	long long lv; 
-	int nstr;
+	size_t nstr;
 	char *up_ptr;
 	char c;
-	char *str_tmp;
+	char *value = NULL;
+	gboolean is_number, is_value = FALSE;
+	char **parts;
 	 
 	gstate = PyGILState_Ensure();
 
@@ -83,7 +86,6 @@ static int py_parse_ann_data(PyObject *list_obj, char ***out_strv, int list_size
 
 		//is a string
 		if (PyUnicode_Check(py_tmp)){
-			text_items[text_num] = py_tmp;
 			text_num++;
 		}
 		else if (PyLong_Check(py_tmp)){
@@ -99,8 +101,23 @@ static int py_parse_ann_data(PyObject *list_obj, char ***out_strv, int list_size
 	//get numberic value
 	if (py_numobj != NULL){
 		lv = PyLong_AsLongLong(py_numobj);
-		sprintf(hex_str_buf, "%02llX", lv);
-		*numberic_value = lv;
+
+		if (PyErr_Occurred()){
+			//too large for lv, so take it as a text, like the number that '@%X' % value makes
+			PyErr_Clear();
+			py_tmp = PyUnicode_FromString("@%X");
+			if (py_tmp){
+				py_numtext = PyUnicode_Format(py_tmp, py_numobj);
+				Py_DECREF(py_tmp);
+			}
+			if (!py_numtext)
+				goto err;
+			text_num++;
+		}
+		else{
+			sprintf(hex_str_buf, "%02llX", lv);
+			*numberic_value = lv;
+		}
 	}
 
 	//have no text, only one numberical
@@ -117,8 +134,12 @@ static int py_parse_ann_data(PyObject *list_obj, char ***out_strv, int list_size
 		goto err;
 	}
 
-	for (i = 0; i < text_num; i++) { 
-		py_bytes = PyUnicode_AsUTF8String(text_items[i]);
+	for (i = 0, k = 0; k < text_num; i++) {
+		py_tmp = (i < list_size) ? PyList_GetItem(list_obj, i) : py_numtext;
+		if (!PyUnicode_Check(py_tmp))
+			continue;
+
+		py_bytes = PyUnicode_AsUTF8String(py_tmp);
 		if (!py_bytes)
 			goto err;
 
@@ -130,8 +151,10 @@ static int py_parse_ann_data(PyObject *list_obj, char ***out_strv, int list_size
 		//check numberic field value
 		if (str[0]== '@'){
 			nstr = strlen(str) - 1;
+			//hex digits, in one or more groups with spaces between them
+			is_number = strspn(str + 1, "0123456789ABCDEFabcdef ") == nstr && strspn(str + 1, " ") < nstr;
 
-			if (nstr > 0 && nstr < DECODE_NUM_HEX_MAX_LEN){
+			if (is_number && nstr < DECODE_NUM_HEX_MAX_LEN){
 				strcpy(hex_str_buf, str + 1);
 				
 				str[0] = '\n';  //set ignore flag
@@ -151,24 +174,43 @@ static int py_parse_ann_data(PyObject *list_obj, char ***out_strv, int list_size
 					up_ptr++;
 				}
 			}
-			else if (nstr > 0){
-				// Remove the first letter.
-				str_tmp = g_strdup(str+1);
-				free(str);
-				str = str_tmp;
-			}						
+			else{
+				value = str;
+				is_value = is_number || py_tmp == py_numtext;
+			}
 		}
 
-		strv[i] = str;
+		strv[k++] = str;
+	}
+
+	//The program fills a number in for '{$}'. What follows the '@' can also be a number that is
+	//too long for that, or a text: then it is filled in here.
+	if (value && !hex_str_buf[0]){
+		for (k = 0; k < text_num; k++){
+			if (strv[k] == value || !strstr(strv[k], "{$}"))
+				continue;
+
+			parts = g_strsplit(strv[k], "{$}", -1);
+			g_free(strv[k]);
+			strv[k] = g_strjoinv(value + 1, parts);
+			g_strfreev(parts);
+			is_value = TRUE;
+		}
+
+		// Remove the first letter. Without a '{$}', it belongs to a text.
+		if (is_value)
+			memmove(value, value + 1, strlen(value));
 	}
 
 	*out_strv = strv;
+	Py_XDECREF(py_numtext);
 	PyGILState_Release(gstate);
 	return SRD_OK;
 
 err:
 	if (strv)
 		g_strfreev(strv);
+	Py_XDECREF(py_numtext);
     srd_exception_catch(NULL, "Failed to obtain string item");
 	PyGILState_Release(gstate);
 	return ret;
@@ -398,8 +440,9 @@ static inline struct srd_decoder_inst *srd_inst_find_by_obj(
 
 	/* Performance shortcut: Handle the most common case first. */
 	sess = sessions->data;
-	di = sess->di_list->data;
-	if (di->py_inst == obj)
+	/* The list is still empty while the constructor of the session's first decoder runs. */
+	di = sess->di_list ? sess->di_list->data : NULL;
+	if (di && di->py_inst == obj)
 		return di;
 
 	di = NULL;
@@ -477,8 +520,9 @@ static PyObject *Decoder_put(PyObject *self, PyObject *args)
 	gstate = PyGILState_Ensure();
 
 	if (!(di = srd_inst_find_by_obj(NULL, self))) {
-		/* Shouldn't happen. */
+		/* Happens when the decoder's constructor calls put(). */
 		srd_dbg("put(): self instance not found.");
+		PyErr_SetString(PyExc_Exception, "decoder instance not found");
 		goto err;
 	}
 
@@ -542,8 +586,9 @@ static PyObject *Decoder_put(PyObject *self, PyObject *args)
             if (!(py_res = PyObject_CallMethod(
                 next_di->py_inst, "decode", "KKO", start_sample,
                 end_sample, py_data))) {
-                srd_exception_catch(NULL, "Calling %s decode() failed",
-                            next_di->inst_id);
+                /* The others go on. srd_session_end() reports the first of these errors. */
+                srd_exception_catch(di->sess->error ? NULL : &di->sess->error,
+                            "Calling %s decode() failed", next_di->inst_id);
             }
 
             Py_XDECREF(py_res);
@@ -583,6 +628,9 @@ static PyObject *Decoder_put(PyObject *self, PyObject *args)
             Py_END_ALLOW_THREADS
             release_meta(pdata.data);
         }
+        break;
+    case SRD_OUTPUT_LOGIC:
+        /* Some decoders offer the pins of a chip as signals, the program does not show them. */
         break;
     default:
         srd_err("Protocol decoder %s submitted invalid output type %d.",
@@ -742,15 +790,17 @@ static int get_term_type(const char *v)
  * @param di The decoder instance to use. Must not be NULL.
  *           The number of channels must be >= 1.
  *
- * @return A newly allocated PyTuple containing the pin values at the
- *         current sample number.
+ * @return SRD_OK, with the pin values at the current sample number in the
+ *         tuple di->py_pinvalues, or a (negative) error code with a Python
+ *         exception set.
  */
-static int get_current_pinvalues(const struct srd_decoder_inst *di)
+static int get_current_pinvalues(struct srd_decoder_inst *di)
 {
 	int i;
 	uint8_t sample;
 	const uint8_t *sample_pos;
     int bit_offset;
+	PyObject *py_tuple;
 	PyGILState_STATE gstate;
 
 	if (!di) {
@@ -759,6 +809,16 @@ static int get_current_pinvalues(const struct srd_decoder_inst *di)
 	}
 
 	gstate = PyGILState_Ensure();
+
+	/* The tuple serves again, unless the decoder still has it: then it must not change. */
+	if (Py_REFCNT((PyObject *)di->py_pinvalues) != 1) {
+		if (!(py_tuple = PyTuple_New(di->dec_num_channels))) {
+			PyGILState_Release(gstate);
+			return SRD_ERR_PYTHON;
+		}
+		Py_DECREF((PyObject *)di->py_pinvalues);
+		di->py_pinvalues = py_tuple;
+	}
 
 	for (i = 0; i < di->dec_num_channels; i++) {
 		/* A channelmap value of -1 means "unused optional channel". */
@@ -790,18 +850,20 @@ static int get_current_pinvalues(const struct srd_decoder_inst *di)
  *
  * If there are no terms in the condition, 'term_list' will be NULL.
  *
+ * @param di The decoder instance to use. Must not be NULL.
  * @param py_dict A Python dict containing terms. Must not be NULL.
  * @param term_list Pointer to a GSList which will be set to the newly
  *                  created list of terms. Must not be NULL.
  *
  * @return SRD_OK upon success, a negative error code otherwise.
  */
-static int create_term_list(PyObject *py_dict, GSList **term_list, gboolean cur_matched)
+static int create_term_list(struct srd_decoder_inst *di, PyObject *py_dict, GSList **term_list)
 {
 	Py_ssize_t pos = 0;
 	PyObject *py_key, *py_value;
 	struct srd_term *term;
 	uint64_t num_samples_to_skip;
+	long channel;
 	char *term_str;
 	PyGILState_STATE gstate;
 
@@ -818,7 +880,11 @@ static int create_term_list(PyObject *py_dict, GSList **term_list, gboolean cur_
 		/* Check whether the current key is a string or a number. */
 		if (PyLong_Check(py_key)) {
 			/* The key is a number. */
-			/* TODO: Check if the number is a valid channel. */
+			channel = PyLong_AsLong(py_key);
+			if (channel < 0 || channel >= di->dec_num_channels) {
+				PyErr_Format(PyExc_IndexError, "wait(): invalid channel index %R", py_key);
+				goto err;
+			}
 			/* Get the value string. */
 			/* key defined channel id, value defined term type*/
 			if ((py_object_to_str_alloc(py_value, &term_str)) != SRD_OK) {
@@ -830,7 +896,7 @@ static int create_term_list(PyObject *py_dict, GSList **term_list, gboolean cur_
 			if (term != NULL){
                 memset(term, 0, sizeof(struct srd_term));
 				term->type = get_term_type(term_str);
-				term->channel = PyLong_AsLong(py_key);
+				term->channel = channel;
 			}
 			else{
 				srd_err("%s,ERROR:failed to alloc memory.", __func__);
@@ -843,14 +909,18 @@ static int create_term_list(PyObject *py_dict, GSList **term_list, gboolean cur_
 			/* TODO: Check if it's "skip". */
 			if ((py_object_to_uint(py_value, &num_samples_to_skip)) != SRD_OK) {
 				srd_err("Failed to get number of samples to skip.");
+				PyErr_Format(PyExc_ValueError, "wait(): cannot skip %R samples, "
+					"the sample rate may be too low for this signal", py_value);
 				goto err;
 			}
+			if (num_samples_to_skip == 0)
+				di->skip_zero = TRUE;
 			term = g_try_malloc0(sizeof(struct srd_term));
 			if (term != NULL){
                 memset(term, 0, sizeof(struct srd_term));
 				term->type = SRD_TERM_SKIP;
 				term->num_samples_to_skip = num_samples_to_skip;
-				term->num_samples_already_skipped = cur_matched ? (term->num_samples_to_skip != 0) : 0;
+				term->num_samples_already_skipped = di->abs_cur_matched ? (term->num_samples_to_skip != 0) : 0;
 			}
 			else{
 				srd_err("%s,ERROR:failed to alloc memory.", __func__);
@@ -949,6 +1019,7 @@ static int set_new_condition_list(struct srd_decoder_inst *di, PyObject *args)
 
 	/* Free the old condition list. */
 	condition_list_free(di);
+	di->skip_zero = FALSE;
 
 	ret = SRD_OK;
 
@@ -964,7 +1035,7 @@ static int set_new_condition_list(struct srd_decoder_inst *di, PyObject *args)
 		}
 
 		/* Create the list of terms in this condition. */
-        if ((ret = create_term_list(py_dict, &term_list, di->abs_cur_matched)) < 0)
+        if ((ret = create_term_list(di, py_dict, &term_list)) < 0)
 			break;
 
 		/* Add the new condition to the PD instance's condition list. */
@@ -1015,6 +1086,7 @@ static int set_skip_condition(struct srd_decoder_inst *di, uint64_t count)
 	GSList *term_list = NULL;
 
 	condition_list_free(di);
+	di->skip_zero = (count == 0);
 
 	term = g_try_malloc0(sizeof(struct srd_term));
 	if (term != NULL){
@@ -1051,7 +1123,7 @@ static PyObject *Decoder_wait(PyObject *self, PyObject *args)
 	if (!(di = srd_inst_find_by_obj(NULL, self))) {
 		PyErr_SetString(PyExc_Exception, "decoder instance not found");
         PyGILState_Release(gstate);
-		Py_RETURN_NONE;
+		return NULL;
 	}
 
     ret = set_new_condition_list(di, args);
@@ -1119,9 +1191,12 @@ static PyObject *Decoder_wait(PyObject *self, PyObject *args)
             PyObject_SetAttrString(di->py_inst, "matched", py_matched);
             Py_DECREF(py_matched);
 
-            get_current_pinvalues(di);
+            ret = get_current_pinvalues(di);
 
             g_mutex_unlock(&di->data_mutex);
+
+            if (ret != SRD_OK)
+                goto err;
 
             PyGILState_Release(gstate);
 

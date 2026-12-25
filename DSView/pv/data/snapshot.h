@@ -23,6 +23,8 @@
 #ifndef DSVIEW_PV_DATA_SNAPSHOT_H
 #define DSVIEW_PV_DATA_SNAPSHOT_H
 
+#include <libsigrok.h>
+#include <map>
 #include <mutex>
 #include <vector>
 
@@ -78,6 +80,10 @@ public:
     void set_samplerate(double samplerate);
 
     virtual void capture_ended();
+
+    // The volts/div that the samples were taken with. The setting may be changed afterwards.
+    void set_capture_vdiv(const GSList *channels);
+    uint64_t get_capture_vdiv(const sr_channel *probe);
     virtual bool has_data(int index) = 0;
     virtual int get_block_num() = 0;
     virtual uint64_t get_block_size(int block_index) = 0;
@@ -108,6 +114,7 @@ protected:
     bool        _memory_failed;
     bool        _last_ended;
     double      _samplerate;
+    std::map<int, uint64_t> _capture_vdiv; // By channel index.
 };
 
 } // namespace data

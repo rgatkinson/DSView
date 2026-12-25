@@ -39,7 +39,9 @@
 ##  2024/6/4 DreamSourceLab : Fixed the fifteenth bit of data being unable to decode when the total bit count is set to 16.
 
 from common.srdhelper import bitpack
+import ast
 import json
+import os
 import sigrokdecode as srd
 import struct
 
@@ -67,6 +69,11 @@ _max_enum_slots = 32
 
 class ChannelError(Exception):
     pass
+
+def _is_network_path(fn):
+    '''Check for a Windows path that leads to another computer.'''
+    fn = fn.replace('/', '\\')
+    return os.name == 'nt' and fn.startswith(('\\\\', '\\??\\'))
 
 class Pin:
     CLK, BIT_0 = range(2)
@@ -125,7 +132,7 @@ class Decoder(srd.Decoder):
     options = (
         {'id': 'clkedge', 'desc': 'Clock edge', 'default': 'rising',
             'values': ('rising', 'falling', 'either'), 'idn':'dec_numbers_and_state_opt_clkedge'},
-        {'id': 'count', 'desc': 'Total bits count', 'default': 1,
+        {'id': 'count', 'desc': 'Total bits count', 'default': 0,
             'values': tuple(range(0,129,1)), 'idn':'dec_numbers_and_state_opt_count'},
         {'id': 'interp', 'desc': 'Interpretation', 'default': 'unsigned',
             'values': ('unsigned', 'signed', 'fixpoint', 'fixsigned', 'ieee754', 'enum'), 'idn':'dec_numbers_and_state_opt_interp'},
@@ -152,7 +159,7 @@ class Decoder(srd.Decoder):
         self.reset()
 
     def reset(self):
-        pass
+        self.prev_pattern = None
 
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
@@ -241,7 +248,7 @@ class Decoder(srd.Decoder):
                 'ieee_fmt_flt_64': '=d',
             })
             try:
-                fmt = self.interp_state.update['ieee_fmt_flt_16']
+                fmt = self.interp_state['ieee_fmt_flt_16']
                 has_16bit_support = 8 * struct.calcsize(fmt) == 16
             except:
                 has_16bit_support = False
@@ -269,6 +276,15 @@ class Decoder(srd.Decoder):
                 'enum_map': {},
                 'enum_have_map': False,
             })
+            # The file's name can come from a session file that somebody else
+            # wrote. Thus never run the file, and don't open network paths:
+            # Windows would log the user on to the computer in the path.
+            if _is_network_path(self.interp_state['enum_fn']):
+                self.putg(ss, es, Ann.WARN, [
+                    'Mapping file not read: copy it to a local disk',
+                    'Mapping file not read',
+                ])
+                return pattern
             try:
                 fn = self.interp_state['enum_fn']
                 # TODO Optionally try in several locations? Next to the
@@ -285,10 +301,12 @@ class Decoder(srd.Decoder):
                         maptable[v] = k
                 elif fn.endswith('.py'):
                     # Expect a specific identifier at the Python module
-                    # level, and assume that it's a dictionary.
-                    py_table = {}
-                    exec(maptext, py_table)
-                    maptable.update(py_table['enumtext'])
+                    # level, and assume that it's a dictionary. Only take
+                    # its literal value.
+                    for node in ast.parse(maptext).body:
+                        if isinstance(node, ast.Assign) and \
+                                getattr(node.targets[0], 'id', None) == 'enumtext':
+                            maptable = ast.literal_eval(node.value)
                 self.interp_state['enum_map'].update(maptable)
                 self.interp_state['enum_have_map'] = True
             except:
@@ -329,6 +347,11 @@ class Decoder(srd.Decoder):
             self.format_string = '{{:0{}x}}'.format((self.bitcount + 4 - 1) // 4)
         return [self.format_string.format(value)]
 
+    def end(self):
+        # The last value lasts until the end of the capture.
+        if self.prev_pattern is not None:
+            self.handle_pattern(self.ss, self.last_samplenum, self.prev_pattern)
+
     def decode(self):
         #channels
         channels = []
@@ -337,9 +360,7 @@ class Decoder(srd.Decoder):
                 channels.append(ch)
 
         #clk
-        have_clk = Pin.CLK in channels
-        if have_clk:
-            channels.remove(Pin.CLK)
+        have_clk = self.has_channel(Pin.CLK)
         if not channels:
             raise ChannelError("Need at least one bit channel.")
 
@@ -358,7 +379,7 @@ class Decoder(srd.Decoder):
         #bitcount 
         bitcount = self.options['count']
         if not bitcount:
-           bitcount = len(channels)
+           bitcount = channels[-1] - Pin.BIT_0 + 1
         self.bitcount = bitcount
 
         #interpreter
@@ -389,15 +410,15 @@ class Decoder(srd.Decoder):
 
             if bFirst:
                 bFirst = False
-                ss = self.samplenum
-                prev_pattern = self.grab_pattern(pins[Pin.BIT_0:])
+                self.ss = self.samplenum
+                self.prev_pattern = self.grab_pattern(pins[Pin.BIT_0:])
                 cur_cond = wait_cond
                 continue
 
             es = self.samplenum
             pattern = self.grab_pattern(pins[Pin.BIT_0:])
-            if pattern == prev_pattern:
+            if pattern == self.prev_pattern:
                 continue
-            self.handle_pattern(ss, es, prev_pattern)
-            ss = es
-            prev_pattern = pattern
+            self.handle_pattern(self.ss, es, self.prev_pattern)
+            self.ss = es
+            self.prev_pattern = pattern

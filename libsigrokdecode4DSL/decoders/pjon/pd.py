@@ -558,8 +558,12 @@ class Decoder(srd.Decoder):
                 self.frame_bytes.append(b)
                 self.ann_es = es
 
-                # Has the field value become available yet?
+                # Has the field value become available yet? No byte will
+                # come for the payload field of a frame without payload.
                 desc = self.handle_field_get_desc()
+                while desc and desc.get('width', None) == 0:
+                    self.field_desc_idx += 1
+                    desc = self.handle_field_get_desc()
                 if not desc:
                     return
                 width = desc.get('width', None)

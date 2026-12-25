@@ -26,8 +26,10 @@
 #include <math.h>
 
 #include "view.h"
+#include "spectrumtrace.h"
 #include "../dsvdef.h"
 #include "../data/dsosnapshot.h"
+#include "../data/spectrumstack.h"
 #include "../sigsession.h" 
 #include "../log.h"
 #include "../appcontrol.h"
@@ -74,7 +76,17 @@ DsoSignal::DsoSignal(data::DsoSnapshot *data,
     _show = true;
     _vDialActive = false;
     _mValid = false;
+    _max = 0;
+    _min = 0;
     _level_valid = false;
+    _high = 0;
+    _low = 0;
+    _rms = 0;
+    _mean = 0;
+    _rise_time = 0;
+    _fall_time = 0;
+    _high_time = 0;
+    _burst_time = 0;
     _autoV = false;
     _autoH = false;
     _autoV_over = false;
@@ -258,7 +270,7 @@ bool DsoSignal::load_settings()
     } 
     else {
         _bits = DefaultBits; 
-        dsv_warn("%s%d", "Warning: config_get SR_CONF_UNIT_BITS failed, set to %d(default).", DefaultBits);
+        dsv_warn("Warning: config_get SR_CONF_UNIT_BITS failed, set to %d(default).", DefaultBits);
 
         if (session->get_device()->is_hardware())
             return false;
@@ -291,8 +303,19 @@ bool DsoSignal::load_settings()
         return false;
     }
 
+    const double pre_vdiv = _vDial->get_value();
     _vDial->set_value(vdiv);
     _vDial->set_factor(vfactor);
+
+    if (_view) {
+        // These settings also apply to a capture that is on the screen.
+        if (session->is_stopped_status()) {
+            set_stop_scale(_stop_scale * (pre_vdiv/_vDial->get_value()));
+            set_scale(get_view_rect().height());
+        }
+        update_spectrum();
+        _view->vDial_updated();
+    }
 
     // -- coupling
     ret = session->get_device()->get_config_byte(SR_CONF_PROBE_COUPLING, v, _probe, NULL);
@@ -367,6 +390,11 @@ uint64_t DsoSignal::get_vDialValue()
 uint16_t DsoSignal::get_vDialSel()
 {
     return _vDial->get_sel();
+}
+
+uint64_t DsoSignal::get_capture_vdiv()
+{
+    return _data->get_capture_vdiv(_probe);
 }
 
 void DsoSignal::set_acCoupling(uint8_t coupling)
@@ -487,8 +515,20 @@ void DsoSignal::set_factor(uint64_t factor)
             session->get_device()->set_config_uint64(SR_CONF_PROBE_FACTOR,
                                   factor, _probe, NULL);
             _vDial->set_factor(factor);
+            update_spectrum();
             _view->set_update(_viewport, true);
             _view->update();
+        }
+    }
+}
+
+// The spectrum is stored in volts at the probe, so another factor needs a new one.
+void DsoSignal::update_spectrum()
+{
+    for (auto t : session->get_spectrum_traces()) {
+        if (t->enabled() && t->get_index() == get_index()) {
+            t->get_spectrum_stack()->calc_fft();
+            _view->set_update(t->get_viewport(), true);
         }
     }
 }
@@ -515,6 +555,9 @@ QString DsoSignal::get_measure(enum DSO_MEASURE_TYPE type)
     if (_data->empty()){
         return mNone;
     }
+
+    // The trace is not painted while the Lissajous figure is shown.
+    update_measure();
 
     if (_mValid) {
         const int hw_offset = get_hw_offset();
@@ -671,7 +714,7 @@ void DsoSignal::paint_prepare()
             for (uint16_t i = 0; i < TrigHRng; i++) {
                 const int64_t i0 = trig_index - i - 1;
                 const int64_t i1 = trig_index - i;
-                if (i1 < 0)
+                if (i0 < 0)
                     break;
                 const uint8_t t0 = trig_samples[i0];
                 const uint8_t t1 = trig_samples[i1];
@@ -816,54 +859,67 @@ void DsoSignal::paint_mid(QPainter &p, int left, int right, QColor fore, QColor 
                 pixels_offset, samples_per_pixel, enabled_channels);
         }
 
-        sr_status status;
-        
-        if (session->dso_status_is_valid()) {
+        update_measure();
+    }
+}
+
+// Takes the measurements of the latest frame from the device's status.
+void DsoSignal::update_measure()
+{
+    const int index = get_index();
+
+    if (!enabled() || _data->empty() || !_data->has_data(index))
+        return;
+
+    if (session->dso_status_is_valid()) {
+        const sr_status status = session->get_dso_status();
+
+        if (status.measure_valid) {
+            const uint16_t enabled_channels = _data->get_channel_num();
+            const double samplerate = _data->samplerate();
+            const int hw_offset = get_hw_offset();
+
             _mValid = true;
-            status = session->get_dso_status();
+            _min = (index == 0) ? status.ch0_min : status.ch1_min;
+            _max = (index == 0) ? status.ch0_max : status.ch1_max;
 
-            if (status.measure_valid) {
-                _min = (index == 0) ? status.ch0_min : status.ch1_min;
-                _max = (index == 0) ? status.ch0_max : status.ch1_max;
+            _level_valid = (index == 0) ? status.ch0_level_valid : status.ch1_level_valid;
+            _low = (index == 0) ? status.ch0_low_level : status.ch1_low_level;
+            _high = (index == 0) ? status.ch0_high_level : status.ch1_high_level;
 
-                _level_valid = (index == 0) ? status.ch0_level_valid : status.ch1_level_valid;
-                _low = (index == 0) ? status.ch0_low_level : status.ch1_low_level;
-                _high = (index == 0) ? status.ch0_high_level : status.ch1_high_level;
+            const uint32_t count  = (index == 0) ? status.ch0_cyc_cnt : status.ch1_cyc_cnt;
+            const bool plevel = (index == 0) ? status.ch0_plevel : status.ch1_plevel;
+            const bool startXORend = (index == 0) ? (status.ch0_cyc_llen == 0) : (status.ch1_cyc_llen == 0);
+            uint16_t total_channels = g_slist_length(session->get_device()->get_channels());
 
-                const uint32_t count  = (index == 0) ? status.ch0_cyc_cnt : status.ch1_cyc_cnt;
-                const bool plevel = (index == 0) ? status.ch0_plevel : status.ch1_plevel;
-                const bool startXORend = (index == 0) ? (status.ch0_cyc_llen == 0) : (status.ch1_cyc_llen == 0);
-                uint16_t total_channels = g_slist_length(session->get_device()->get_channels());
-
-                if (total_channels == 1 && _data->is_file()){
-                    total_channels++;
-                }
-                
-                const double tfactor = (total_channels / enabled_channels) * SR_GHZ(1) * 1.0 / samplerate;
- 
-                double samples = (index == 0) ? status.ch0_cyc_tlen : status.ch1_cyc_tlen;
-                _period = ((count == 0) ? 0 : samples / count) * tfactor;
-
-                samples = (index == 0) ? status.ch0_cyc_flen : status.ch1_cyc_flen;
-                _rise_time = ((count == 0) ? 0 : samples / ((plevel && startXORend) ? count : count + 1)) * tfactor;
-                samples = (index == 0) ? status.ch0_cyc_rlen : status.ch1_cyc_rlen;
-                _fall_time = ((count == 0) ? 0 : samples / ((!plevel && startXORend) ? count : count + 1)) * tfactor;
-
-                samples = (index == 0) ? (status.ch0_plevel ? status.ch0_cyc_plen - status.ch0_cyc_llen :
-                                                              status.ch0_cyc_tlen - status.ch0_cyc_plen + status.ch0_cyc_llen) :
-                                         (status.ch1_plevel ? status.ch1_cyc_plen - status.ch1_cyc_llen :
-                                                              status.ch1_cyc_tlen - status.ch1_cyc_plen + status.ch1_cyc_llen);
-                _high_time = ((count == 0) ? 0 : samples / count) * tfactor;
-
-                samples = (index == 0) ? status.ch0_cyc_tlen + status.ch0_cyc_llen : status.ch1_cyc_flen + status.ch1_cyc_llen;
-                _burst_time = samples * tfactor;
-
-                _pcount = count + (plevel & !startXORend);
-                _rms = (index == 0) ? status.ch0_acc_square : status.ch1_acc_square;
-                _rms = sqrt(_rms / _data->get_sample_count());
-                _mean = (index == 0) ? status.ch0_acc_mean : status.ch1_acc_mean;
-                _mean = hw_offset - _mean / _data->get_sample_count();
+            if (total_channels == 1 && _data->is_file()){
+                total_channels++;
             }
+            
+            const double tfactor = (total_channels / enabled_channels) * SR_GHZ(1) * 1.0 / samplerate;
+
+            double samples = (index == 0) ? status.ch0_cyc_tlen : status.ch1_cyc_tlen;
+            _period = ((count == 0) ? 0 : samples / count) * tfactor;
+
+            samples = (index == 0) ? status.ch0_cyc_flen : status.ch1_cyc_flen;
+            _rise_time = ((count == 0) ? 0 : samples / ((plevel && startXORend) ? count : count + 1)) * tfactor;
+            samples = (index == 0) ? status.ch0_cyc_rlen : status.ch1_cyc_rlen;
+            _fall_time = ((count == 0) ? 0 : samples / ((!plevel && startXORend) ? count : count + 1)) * tfactor;
+
+            samples = (index == 0) ? (status.ch0_plevel ? status.ch0_cyc_plen - status.ch0_cyc_llen :
+                                                          status.ch0_cyc_tlen - status.ch0_cyc_plen + status.ch0_cyc_llen) :
+                                     (status.ch1_plevel ? status.ch1_cyc_plen - status.ch1_cyc_llen :
+                                                          status.ch1_cyc_tlen - status.ch1_cyc_plen + status.ch1_cyc_llen);
+            _high_time = ((count == 0) ? 0 : samples / count) * tfactor;
+
+            samples = (index == 0) ? status.ch0_cyc_tlen + status.ch0_cyc_llen : status.ch1_cyc_tlen + status.ch1_cyc_llen;
+            _burst_time = samples * tfactor;
+
+            _pcount = count + (plevel & !startXORend);
+            _rms = (index == 0) ? status.ch0_acc_square : status.ch1_acc_square;
+            _rms = sqrt(_rms / _data->get_sample_count());
+            _mean = (index == 0) ? status.ch0_acc_mean : status.ch1_acc_mean;
+            _mean = hw_offset - _mean / _data->get_sample_count();
         }
     }
 }
@@ -991,10 +1047,11 @@ void DsoSignal::paint_trace(QPainter &p,
         double  pixels_per_sample = 1.0/samples_per_pixel;
 
         uint8_t value; 
-        float x = (start / samples_per_pixel - pixels_offset) + left + _view->trig_hoff()*pixels_per_sample;
+        const double start_x = (start / samples_per_pixel - pixels_offset) + left + _view->trig_hoff()*pixels_per_sample;
         float y;
  
         for (int64_t sample = 0; sample < sample_count; sample++) {
+            const double x = start_x + sample * pixels_per_sample;
             value = samples_buffer[sample];
             y = min(max(top, zeroY + (value - hw_offset) * _scale), bottom);
             if (x > right) {
@@ -1005,10 +1062,9 @@ void DsoSignal::paint_trace(QPainter &p,
                 break;
             }
             *point++ = QPointF(x, y);
-            x += pixels_per_sample;
         }
 
-        p.drawPolyline(points, point - points);
+        draw_polyline(p, points, point - points);
 
         delete[] points;
     }
@@ -1198,15 +1254,16 @@ bool DsoSignal::mouse_press(int right, const QPoint pt)
     return false;
 }
 
-bool DsoSignal::mouse_wheel(int right, const QPoint pt, const int shift)
+bool DsoSignal::mouse_wheel(int right, const QPoint pt, const double shift)
 {
     int y = get_y();
     const QRectF vDial_rect = get_rect(DSO_VDIAL, y, right);
 
     if (vDial_rect.contains(pt)) {
-        if (shift > 0.5)
+        const int step = _vDial->wheel_step(shift);
+        if (step > 0)
             go_vDialPre(true);
-        else if (shift < -0.5)
+        else if (step < 0)
             go_vDialNext(true);
         return true;
     } else {
@@ -1283,19 +1340,17 @@ void DsoSignal::paint_hover_measure(QPainter &p, QColor fore, QColor back)
         p.drawText(hover_rect, Qt::AlignCenter | Qt::AlignTop | Qt::TextDontClip, hover_str);
     }
 
+    // The channel can have been switched on after the capture.
+    if (_data->has_data(get_index()) == false)
+        return;
+
     auto &cursor_list = _view->get_cursorList();
     auto i = cursor_list.begin();
 
     while (i != cursor_list.end()) {
         float pt_value;
 
-        int chan_index = (*i)->index();
-        if (_data->has_data(chan_index) == false){
-            i++;
-            continue;
-        }
-
-        const QPointF pt = get_point(chan_index, pt_value);
+        const QPointF pt = get_point((*i)->index(), pt_value);
         if (pt == QPointF(-1, -1)) {
             i++;
             continue;
@@ -1388,9 +1443,13 @@ void DsoSignal::autoV_end()
 {
     _autoV = false;
     _autoV_over = false;
+    if (!_autoH)
+        _end_timer.Stop();
     _view->auto_trig(get_index());
-    _trig_value = (_min+_max)/2;
-    set_trig_vpos(ratio2pos(get_trig_vrate()));
+    if (_mValid) {
+        _trig_value = (_min+_max)/2;
+        set_trig_vpos(ratio2pos(get_trig_vrate()));
+    }
     _view->set_update(_viewport, true);
     _view->update();
 }
@@ -1398,6 +1457,8 @@ void DsoSignal::autoV_end()
 void DsoSignal::autoH_end()
 {
     _autoH = false;
+    if (!_autoV)
+        _end_timer.Stop();
     _view->set_update(_viewport, true);
     _view->update();
 }
@@ -1420,7 +1481,7 @@ void DsoSignal::auto_start()
         _autoV = true;
         _autoH = true;
         _view->auto_trig(get_index()); 
-        _end_timer.TimeOut(AutoTime, std::bind(&DsoSignal::call_auto_end, this)); //start a timeout
+        _end_timer.Start(AutoTime, std::bind(&DsoSignal::call_auto_end, this)); //start a timeout
     }
 }
 
@@ -1506,12 +1567,9 @@ double DsoSignal::get_voltage(uint64_t index)
 
     const double value = *_data->get_samples(index, index, get_index());
     const int hw_offset = get_hw_offset();
-    uint64_t k = _data->get_measure_voltage_factor(this->get_index());
-    float data_scale = _data->get_data_scale(this->get_index());
 
-    return (hw_offset - value) * data_scale * 
-             k *_vDial->get_factor() *
-               DS_CONF_DSO_VDIVS / get_view_rect().height();
+    return (hw_offset - value) / (_ref_max - _ref_min) *
+             get_capture_vdiv() * _vDial->get_factor() * DS_CONF_DSO_VDIVS;
 }
 
 QString DsoSignal::get_voltage(double v, int p, bool scaled)
@@ -1526,13 +1584,13 @@ QString DsoSignal::get_voltage(double v, int p, bool scaled)
 
     assert(_data);
 
-    uint64_t k = _data->get_measure_voltage_factor(this->get_index());
-    float data_scale = _data->get_data_scale(this->get_index());
-
+    // The samples keep the volts/div they were taken with, and the screen shows that of the dial.
     if (scaled)
-        v = v * k * _vDial->get_factor() * DS_CONF_DSO_VDIVS / get_view_rect().height();
+        v = v / get_view_rect().height() * _vDial->get_value();
     else
-        v = v * data_scale * k * _vDial->get_factor() * DS_CONF_DSO_VDIVS / get_view_rect().height();
+        v = v / (_ref_max - _ref_min) * get_capture_vdiv();
+
+    v = v * _vDial->get_factor() * DS_CONF_DSO_VDIVS;
     
     return abs(v) >= 1000 ? QString::number(v/1000.0, 'f', p) + "V" : QString::number(v, 'f', p) + "mV";
 }
@@ -1546,7 +1604,7 @@ QString DsoSignal::get_time(double t)
 }
 
 void DsoSignal::call_auto_end(){
-    session->auto_end();
+    auto_end();
 }
 
 void DsoSignal::set_data(data::DsoSnapshot *data)

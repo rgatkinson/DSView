@@ -270,6 +270,7 @@ SR_API const struct sr_output* sr_output_new(const struct sr_output_module *omod
 
 	op->module = omod;
 	op->sdi = sdi;
+	op->device_channel_num = g_slist_length(sdi->channels);
 
 	new_opts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
 			(GDestroyNotify)g_variant_unref);
@@ -350,6 +351,80 @@ SR_API int sr_output_free(const struct sr_output *o)
 	g_free((gpointer)o);
 
 	return ret;
+}
+
+/**
+ * Create the device instance to pass to an output module: a copy of the real
+ * one that lists only the channels in the data.
+ *
+ * The modules take what they need to know about the data from the channels of
+ * the device. Those of the real device can be switched on and off and set
+ * differently after the capture.
+ *
+ * @param sdi The device that the data are from.
+ *
+ * @return The copy, without any channels, or NULL if there is no memory. Free
+ *         it with sr_output_dev_free().
+ */
+SR_API struct sr_dev_inst *sr_output_dev_new(const struct sr_dev_inst *sdi)
+{
+	struct sr_dev_inst *dev;
+
+	dev = g_try_malloc0(sizeof(struct sr_dev_inst));
+	if (dev == NULL){
+		sr_err("%s,ERROR:failed to alloc memory.", __func__);
+		return NULL;
+	}
+
+	*dev = *sdi;
+	dev->channels = NULL;
+
+	return dev;
+}
+
+/**
+ * Add a channel to a device instance from sr_output_dev_new(). They have to be
+ * added in the order in which the data hold their samples.
+ *
+ * @param dev The device instance.
+ * @param ch The channel of the real device.
+ *
+ * @return The copy of the channel, which is enabled, or NULL if there is no
+ *         memory. The caller can change its settings to those of the data.
+ */
+SR_API struct sr_channel *sr_output_dev_channel_add(struct sr_dev_inst *dev,
+		const struct sr_channel *ch)
+{
+	struct sr_channel *copy;
+
+	copy = g_try_malloc0(sizeof(struct sr_channel));
+	if (copy == NULL){
+		sr_err("%s,ERROR:failed to alloc memory.", __func__);
+		return NULL;
+	}
+
+	*copy = *ch;
+	copy->enabled = TRUE;
+	copy->name = g_strdup(ch->name);
+	copy->map_unit = g_strdup(ch->map_unit);
+	copy->trigger = NULL;
+	copy->vga_ptr = NULL;
+	dev->channels = g_slist_append(dev->channels, copy);
+
+	return copy;
+}
+
+/**
+ * Free a device instance from sr_output_dev_new() and its channels.
+ */
+SR_API void sr_output_dev_free(struct sr_dev_inst *dev)
+{
+	if (dev == NULL)
+		return;
+
+	/* The rest belongs to the real device. */
+	sr_dev_probes_free(dev);
+	g_free(dev);
 }
 
 /** @} */

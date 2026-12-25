@@ -95,9 +95,9 @@ regs = {
         ( 3,  2, 'Output Power', output_power),
         ( 5,  1, 'Output Enable', disabled_enabled),
         ( 6,  2, 'AUX Output Power', output_power),
-        ( 8,  1, 'AUX Output Select',
+        ( 8,  1, 'AUX Output Enable', disabled_enabled),
+        ( 9,  1, 'AUX Output Select',
             lambda v: ('Divided Output', 'Fundamental',)[v]),
-        ( 9,  1, 'AUX Output Enable', disabled_enabled),
         (10,  1, 'MTLD', disabled_enabled),
         (11,  1, 'VCO Power-Down',
             lambda v: 'VCO Powered {ud}'.format(ud = 'Down' if v else 'Up')),
@@ -114,6 +114,9 @@ regs = {
 }
 
 ( ANN_REG, ANN_WARN, ) = range(2)
+
+class ChannelError(Exception):
+    pass
 
 class Decoder(srd.Decoder):
     api_version = 3
@@ -224,6 +227,8 @@ class Decoder(srd.Decoder):
 
         if ptype == 'BITS':
             _, mosi_bits, miso_bits = data
+            if mosi_bits is None:
+                raise ChannelError('MOSI pin required.')
             # Accumulate bits in MSB order as they are seen in SPI frames.
             msb_bits = mosi_bits.copy()
             msb_bits.reverse()

@@ -99,6 +99,14 @@ class Decoder(srd.Decoder):
     def putb(self, data):
         self.put(self.ss_block, self.es_block, self.out_ann, data)
 
+    def put_message(self, msg):
+        # The first 18 annotation classes are the message IDs.
+        if msg < 18:
+            self.putb([msg, ['%s, %s' % (self.type,
+                msg_ids.get(msg, 'Invalid'))]])
+        else:
+            self.putb([19, ['%s, Unknown (0x%02x)' % (self.type, msg)]])
+
     def decode(self, ss, es, data):
         cmd, databyte = data
 
@@ -107,6 +115,11 @@ class Decoder(srd.Decoder):
         if cmd == 'BITS':
             self.bits = databyte
             return
+
+        # A repeated start ends a message like a stop, and begins the next transfer.
+        if self.state == 'BUFFER DATA' and cmd == 'START REPEAT':
+            self.decode(ss, ss, ('STOP', None))
+            cmd = 'START'
 
         self.ss, self.es = ss, es
 
@@ -118,6 +131,7 @@ class Decoder(srd.Decoder):
                 self.ss_block = ss
             elif cmd != 'START REPEAT':
                 return
+            self.stack = []
             self.state = 'GET SLAVE ADDR'
         elif self.state == 'GET SLAVE ADDR':
             if cmd == 'ADDRESS READ':
@@ -149,8 +163,11 @@ class Decoder(srd.Decoder):
                 if not self.stack:
                     self.putb([18, ['%s' % (self.type)]])
                     return
-                if self.type == 'RxStatus':
-                    rxstatus = (self.stack.pop() << 8) | self.stack.pop()
+                if self.type in ('RxStatus', '1.4 Bstatus') and len(self.stack) < 2:
+                    # Only the first one of the two bytes was read.
+                    self.putb([18, ['%s, 0x%02x' % (self.type, self.stack.pop())]])
+                elif self.type == 'RxStatus':
+                    rxstatus = (self.stack[1] << 8) | self.stack[0]
                     reauth_req = (rxstatus & 0x800) != 0
                     ready = (rxstatus & 0x400) != 0
                     length = rxstatus & 0x3ff
@@ -158,7 +175,7 @@ class Decoder(srd.Decoder):
                         (self.type, reauth_req, ready, length)
                     self.putb([18, [text]])
                 elif self.type == '1.4 Bstatus':
-                    bstatus = (self.stack.pop() << 8) | self.stack.pop()
+                    bstatus = (self.stack[1] << 8) | self.stack[0]
                     device_count = bstatus & 0x7f
                     max_devs_exceeded = (bstatus & 0x80) != 0
                     depth = ((bstatus & 0x700) >> 8)
@@ -168,13 +185,9 @@ class Decoder(srd.Decoder):
                         (self.type, device_count, depth, hdmi_mode)
                     self.putb([18, [text]])
                 elif self.type == 'Read_Message':
-                    msg = self.stack.pop(0)
-                    self.putb([msg, ['%s, %s' % (self.type,
-                        msg_ids.get(msg, 'Invalid'))]])
+                    self.put_message(self.stack.pop(0))
                 elif self.type == 'Write_Message':
-                    msg = self.stack.pop(0)
-                    self.putb([msg, ['%s, %s' % (self.type,
-                        msg_ids.get(msg, 'Invalid'))]])
+                    self.put_message(self.stack.pop(0))
                 elif self.type == 'HDCP2Version':
                     version = self.stack.pop(0)
                     if (version & 0x4):

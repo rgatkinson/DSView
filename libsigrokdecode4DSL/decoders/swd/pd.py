@@ -58,8 +58,21 @@ FALLING = 0
 ADDR_DP_SELECT = 0x8
 ADDR_DP_CTRLSTAT = 0x4
 
-BIT_SELECT_CTRLSEL = 1
+BIT_SELECT_CTRLSEL = 0xF
 BIT_CTRLSTAT_ORUNDETECT = 1
+
+# DP registers at address 0x4, by 'ctrlsel'.
+# Tables 2-4 & 2-5 in ADIv5.2 spec ARM document IHI 0031C
+DP_BANKS = {
+    0: 'CTRL/STAT',
+    1: 'DLCR',
+    2: 'TARGETID',
+    3: 'DLPIDR',
+    4: 'EVENTSTAT',
+}
+
+# The longest sequence that is looked for in the REQ state (JTAG->SWD) has 16 bits.
+MAX_REQ_BITS = 16
 
 ANNOTATIONS = ['reset', 'enable', 'read', 'write', 'ack', 'data', 'parity']
 
@@ -110,7 +123,7 @@ class Decoder(srd.Decoder):
         self.data = None
         self.addr = None
         self.rw = None # Are we inside an SWD read or a write?
-        self.ctrlsel = 0 # 'ctrlsel' is bit 0 in the SELECT register.
+        self.ctrlsel = 0 # 'ctrlsel' is bits 0-3 in the SELECT register (DPBANKSEL).
         self.orundetect = 0 # 'orundetect' is bit 0 in the CTRLSTAT register.
 
     def start(self):
@@ -204,7 +217,9 @@ class Decoder(srd.Decoder):
             #self.put_python_data()
             self.state = 'REQ'
             self.sample_edge = RISING
-            self.turnaround = 1 if self.rw == 'R' else 0
+            # What the target sends is read at falling edges, so the rising edge
+            # of the last bit is still to come, and then the turnaround.
+            self.turnaround = 2 if self.rw == 'R' else 0
 
     def reset_state(self):
         '''Line reset (or equivalent), wait for a new pending SWD request.'''
@@ -220,16 +235,31 @@ class Decoder(srd.Decoder):
         self.ack = None
         self.state = 'REQ'
 
+    def drop_old_bits(self):
+        '''
+        Shorten the list of bits, as the UNKNOWN and REQ states can last for as
+        long as the capture. If it ends with a longer row of high bits, the
+        first one of them is kept too: it is the start of a line reset.
+        '''
+        high = len(self.bits) - len(self.bits.rstrip('1'))
+        first = [self.samplenums[-high]] if high > MAX_REQ_BITS else []
+        self.bits = '1' * len(first) + self.bits[-MAX_REQ_BITS:]
+        self.samplenums = first + self.samplenums[-MAX_REQ_BITS:]
+
     def handle_unknown_edge(self):
         '''
         Clock edge in the UNKNOWN state.
         In the unknown state, clock edges get ignored until we see a line
         reset (which is detected in the decode method, not here.)
         '''
-        pass
+        if len(self.bits) > 2 * MAX_REQ_BITS:
+            self.drop_old_bits()
 
     def handle_req_edge(self):
         '''Clock edge in the REQ state (waiting for SWD r/w request).'''
+        if len(self.bits) > 2 * MAX_REQ_BITS:
+            self.drop_old_bits()
+
         # Check for a JTAG->SWD enable sequence.
         m = re.search(RE_SWDSWITCH, self.bits)
         if m is not None:
@@ -241,11 +271,11 @@ class Decoder(srd.Decoder):
         m = re.search(RE_SWDREQ, self.bits)
         if m is not None:
             calc_parity = sum([int(x) for x in m.group('rw') + m.group('apdp') + m.group('addr')]) % 2
-            parity = '' if str(calc_parity) == m.group('parity') else 'E'
+            parity = '' if str(calc_parity) == m.group('parity') else ', parity error'
             self.rw = 'R' if m.group('rw') == '1' else 'W'
             self.apdp = 'AP' if m.group('apdp') == '1' else 'DP'
             self.addr = int(m.group('addr')[::-1], 2) << 2
-            self.putx('read' if self.rw == 'R' else 'write', 8, self.get_address_description())
+            self.putx('read' if self.rw == 'R' else 'write', 8, self.get_address_description() + parity)
             self.next_state()
             return
 
@@ -264,7 +294,7 @@ class Decoder(srd.Decoder):
                 self.next_state()
             else:
                 self.reset_state()
-            self.turnaround = 1
+                self.turnaround = 2
         elif self.bits == '010':
             self.putx('ack', 3, 'WAIT')
             self.ack = 'WAIT'
@@ -272,7 +302,7 @@ class Decoder(srd.Decoder):
                 self.next_state()
             else:
                 self.reset_state()
-            self.turnaround = 1
+                self.turnaround = 2
         elif self.bits == '111':
             self.putx('ack', 3, 'NOREPLY')
             self.ack = 'NOREPLY'
@@ -327,7 +357,7 @@ class Decoder(srd.Decoder):
                 # Tables 2-4 & 2-5 in ADIv5.2 spec ARM document IHI 0031C
                 return {
                     0: 'IDCODE',
-                    0x4: 'R CTRL/STAT' if self.ctrlsel == 0 else 'R DLCR',
+                    0x4: 'R ' + DP_BANKS.get(self.ctrlsel, 'RESERVED'),
                     0x8: 'RESEND',
                     0xC: 'RDBUFF'
                 }[self.addr]
@@ -335,9 +365,9 @@ class Decoder(srd.Decoder):
                 # Tables 2-4 & 2-5 in ADIv5.2 spec ARM document IHI 0031C
                 return {
                     0: 'W ABORT',
-                    0x4: 'W CTRL/STAT' if self.ctrlsel == 0 else 'W DLCR',
+                    0x4: 'W ' + DP_BANKS.get(self.ctrlsel, 'RESERVED'),
                     0x8: 'W SELECT',
-                    0xC: 'W RESERVED'
+                    0xC: 'W TARGETSEL'
                 }[self.addr]
         elif self.apdp == 'AP':
             if self.rw == 'R':

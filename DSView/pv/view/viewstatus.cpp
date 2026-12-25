@@ -196,7 +196,7 @@ void ViewStatus::set_trig_time(QDateTime time)
 
 void ViewStatus::set_rle_depth(uint64_t depth)
 {
-    _rle_depth = QString::number(depth) + L_S(STR_PAGE_DLG, S_ID(IDS_DLG_SAMPLES_CAPTURED), "Samples Captured!");
+    _rle_depth = QString::number(depth) + L_S(STR_PAGE_DLG, S_ID(IDS_DLG_SAMPLES_CAPTURED), " Samples Captured!");
 }
 
 void ViewStatus::set_capture_status(bool triggered, int progess)
@@ -293,8 +293,12 @@ void ViewStatus::load_session(QJsonArray measure_array, int version)
             sig_index = trace->get_index();
         }
 
-        enum DSO_MEASURE_TYPE ms_type = DSO_MEASURE_TYPE(m_obj["type"].toInt());
-        set_measure(index, false, sig_index, ms_type);
+        // The type is an index into DsoMeasure's lists of names and icons.
+        const int ms_type = m_obj["type"].toInt();
+        if (ms_type < DSO_MS_BEGIN || ms_type >= DSO_MS_END)
+            continue;
+
+        set_measure(index, false, sig_index, DSO_MEASURE_TYPE(ms_type));
     }
 }
 

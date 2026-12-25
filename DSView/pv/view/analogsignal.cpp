@@ -61,7 +61,7 @@ AnalogSignal::AnalogSignal(data::AnalogSnapshot *data, sr_channel *probe) :
     bool ret  = session->get_device()->get_config_byte(SR_CONF_UNIT_BITS, _bits);
     if (!ret) { 
         _bits = DefaultBits;
-        dsv_warn("%s%d", "Warning: config_get SR_CONF_UNIT_BITS failed, set to %d(default).", DefaultBits);
+        dsv_warn("Warning: config_get SR_CONF_UNIT_BITS failed, set to %d(default).", DefaultBits);
     }
 
     ret = session->get_device()->get_config_uint32(SR_CONF_REF_MIN, ui32);
@@ -278,6 +278,11 @@ uint64_t AnalogSignal::get_factor()
     }
 }
 
+void AnalogSignal::get_capture_map(double &map_min, double &map_max)
+{
+    _data->get_value_map(_probe, map_min, map_max);
+}
+
 int AnalogSignal::ratio2value(double ratio)
 {
     return ratio * (_ref_max - _ref_min) + _ref_min;
@@ -352,7 +357,9 @@ void AnalogSignal::paint_back(QPainter &p, int left, int right, QColor fore, QCo
     const int DIVS = DS_CONF_DSO_VDIVS;
     const int minDIVS = 5;
     const double STEPS = height / (DIVS * minDIVS);
-    const double mapSteps = (get_mapMax() - get_mapMin()) / DIVS;
+    double mapMin, mapMax;
+    get_capture_map(mapMin, mapMax);
+    const double mapSteps = (mapMax - mapMin) / DIVS;
     const QString mapUnit = get_mapUnit();
 
     QPen solidPen(fore);
@@ -362,7 +369,7 @@ void AnalogSignal::paint_back(QPainter &p, int left, int right, QColor fore, QCo
 
     // paint rule
     double y = get_y() - height * 0.5;
-    double mapValue = get_mapMax() + (get_zero_ratio() - 0.5) * (get_mapMax() - get_mapMin());
+    double mapValue = mapMax + (get_zero_ratio() - 0.5) * (mapMax - mapMin);
     for (i = 0; i < DIVS; i++) {
         p.drawLine(left, y, left+10, y);
         if (i == 0 || i == DIVS/2)
@@ -424,6 +431,9 @@ void AnalogSignal::paint_mid(QPainter &p, int left, int right, QColor fore, QCol
     const double pixels_offset = offset;
     const double samplerate = _data->samplerate();
     const int64_t cur_sample_count = _data->get_sample_count();
+    if (cur_sample_count == 0)
+        return;
+
     const double samples_per_pixel = samplerate * scale;
     const uint64_t ring_start = _data->get_ring_start();
 
@@ -433,7 +443,8 @@ void AnalogSignal::paint_mid(QPainter &p, int left, int right, QColor fore, QCol
     start_index = (uint64_t)(ring_start + floor(index_offset)) % cur_sample_count;
     start_pixel = (floor(index_offset) - index_offset) / samples_per_pixel ;
 
-    int64_t show_length = min(floor(cur_sample_count - floor(index_offset)), ceil(width*samples_per_pixel + 1));
+    // The first sample can lie up to a sample's width left of the view.
+    int64_t show_length = min(floor(cur_sample_count - floor(index_offset)), ceil(width*samples_per_pixel) + 2);
     if (show_length <= 0)
         return;
 
@@ -494,10 +505,10 @@ void AnalogSignal::paint_trace(QPainter &p,
         uint64_t yindex = start_index;
 
         const int hw_offset = get_hw_offset();
-        float x = start_pixel;
-        double  pixels_per_sample = 1.0/samples_per_pixel;
+        const double pixels_per_sample = 1.0/samples_per_pixel;
 
         for (int64_t sample = 0; sample < sample_count; sample++) {
+            const double x = start_pixel + sample * pixels_per_sample;
             uint64_t index = (yindex * channel_num + order) * unit_bytes;
             float yvalue = samples[index];
 
@@ -514,10 +525,9 @@ void AnalogSignal::paint_trace(QPainter &p,
 
             yindex++;
             yindex %= pshot->get_sample_count();
-            x += pixels_per_sample;
         }
 
-        p.drawPolyline(points, point - points);
+        draw_polyline(p, points, point - points);
         delete[] points;
     }
 }
@@ -665,13 +675,16 @@ void AnalogSignal::paint_hover_measure(QPainter &p, QColor fore, QColor back)
 
 QString AnalogSignal::get_voltage(double v, int p, bool scaled)
 {
-    const double mapRange = (get_mapMax() - get_mapMin()) * 1000;
+    double mapMin, mapMax;
+    get_capture_map(mapMin, mapMax);
+    const double mapRange = (mapMax - mapMin) * 1000;
+    const double mapMiddle = (mapMax + mapMin) / 2 * 1000;
     const QString mapUnit = get_mapUnit();
 
     if (scaled)
         v = v / (double)get_totalHeight() * mapRange;
     else
-        v = v * _scale / (double)get_totalHeight() * mapRange;    
+        v = v * _scale / (double)get_totalHeight() * mapRange + mapMiddle;
   
     return abs(v) >= 1000 ? QString::number(v/1000.0, 'f', p) + mapUnit : QString::number(v, 'f', p) + "m" + mapUnit;
 }

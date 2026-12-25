@@ -275,6 +275,13 @@ START_TEST(test_sizestring)
 	test_parse_error("2.5 MHz?");
 	test_parse_error("fast");
 
+	/* Negative, or too big for 64 bits: the number, the product, or the sum. */
+	test_parse_error("-5 Hz");
+	test_parse_error("-1");
+	test_parse_error("18446744073709551616");
+	test_parse_error("99999999999 GHz");
+	test_parse_error("18446744073.709551616 GHz");
+
 	/* Numbers of every length: 1, 4, 13, 40, 121, 364, 1093 and so on, and the biggest. */
 	for (x = 1; x < 18446744073709551615ULL / 3; x = 3 * x + 1) {
 		s = sr_samplerate_string(x);

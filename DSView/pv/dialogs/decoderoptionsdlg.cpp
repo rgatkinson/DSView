@@ -59,9 +59,14 @@ DecoderOptionsDlg::DecoderOptionsDlg(QWidget *parent)
 {
     _cursor1 = 0;
     _cursor2 = 0;
+    _decode_start = 0;
+    _decode_end = 0;
     _contentHeight = 0;
     _is_reload_form = false;
     _content_width = 0;
+
+    // The change of the device has deleted the trace and its decoders.
+    connect(AppControl::Instance()->GetSession()->device_event_object(), SIGNAL(device_updated()), this, SLOT(reject()));
 }
 
 DecoderOptionsDlg::~DecoderOptionsDlg()
@@ -77,9 +82,14 @@ void DecoderOptionsDlg::load_options(view::DecodeTrace *trace)
     assert(trace);
     _trace = trace;
 
-    const char *dec_id = trace->decoder()->get_root_decoder_id();
+    bool is_new = false;
 
-    if (LangResource::Instance()->is_new_decoder(dec_id))
+    for(auto dec : trace->decoder()->stack()){
+        if (LangResource::Instance()->is_new_decoder(dec->decoder()->id))
+            is_new = true;
+    }
+
+    if (is_new)
         LangResource::Instance()->reload_dynamic();
 
     load_options_view();
@@ -378,9 +388,8 @@ void DecoderOptionsDlg::update_decode_range()
         decode_end = tmp;
     }
   
-    for(auto dec : _trace->decoder()->stack()) {
-        dec->set_decode_region(decode_start, decode_end);
-    }
+    _decode_start = decode_start;
+    _decode_end = decode_end;
 }
  
 
@@ -433,7 +442,7 @@ void DecoderOptionsDlg::create_decoder_form(
 			.arg(QString::fromUtf8(pdch->name))
 			.arg(QString::fromUtf8(desc_str)), combo);
 
-        const ProbeSelector s = {combo, dec, pdch};
+        const ProbeSelector s = {combo, dec, pdch, true};
     	_probe_selectors.push_back(s);
 	} 
 
@@ -461,7 +470,7 @@ void DecoderOptionsDlg::create_decoder_form(
 			.arg(QString::fromUtf8(pdch->name))
 			.arg(QString::fromUtf8(desc_str)), combo);
 
-        const ProbeSelector s = {combo, dec, pdch};
+        const ProbeSelector s = {combo, dec, pdch, false};
         _probe_selectors.push_back(s);
 	}
 
@@ -484,24 +493,27 @@ void DecoderOptionsDlg::create_decoder_form(
 
 void DecoderOptionsDlg::commit_probes()
 { 
+    std::list<int> index_list;
+
     for(auto dec : _trace->decoder()->stack()){
-		commit_decoder_probes(dec);
+		commit_decoder_probes(dec, index_list);
     }
+
+    if (index_list.size())
+        _trace->set_index_list(index_list);
 }
 
-void DecoderOptionsDlg::commit_decoder_probes(data::decode::Decoder *dec)
+void DecoderOptionsDlg::commit_decoder_probes(data::decode::Decoder *dec, std::list<int> &index_list)
 {
 	assert(dec); 
 
     std::map<const srd_channel*, int> probe_map;
     const auto &sigs = AppControl::Instance()->GetSession()->get_signals();
 
-    std::list<int> index_list;
-
 	for(auto &p : _probe_selectors)
 	{
 		if(p._decoder != dec)
-			break;
+			continue;
 
         const int selection = p._combo->itemData(p._combo->currentIndex()).value<int>();
 
@@ -515,9 +527,6 @@ void DecoderOptionsDlg::commit_decoder_probes(data::decode::Decoder *dec)
 	}
 
 	dec->set_probes(probe_map);
-
-    if (index_list.size())
-        _trace->set_index_list(index_list);
 }
  
 void DecoderOptionsDlg::on_accept()
@@ -526,6 +535,15 @@ void DecoderOptionsDlg::on_accept()
         MsgBox::Show(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_ERROR), "error"), 
         L_S(STR_PAGE_MSG, S_ID(IDS_MSG_DECODE_INVAILD_CURSOR), "Invalid cursor index for sample range!"));
         return;
+    }
+
+    for(auto &p : _probe_selectors){
+        if (p._required && p._combo->currentIndex() <= 0){ // The first item is "-".
+            QString errMsg = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_DECODERSTACK_DECODE_WORK_ERROR),
+                        "One or more required channels have not been specified");
+            MsgBox::Show(errMsg);
+            return;
+        }
     }
 
     this->accept();
@@ -542,8 +560,17 @@ void DecoderOptionsDlg::on_trans_pramas()
     this->reject();
 }
 
+// Changes the decoders. Nothing before does, so that Cancel leaves them as they are.
 void DecoderOptionsDlg::apply_setting()
 {
+    for(auto p : _bindings){
+        p->apply_changes();
+    }
+
+    for(auto dec : _trace->decoder()->stack()) {
+        dec->set_decode_region(_decode_start, _decode_end);
+    }
+
     commit_probes();
 }
 

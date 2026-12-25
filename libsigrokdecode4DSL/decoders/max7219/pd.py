@@ -45,6 +45,9 @@ registers = {
 
 ann_reg, ann_digit, ann_warning = range(3)
 
+class ChannelError(Exception):
+    pass
+
 class Decoder(srd.Decoder):
     api_version = 3
     id = 'max7219'
@@ -94,9 +97,11 @@ class Decoder(srd.Decoder):
         if ptype == 'DATA':
             if not self.cs_asserted:
                 return
+            if mosi is None:
+                raise ChannelError('MOSI pin required.')
 
             if self.pos == 0:
-                self.addr = mosi
+                self.addr = mosi & 0x0f # The upper four bits are "don't care".
                 self.addr_start = ss
             elif self.pos == 1:
                 if self.addr >= 1 and self.addr <= 8:

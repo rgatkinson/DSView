@@ -45,6 +45,7 @@ class QWidget;
 class QDockWidget;
 class AppControl;
 class DeviceAgent;
+struct sr_channel;
 
 using std::chrono::high_resolution_clock;
 using std::chrono::milliseconds;
@@ -144,6 +145,8 @@ private:
     void check_usb_device_speed();
     void reset_all_view();
     bool confirm_to_store_data();
+    bool delay_device_event(int msg);
+    void show_file_error(QString error, QString file);
     void update_toolbar_view_status();
     void calc_min_height();    
     void update_title_bar_text();
@@ -151,12 +154,13 @@ private:
     //json operation
 private:
     QString gen_config_file_path(bool isNewFormat);
-    bool load_config_from_file(QString file);
+    bool load_config_from_file(QString file, bool bShowError);
     bool load_config_from_json(QJsonDocument &doc, bool &haveDecoder);
     void load_device_config();
     bool gen_config_json(QJsonObject &sessionVar);
     void save_config();
     bool save_config_to_file(QString file);
+    void load_probe_scale(sr_channel *probe, const QJsonObject &obj);
     void load_channel_view_indexs(QJsonDocument &doc); 
     QJsonDocument get_config_json_from_data_file(QString file, bool &bSucesss);
     QJsonArray get_decoder_json_from_data_file(QString file, bool &bSucesss);

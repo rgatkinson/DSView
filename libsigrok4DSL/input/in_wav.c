@@ -33,6 +33,11 @@
 
 #define CHUNK_SIZE 4096
 
+/* Windows would take the file for a text otherwise. */
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+
 struct context {
 	uint64_t samplerate;
 	int samplesize;
@@ -54,7 +59,7 @@ static int get_wav_header(const char *filename, char *buf)
 		/* Minimum size of header + 1 8-bit mono PCM sample. */
 		return SR_ERR;
 
-	if ((fd = open(filename, O_RDONLY)) == -1)
+	if ((fd = open(filename, O_RDONLY | O_BINARY)) == -1)
 		return SR_ERR;
 
 	l = read(fd, buf, 40);
@@ -114,7 +119,8 @@ static int init(struct sr_input *in, const char *filename)
 		return SR_ERR;
 	}
 
-	if ((ctx->num_channels = GUINT16_FROM_LE(*(uint16_t *)(buf + 22))) > 20) {
+	ctx->num_channels = GUINT16_FROM_LE(*(uint16_t *)(buf + 22));
+	if (ctx->num_channels < 1 || ctx->num_channels > 20) {
 		sr_err("%d channels seems crazy.", ctx->num_channels);
 		return SR_ERR;
 	}
@@ -138,7 +144,7 @@ static int loadfile(struct sr_input *in, const char *filename)
 	struct context *ctx;
 	float fdata[CHUNK_SIZE];
 	uint64_t sample;
-	int num_samples, chunk_samples, s, c, fd, l;
+	int frame_size, chunk_samples, s, c, fd, l;
 	char buf[CHUNK_SIZE];
 
 	ctx = in->sdi->priv;
@@ -155,31 +161,30 @@ static int loadfile(struct sr_input *in, const char *filename)
 	ds_data_forward(in->sdi, &packet);
 	sr_config_free(src);
 
-	if ((fd = open(filename, O_RDONLY)) == -1)
+	if ((fd = open(filename, O_RDONLY | O_BINARY)) == -1)
 		return SR_ERR;
 
-	lseek(fd, 40, SEEK_SET);
-	l = read(fd, buf, 4);
-	num_samples = GUINT32_FROM_LE((uint32_t)*(buf));
-	num_samples /= ctx->samplesize / ctx->num_channels;
+	/* The samples come after the header, one of each channel at a time. */
+	lseek(fd, 44, SEEK_SET);
+	frame_size = ctx->samplesize * ctx->num_channels;
 	while (TRUE) {
-		if ((l = read(fd, buf, CHUNK_SIZE)) < 1)
+		if ((l = read(fd, buf, CHUNK_SIZE / frame_size * frame_size)) < 1)
 			break;
-		chunk_samples = l / ctx->samplesize / ctx->num_channels;
+		chunk_samples = l / frame_size;
 		for (s = 0; s < chunk_samples; s++) {
 			for (c = 0; c < ctx->num_channels; c++) {
 				sample = 0;
-				memcpy(&sample, buf + s * ctx->samplesize + c, ctx->samplesize);
+				memcpy(&sample, buf + s * frame_size + c * ctx->samplesize, ctx->samplesize);
 				switch (ctx->samplesize) {
 				case 1:
 					/* 8-bit PCM samples are unsigned. */
-					fdata[s + c] = (uint8_t)sample / 255.0;
+					fdata[s * ctx->num_channels + c] = (uint8_t)sample / 255.0;
 					break;
 				case 2:
-					fdata[s + c] = GINT16_FROM_LE(sample) / 32767.0;
+					fdata[s * ctx->num_channels + c] = GINT16_FROM_LE(sample) / 32767.0;
 					break;
 				case 4:
-					fdata[s + c] = GINT32_FROM_LE(sample) / 65535.0;
+					fdata[s * ctx->num_channels + c] = GINT32_FROM_LE(sample) / 65535.0;
 					break;
 				}
 			}

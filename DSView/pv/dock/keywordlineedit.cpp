@@ -23,13 +23,38 @@
 #include <QHBoxLayout>
 #include <QTimer>
 #include <QSpinBox>
+#include <QIntValidator>
+#include <limits.h>
 #include "../config/appconfig.h"
 #include "../ui/langresource.h"
 #include "../log.h"
 #include "../dsvdef.h"
 
 namespace{
-    QTimer *move_timer = NULL;
+    // Accepts digits and a sign. When the editing ends with an empty text, or with nothing but
+    // a sign, the number in use comes back.
+    class NumberValidator : public QIntValidator
+    {
+    public:
+        explicit NumberValidator(KeyLineEdit *edit)
+            :QIntValidator(edit)
+        {
+            _edit = edit;
+
+            // The separators between thousands would make the text unreadable for toInt().
+            QLocale lc(QLocale::C);
+            lc.setNumberOptions(QLocale::OmitGroupSeparator | QLocale::RejectGroupSeparator);
+            setLocale(lc);
+        }
+
+        void fixup(QString &input) const override
+        {
+            input = QString::number(_edit->value());
+        }
+
+    private:
+        KeyLineEdit *_edit;
+    };
 }
 
 KeywordLineEdit::KeywordLineEdit(QWidget *parent, IKeywordActive *active)
@@ -54,7 +79,7 @@ void KeywordLineEdit::ResetText()
         return;         
     }
 
-    this->setText(L_S(STR_PAGE_DLG, S_ID(IDS_DLG_KEY_DECODER_SEARCH), "Decoder s_ann_search_editearch..."));
+    this->setText(L_S(STR_PAGE_DLG, S_ID(IDS_DLG_KEY_DECODER_SEARCH), "Decoder search..."));
 }
 
 void KeywordLineEdit::SetInputText(QString text)
@@ -76,39 +101,69 @@ KeyLineEdit::KeyLineEdit(const QString &text, QWidget *parent)
     _max = 0;
     _is_number_mode = false;
     _is_spin_mode = false;
+    _last_value = 0;
+    _number_validator = NULL;
+
+    connect(this, SIGNAL(textEdited(const QString&)), this, SLOT(onTextEdited(const QString&)));
+    connect(this, SIGNAL(editingFinished()), this, SLOT(endInput()));
 }
 
-void KeyLineEdit::keyPressEvent(QKeyEvent *event)
-{  
-    int key = event->key();
-    QString old_text = this->text();
+// Every change by the user comes here, also one by Backspace, paste or undo, and is in use at
+// once. Only an empty text, and a number below the range, wait for endInput(): replacing the
+// first digit of 10, for example, begins with a 0.
+void KeyLineEdit::onTextEdited(const QString &text)
+{
+    bool ok = false;
+    qlonglong v = text.toLongLong(&ok);
 
-    QLineEdit::keyPressEvent(event);
-
-    if (_is_number_mode && key >= '0' && key <= '9')
-    { 
-        QString new_text = text();
-
-        if (new_text != ""){
-            int v = new_text.toInt();
-
-            if (_min != 0 || _max != 0){
-                if (v < _min ){
-                    v = _min;
-                }
-                else if (v > _max){
-                    v = _max;
-                }
-            }
-
-            new_text = QString::number(v);
-            setText(new_text); //Maby need to restore the old value.
-
-            if (new_text != old_text){               
-                valueChanged(v);
-            }
-        }        
+    if (_is_number_mode && ok && v >= limit_value(v)){
+        use_value(limit_value(v));
     }
+}
+
+// Completes the text when the editing ends. Where the number is needed earlier, while the user
+// may still be typing, it has to be called first.
+void KeyLineEdit::endInput()
+{
+    if (_is_number_mode){
+        use_value(value());
+        show_value();
+    }
+}
+
+void KeyLineEdit::use_value(int v)
+{
+    int old_value = _last_value;
+    setValue(v);
+
+    if (_last_value != old_value){
+        valueChanged(_last_value);
+    }
+}
+
+void KeyLineEdit::show_value()
+{
+    QString new_text = QString::number(_last_value);
+
+    if (new_text != this->text())
+    {
+        // The user may be typing, so the cursor stays in front of the same digits.
+        int behind = this->text().length() - this->cursorPosition();
+        this->setText(new_text);
+        this->setCursorPosition(new_text.length() - behind);
+    }
+}
+
+int KeyLineEdit::limit_value(qlonglong v)
+{
+    const bool have_range = _min != 0 || _max != 0;
+    const int min = have_range ? _min : INT_MIN;
+    const int max = have_range ? _max : INT_MAX;
+
+    if (v < min){
+        return min;
+    }
+    return v > max ? max : (int)v;
 }
 
 void KeyLineEdit::wheelEvent(QWheelEvent *event)
@@ -119,8 +174,8 @@ void KeyLineEdit::wheelEvent(QWheelEvent *event)
 
         if (new_text != "")
         {
-            int v = new_text.toInt();
-            int old_v = v;
+            int old_v = value();
+            int v = old_v;
 
             int delta = 0;
 
@@ -132,28 +187,20 @@ void KeyLineEdit::wheelEvent(QWheelEvent *event)
                 delta = angley;
             }
 #else
-            delta = event->delta();
+            if (event->orientation() == Qt::Vertical){
+                delta = event->delta();
+            }
 #endif
 
             if (delta > 0){
-                v++;
+                v = limit_value((qlonglong)v + 1);
             }
-            else{
-                v--;
-            }
-
-            if (_min != 0 || _max != 0)
-            {
-                if (v < _min ){
-                    v = _min;
-                }
-                else if (v > _max){
-                    v = _max;
-                }
+            else if (delta < 0){
+                v = limit_value((qlonglong)v - 1);
             }
             
             if (v != old_v){
-                setText(QString::number(v));
+                setValue(v);
                 valueChanged(v);
             }
         } 
@@ -168,18 +215,22 @@ void KeyLineEdit::wheelEvent(QWheelEvent *event)
 void KeyLineEdit::setValue(int v)
 {   
     _is_number_mode = true;
-    this->setText(QString::number(v));    
+    _last_value = limit_value(v);
+
+    // Leaves a text like 00 as it is, which appears when the first digit of 100 is replaced.
+    bool ok = false;
+    if (this->text().toLongLong(&ok) != _last_value || !ok){
+        show_value();
+    }
 }
 
 int KeyLineEdit::value()
 {
     assert(_is_number_mode);
 
-    QString text = this->text();
-    if (text != ""){
-        return text.toInt();
-    }
-    return 0;
+    bool ok = false;
+    int v = this->text().toInt(&ok);
+    return limit_value(ok ? v : _last_value);
 }
 
 void KeyLineEdit::setRange(int min, int max)
@@ -195,8 +246,10 @@ void KeyLineEdit::set_number_mode(bool isNumberMode)
     _is_number_mode = isNumberMode;
 
     if (_is_number_mode){
-        QIntValidator *validator = new QIntValidator();
-        setValidator(validator);
+        if (_number_validator == NULL){
+            _number_validator = new NumberValidator(this);
+        }
+        setValidator(_number_validator);
     }
     else{
         setValidator(NULL);
@@ -209,6 +262,7 @@ PopupLineEditInput::PopupLineEditInput(QWidget *parent)
 {  
     setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint | Qt::WindowSystemMenuHint);
     _line = NULL;
+    _move_timer = NULL;
  
     QHBoxLayout *lay = new QHBoxLayout();
     lay->setContentsMargins(0,0,0,0);
@@ -237,6 +291,17 @@ void PopupLineEditInput::changeEvent(QEvent *event)
     QWidget::changeEvent(event);
 }
 
+void PopupLineEditInput::keyPressEvent(QKeyEvent *event)
+{
+    if (event->key() == Qt::Key_Escape){
+        _textInput->setText(_old_text);
+        _textInput->endInput();
+        InputRelease();
+        return;
+    }
+
+    QDialog::keyPressEvent(event);
+}
 
 void PopupLineEditInput::InputRelease()
 {
@@ -244,10 +309,8 @@ void PopupLineEditInput::InputRelease()
     this->close();
     this->deleteLater();
 
-    if (move_timer != NULL){
-        move_timer->stop();
-        delete move_timer;
-        move_timer = NULL;
+    if (_move_timer != NULL){
+        _move_timer->stop();
     }
 }
 
@@ -270,6 +333,7 @@ void PopupLineEditInput::Popup(QWidget *editline)
 {
     assert(editline);
     _line = editline;
+    _old_text = _textInput->text();
 
     _textInput->setFixedSize(editline->size());
     this->setFixedSize(editline->size());
@@ -285,16 +349,11 @@ void PopupLineEditInput::Popup(QWidget *editline)
     _textInput->setFocus(); 
     _textInput->setCursorPosition(_textInput->text().length());
 
-    if (move_timer != NULL){
-        move_timer->stop();
-        delete move_timer;
-        move_timer = NULL;
-    }
-    move_timer = new QTimer(this);
-    move_timer->setInterval(100);
+    _move_timer = new QTimer(this);
+    _move_timer->setInterval(100);
 
-    connect(move_timer, SIGNAL(timeout()), this, SLOT(onCheckPositionTimeout()));
-    move_timer->start();
+    connect(_move_timer, SIGNAL(timeout()), this, SLOT(onCheckPositionTimeout()));
+    _move_timer->start();
 
     this->show();
 }
@@ -324,6 +383,10 @@ void PopupLineEdit::mousePressEvent(QMouseEvent *event)
 void PopupLineEdit::showPupopInput()
 {
 #ifdef _WIN32
+    if (this->isReadOnly()){
+        return;
+    }
+
     PopupLineEditInput *input = new PopupLineEditInput(this);
     auto line = input->GetInput();
  
@@ -341,6 +404,7 @@ void PopupLineEdit::showPupopInput()
         if (_max != 0 || _min != 0){
             line->setRange(_min, _max); 
         }        
+        line->setValue(value());
     }
     else{
         auto regular = this->validator();
@@ -367,16 +431,13 @@ void PopupLineEdit::onPopupInputEditEnd(QString text)
     _popup_input = NULL;
 
     this->setText(text);
+    endInput();
     this->setFocus();
     this->setCursorPosition(this->text().length());
 
     if (text != _old_text){
         setModified(true);
         editingFinished();
-
-        if (_is_number_mode){
-            valueChanged(value());
-        }
     }    
 }
 

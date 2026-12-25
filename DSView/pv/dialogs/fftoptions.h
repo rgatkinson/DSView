@@ -51,6 +51,8 @@ public:
 
     ~FftOptions();
 
+    int exec();
+
 protected:
     void accept();
     void reject();

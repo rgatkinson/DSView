@@ -299,7 +299,7 @@ void LogoBar::on_action_setting_log()
             dsv_log_level(level);
             
             if (ableSave){
-                dsv_log_enalbe_logfile(false);
+                dsv_log_enalbe_logfile(appendLogMode);
             }
 
             dsv_set_log_file_enable(ableSave);
@@ -311,7 +311,7 @@ void LogoBar::on_open_log_file()
 {
     QFile qf(get_dsv_log_path());
     if (qf.exists()){
-        QDesktopServices::openUrl( QUrl("file:///" + get_dsv_log_path()));
+        QDesktopServices::openUrl(QUrl::fromLocalFile(get_dsv_log_path()));
     }
     else{
         QString strMsg(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_FILE_NOT_EXIST), "Not exist!"));

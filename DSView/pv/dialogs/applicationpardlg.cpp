@@ -94,6 +94,13 @@ void ApplicationParamDlg::bind_font_size_list(QComboBox *box, float size)
 
     for(int i=minSize; i<=maxSize; i++)
     {
+        // The size in use may lie between two of these, as the default does. Without an entry of
+        // its own, OK would change it.
+        if (size > i - 1 && size < i){
+            box->addItem(QString::number(size));
+            selDex = box->count() - 1;
+        }
+
         box->addItem(QString::number(i));
         if (i == size){
             selDex = box->count() - 1;

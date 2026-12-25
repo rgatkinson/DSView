@@ -85,7 +85,7 @@ class Decoder(srd.Decoder):
         if timeout_ms:
             snum_per_ms = self.samplerate / 1000
             timeout_snum = timeout_ms * snum_per_ms
-            wait_cond.append({'skip': round(timeout_snum)})
+            wait_cond.append({'skip': max(1, round(timeout_snum))})
         while True:
             # Sample data at the rising clock edge. Optionally timeout
             # after inactivity for a user specified period. Present the
@@ -125,7 +125,7 @@ class Decoder(srd.Decoder):
             if is_inch:
                 number /= 2000
                 if want_unit == 'mm':
-                    number *= mm_per_inch
+                    number = round(number * mm_per_inch, 4)
                     is_inch = False
             else:
                 number /= 100

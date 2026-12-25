@@ -46,21 +46,54 @@ class Decoder(srd.Decoder):
         self.curslave = -1
         self.curdirection = None
         self.packets = [] # Local cache of I²C packets
+        self.stop_pending = False # Whether the output lacks a STOP so far
 
     def start(self):
         self.out_python = self.register(srd.OUTPUT_PYTHON, proto_id='i2c')
         if self.options['address'] not in range(0, 127 + 1):
             raise Exception('Invalid slave (must be 0..127).')
 
+    # Output the chunk of I²C packets in the cache, or drop it.
+    def handle_chunk(self):
+        chunk, self.packets = self.packets, []
+
+        # If this chunk was not for the correct slave, drop it.
+        keep = self.options['address'] in (0, self.curslave)
+
+        # If this chunk was not in the right direction, drop it.
+        if self.options['direction'] not in ('both', self.curdirection):
+            keep = False
+
+        # Decoders on top need whole transfers. If only one of the two chunks
+        # around a repeated START remains, it becomes the START of the second
+        # one or the STOP of the first one.
+        if chunk and chunk[0][2][0] == 'START REPEAT' and keep != self.stop_pending:
+            ss, es, _ = chunk[0]
+            if keep:
+                chunk[0] = [ss, es, ['START', None]]
+            else:
+                self.put(ss, es, self.out_python, ['STOP', None])
+                self.stop_pending = False
+
+        # Otherwise, send out the whole chunk of I²C packets.
+        if keep:
+            for p in chunk:
+                self.put(p[0], p[1], self.out_python, p[2])
+                self.stop_pending = p[2][0] != 'STOP'
+
     # Grab I²C packets into a local cache, until an I²C STOP condition
-    # packet comes along. At some point before that STOP condition, there
-    # will have been an ADDRESS READ or ADDRESS WRITE which contains the
-    # I²C address of the slave that the master wants to talk to.
+    # packet comes along, or a repeated START, with which the next chunk
+    # begins. At some point before that, there will have been an ADDRESS
+    # READ or ADDRESS WRITE which contains the I²C address of the slave
+    # that the master wants to talk to.
     # If that slave shall be filtered, output the cache (all packets from
     # START to STOP) as proto 'i2c', otherwise drop it.
     def decode(self, ss, es, data):
 
         cmd, databyte = data
+
+        if cmd == 'START REPEAT':
+            self.handle_chunk()
 
         # Add the I²C packet to our local cache.
         self.packets.append([ss, es, data])
@@ -68,26 +101,5 @@ class Decoder(srd.Decoder):
         if cmd in ('ADDRESS READ', 'ADDRESS WRITE'):
             self.curslave = databyte
             self.curdirection = cmd[8:].lower()
-        elif cmd in ('STOP', 'START REPEAT'):
-            # If this chunk was not for the correct slave, drop it.
-            if self.options['address'] == 0:
-                pass
-            elif self.curslave != self.options['address']:
-                self.packets = []
-                return
-
-            # If this chunk was not in the right direction, drop it.
-            if self.options['direction'] == 'both':
-                pass
-            elif self.options['direction'] != self.curdirection:
-                self.packets = []
-                return
-
-            # TODO: START->STOP chunks with both read and write (Repeat START)
-            # Otherwise, send out the whole chunk of I²C packets.
-            for p in self.packets:
-                self.put(p[0], p[1], self.out_python, p[2])
-
-            self.packets = []
-        else:
-            pass # Do nothing, only add the I²C packet to our cache.
+        elif cmd == 'STOP':
+            self.handle_chunk()

@@ -93,7 +93,7 @@ READ_4B_ADDRESS_DUAL = process_info(process_enum.ADDRESS_32BIT , process_mode.DU
 
 #read QUAD Adress
 READ_ADDRESS_QUAD = process_info(process_enum.ADDRESS_BY_MODE , process_mode.QUAD)
-READ_3B_ADDRESS_QUAD = process_info(process_enum.ADDRESS_24BIT , process_mode.DUAL)
+READ_3B_ADDRESS_QUAD = process_info(process_enum.ADDRESS_24BIT , process_mode.QUAD)
 READ_4B_ADDRESS_QUAD = process_info(process_enum.ADDRESS_32BIT , process_mode.QUAD)
 
 #Read Byte（IO1, DUAL,QUAD）
@@ -261,6 +261,8 @@ class Decoder(srd.Decoder):
         self.io3data=0
 
         self.command = 0
+        self.in_frame = False
+        self.showdata = False
 
         self.state_count = 0
         self.ads = False
@@ -347,144 +349,170 @@ class Decoder(srd.Decoder):
         elif self.have_io3:
             spiMode='qspi'
         else :
-            spiMode='spi'
+            spiMode=self.spiModeSet
 
-        if spiMode == 'qspi' or spiMode == 'dspi':
+        # The rows with the quad and dual data are shown in these modes only. The
+        # decoding of the command needs the data of its lines in any mode. Less than
+        # 8 clocks don't tell the mode, they are shown like the ones before them.
+        if self.bitcount == 8:
+            self.showdata = spiMode == 'qspi' or spiMode == 'dspi'
+        showdata = self.showdata
+        mode = self.diagram[self.state_count].mode if self.command != 0 else process_mode.SINGLE
 
-            qdata = []
-            ddata = []
-            if self.have_io1 and self.have_io3:
-                for i in range(4):
-                    self.data = 0
-                    for j in range(2):
-                        self.data |= self.io3bits[-1 - i * 2 - j][0]
+        qdata = []
+        ddata = []
+        if self.have_io1 and self.have_io3 and (showdata or mode == process_mode.QUAD):
+            for i in range(self.bitcount // 2):
+                self.data = 0
+                for j in range(2):
+                    self.data |= self.io3bits[-1 - i * 2 - j][0]
+                    self.data = self.data << 1
+                    self.data |= self.io2bits[-1 - i * 2 - j][0]
+                    self.data = self.data << 1
+                    self.data |= self.io1bits[-1 - i * 2 - j][0]
+                    self.data = self.data << 1
+                    self.data |= self.io0bits[-1 - i * 2 - j][0]
+                    if j < 1:
                         self.data = self.data << 1
-                        self.data |= self.io2bits[-1 - i * 2 - j][0]
-                        self.data = self.data << 1
-                        self.data |= self.io1bits[-1 - i * 2 - j][0]
-                        self.data = self.data << 1
-                        self.data |= self.io0bits[-1 - i * 2 - j][0]
-                        if j < 1:
-                            self.data = self.data << 1
-                    
-                    qss,qes = self.io0bits[-1 - i * 2][1], self.io0bits[-2 - i * 2][2]
+                
+                qss,qes = self.io0bits[-1 - i * 2][1], self.io0bits[-2 - i * 2][2]
 
-                    if not bo == 'msb-first':  
-                        dataTemp = (0xF0 & self.data) >> 4|(0x0f & self.data) << 4
-                        self.data = dataTemp
+                if not bo == 'msb-first':
+                    dataTemp = (0xF0 & self.data) >> 4|(0x0f & self.data) << 4
+                    self.data = dataTemp
 
-                    qdata.append([self.data, qss, qes])
+                qdata.append([self.data, qss, qes])
+                if showdata:
                     self.put(qss, qes, self.out_ann, [1, ['@%02X' % self.data]])
-            if self.have_io1:
-                for i in range(2):
-                    self.data = 0
-                    for j in range(4):
-                        self.data |= self.io1bits[-1 - i * 4 - j][0]
+        if self.have_io1 and (showdata or mode == process_mode.DUAL):
+            for i in range(self.bitcount // 4):
+                self.data = 0
+                for j in range(4):
+                    self.data |= self.io1bits[-1 - i * 4 - j][0]
+                    self.data = self.data << 1
+                    self.data |= self.io0bits[-1 - i * 4 - j][0]
+                    if j < 3:
                         self.data = self.data << 1
-                        self.data |= self.io0bits[-1 - i * 4 - j][0]
-                        if j < 3:
-                            self.data = self.data << 1
-                    dss,des = self.io0bits[-1 - i * 4][1], self.io0bits[-4 - i * 4][2]
-                    if not bo == 'msb-first':  
-                        dataTemp = (0xF0 & self.data) >> 4|(0x0f & self.data) << 4
-                        self.data = dataTemp
-                    
-                    ddata.append([self.data, dss, des])
+                dss,des = self.io0bits[-1 - i * 4][1], self.io0bits[-4 - i * 4][2]
+                if not bo == 'msb-first':
+                    dataTemp = (0xF0 & self.data) >> 4|(0x0f & self.data) << 4
+                    self.data = dataTemp
+                
+                ddata.append([self.data, dss, des])
+                if showdata:
                     self.put(dss, des, self.out_ann, [2, ['@%02X' % self.data]])
-            
-            if self.command == 0 and self.io0data in command:
-                self.putcmd(ss, es)
-                #update adress mode
-                if self.io0data == 0xB7:
-                    self.ads = True
-                elif self.io0data == 0xE9:
-                    self.ads = False
+        
+        # If CS# is connected, only the first byte of a frame is a command.
+        first_byte = not self.in_frame
+        self.in_frame = bool(self.have_cs)
 
-                if len(command[self.io0data][2]) != 0:
-                    self.command = self.io0data
-                    self.diagram = command[self.command][2]
+        if self.command == 0 and first_byte and self.io0data in command:
+            self.putcmd(ss, es)
+            #update adress mode
+            if self.io0data == 0xB7:
+                self.ads = True
+            elif self.io0data == 0xE9:
+                self.ads = False
 
-            elif self.command != 0:
-                cur_state = self.diagram[self.state_count]
+            if len(command[self.io0data][2]) != 0:
+                self.command = self.io0data
+                self.diagram = command[self.command][2]
 
-                i, size = 0, 1
-                if cur_state.mode == process_mode.DUAL:
-                    size = 2
-                elif cur_state.mode == process_mode.QUAD:
-                    size = 4
+        elif self.command != 0:
+            cur_state = self.diagram[self.state_count]
 
-                while i < size:
-                    if size == 1:
-                        if cur_state.enum == process_enum.READ_BYTE and self.have_io1:
-                            origin_data = [self.io1data & 0xFF , ss, es]
-                        else:
-                            origin_data = [self.io0data & 0xFF , ss, es]
-                    elif size == 2:
-                        origin_data = ddata[i]
-                        origin_data[0] = origin_data[0] & 0xFF
-                    elif size == 4:
-                        origin_data = qdata[i]
-                        origin_data[0] = origin_data[0] & 0xFF
-                    i = i + 1
+            # There are no bytes if not all of the lines that carry them are connected.
+            i, size, count = 0, 1, 1
+            if cur_state.mode == process_mode.DUAL:
+                size, count = 2, len(ddata)
+            elif cur_state.mode == process_mode.QUAD:
+                size, count = 4, len(qdata)
 
-                    if cur_state.enum  == process_enum.ADDRESS_BY_MODE or \
-                        cur_state.enum  == process_enum.ADDRESS_24BIT or \
-                        cur_state.enum  == process_enum.ADDRESS_32BIT or \
-                        cur_state.enum  == process_enum.DUMMY_BY_MODE or \
-                        cur_state.enum  == process_enum.DUMMY_8BIT:
+            while i < count:
+                enum = self.get_enum(cur_state)
 
-                        if cur_state.enum == process_enum.ADDRESS_BY_MODE:
-                            cur_state.enum = process_enum.ADDRESS_24BIT if self.ads == False else process_enum.ADDRESS_32BIT
-                        elif cur_state.enum == process_enum.DUMMY_BY_MODE:
-                            cur_state.enum = process_enum.DUMMY_32BIT if self.ads == False else process_enum.DUMMY_40BIT
+                if size == 1:
+                    if enum == process_enum.READ_BYTE or enum == process_enum.READ_BYTE_CONTINUOUS:
+                        # The flash answers on IO1.
+                        origin_data = [self.io1data & 0xFF , ss, es] if self.have_io1 else None
+                    else:
+                        origin_data = [self.io0data & 0xFF , ss, es]
+                elif size == 2:
+                    origin_data = ddata[i]
+                    origin_data[0] = origin_data[0] & 0xFF
+                elif size == 4:
+                    origin_data = qdata[i]
+                    origin_data[0] = origin_data[0] & 0xFF
+                i = i + 1
 
-                        if self.count == 0:
-                            self.ss = ss
-                        self.bits_data |= origin_data[0]
-                        self.count = self.count + 1
+                if enum  == process_enum.ADDRESS_24BIT or \
+                    enum  == process_enum.ADDRESS_32BIT or \
+                    enum  == process_enum.DUMMY_8BIT or \
+                    enum  == process_enum.DUMMY_32BIT or \
+                    enum  == process_enum.DUMMY_40BIT:
 
-                        if (cur_state.enum == process_enum.ADDRESS_24BIT and self.count == 3) or \
-                            (cur_state.enum == process_enum.ADDRESS_32BIT and self.count == 4) or \
-                            (cur_state.enum == process_enum.DUMMY_8BIT and self.count == 1) or \
-                            (cur_state.enum == process_enum.DUMMY_32BIT and self.count == 4) or  \
-                            (cur_state.enum == process_enum.DUMMY_40BIT and self.count == 5):
-                            
-                            if cur_state.enum == process_enum.ADDRESS_24BIT or \
-                                cur_state.enum == process_enum.ADDRESS_32BIT:
-                                self.puttext(self.ss , origin_data[2] , cur_state.enum , self.bits_data)
-                            else:
-                                self.putdummy(self.ss, origin_data[2])
-                            
-                            self.ss = 0
-                            self.count = 0
-                            self.bits_data = 0
-                            self.state_count += 1
+                    if self.count == 0:
+                        self.ss = origin_data[1]
+                    self.bits_data |= origin_data[0]
+                    self.count = self.count + 1
 
-                            if self.state_count < len(self.diagram):
-                                cur_state = self.diagram[self.state_count]
-                        else:
-                            self.bits_data = self.bits_data << 8
-
-                    elif cur_state.enum == process_enum.WRITE_BYTE or \
-                        cur_state.enum == process_enum.READ_BYTE or \
-                        cur_state.enum == process_enum.READ_BYTE_CONTINUOUS or \
-                        cur_state.enum == process_enum.WRITE_BYTE_CONTINUOUS or \
-                        cur_state.enum == process_enum.CONTINUOUS_READ_MODE_BITS:
-
-                        self.puttext(origin_data[1] , origin_data[2] , cur_state.enum , origin_data[0])
+                    if (enum == process_enum.ADDRESS_24BIT and self.count == 3) or \
+                        (enum == process_enum.ADDRESS_32BIT and self.count == 4) or \
+                        (enum == process_enum.DUMMY_8BIT and self.count == 1) or \
+                        (enum == process_enum.DUMMY_32BIT and self.count == 4) or  \
+                        (enum == process_enum.DUMMY_40BIT and self.count == 5):
                         
-                        if cur_state.enum != process_enum.READ_BYTE_CONTINUOUS and \
-                        cur_state.enum != process_enum.WRITE_BYTE_CONTINUOUS:
-                            self.state_count += 1
+                        if enum == process_enum.ADDRESS_24BIT or \
+                            enum == process_enum.ADDRESS_32BIT:
+                            self.puttext(self.ss , origin_data[2] , enum , self.bits_data)
+                        else:
+                            self.putdummy(self.ss, origin_data[2])
+                        
+                        self.ss = 0
+                        self.count = 0
+                        self.bits_data = 0
+                        self.state_count += 1
 
-                            if self.state_count < len(self.diagram):
-                                cur_state = self.diagram[self.state_count]
+                        if self.state_count < len(self.diagram):
+                            cur_state = self.diagram[self.state_count]
+                    else:
+                        self.bits_data = self.bits_data << 8
 
-                    if self.state_count >= len(self.diagram):
+                elif enum == process_enum.WRITE_BYTE or \
+                    enum == process_enum.READ_BYTE or \
+                    enum == process_enum.READ_BYTE_CONTINUOUS or \
+                    enum == process_enum.WRITE_BYTE_CONTINUOUS or \
+                    enum == process_enum.CONTINUOUS_READ_MODE_BITS:
+
+                    if origin_data is not None:
+                        self.puttext(origin_data[1] , origin_data[2] , enum , origin_data[0])
+                    
+                    if enum != process_enum.READ_BYTE_CONTINUOUS and \
+                    enum != process_enum.WRITE_BYTE_CONTINUOUS:
+                        self.state_count += 1
+
+                        if self.state_count < len(self.diagram):
+                            cur_state = self.diagram[self.state_count]
+
+                if self.state_count >= len(self.diagram):
+                    if self.have_cs and (enum == process_enum.WRITE_BYTE or enum == process_enum.READ_BYTE):
+                        # More such bytes may follow until CS# changes.
+                        self.state_count -= 1
+                    else:
                         self.command = 0
                         self.diagram = []
                         self.state_count = 0
-                        break
+                    break
+
+    def get_enum(self, state):
+        # The size of some addresses and dummies depends on the address mode.
+        # The states belong to the command table, which is shared by all commands
+        # and decoder instances, so don't store the size there.
+        if state.enum == process_enum.ADDRESS_BY_MODE:
+            return process_enum.ADDRESS_24BIT if self.ads == False else process_enum.ADDRESS_32BIT
+        elif state.enum == process_enum.DUMMY_BY_MODE:
+            return process_enum.DUMMY_32BIT if self.ads == False else process_enum.DUMMY_40BIT
+        return state.enum
 
     def reset_decoder_state(self):
 
@@ -588,8 +616,13 @@ class Decoder(srd.Decoder):
                 elif self.ss_transfer != -1:
                     self.put(self.ss_transfer, self.samplenum, self.out_python,
                         ['TRANSFER', self.io0bytes, self.io1bytes, self.io2bytes,self.io3bytes])     
+            # On two or four lines the last bytes can take less than 8 clocks.
+            if self.bitcount > 0 and self.command != 0 and self.diagram[self.state_count].mode != process_mode.SINGLE:
+                self.putdata(False)
+
             # Reset decoder state when CS# changes (and the CS# pin is used).
             self.command = 0
+            self.in_frame = False
             self.diagram = []
             self.state_count = 0
 

@@ -916,6 +916,8 @@ except_out:
 	if (strcmp(module_name, "common")) {
         srd_exception_catch(NULL, "Failed to load decoder %s: %s",
 				    module_name, fail_txt);
+	} else {
+		PyErr_Clear();
 	}
 	fail_txt = NULL;
 

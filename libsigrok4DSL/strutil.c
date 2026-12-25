@@ -19,6 +19,7 @@
  */
 
 #include "libsigrok-internal.h"
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -329,6 +330,7 @@ SR_API char *sr_voltage_string(uint64_t v_p, uint64_t v_q)
  * supported. Only 'k' (kilo), 'm' (mega), 'g' (giga) suffixes are supported.
  * Spaces (but not other whitespace) between value and suffix are allowed.
  * The size must be a whole number: "1.5" and "1.0005k" are errors.
+ * So are negative numbers, and those that do not fit into 64 bits.
  *
  * @param sizestring A string containing a (decimal) size value.
  * @param size Pointer to uint64_t which will contain the string's size value.
@@ -338,10 +340,18 @@ SR_API char *sr_voltage_string(uint64_t v_p, uint64_t v_q)
 SR_API int sr_parse_sizestring(const char *sizestring, uint64_t *size)
 {
 	int multiplier, done, place;
+	uint64_t part;
 	const char *decimals;
 	char *s;
 
+	/* strtoull() takes a minus sign, and makes 2^64 - 5 of "-5". */
+	if (strchr(sizestring, '-'))
+		return SR_ERR;
+
+	errno = 0;
 	*size = strtoull(sizestring, &s, 10);
+	if (errno == ERANGE)
+		return SR_ERR;
 
 	/* The suffix says what the decimals are worth, so step over them for now. */
 	decimals = "";
@@ -375,14 +385,20 @@ SR_API int sr_parse_sizestring(const char *sizestring, uint64_t *size)
 		}
 		s++;
 	}
-	if (multiplier > 0)
+	if (multiplier > 0) {
+		if (*size > G_MAXUINT64 / multiplier)
+			return SR_ERR;
 		*size *= multiplier;
+	}
 
 	/* Add them in whole numbers: in floating point, "0.000249 M" would come to 248. */
 	for (place = multiplier / 10; g_ascii_isdigit(*decimals); decimals++, place /= 10) {
 		if (place == 0 && *decimals != '0')
 			return SR_ERR;
-		*size += (uint64_t)(*decimals - '0') * place;
+		part = (uint64_t)(*decimals - '0') * place;
+		if (part > G_MAXUINT64 - *size)
+			return SR_ERR;
+		*size += part;
 	}
 
 	if (*s && strcasecmp(s, "Hz"))

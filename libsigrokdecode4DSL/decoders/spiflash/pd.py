@@ -27,6 +27,9 @@ from .lists import *
 
 L = len(cmds)
 
+# State after the last byte of a command, or after an unknown command.
+IGNORE = -1
+
 # Don't forget to keep this in sync with 'cmds' is lists.py.
 class Ann:
     WRSR, PP, READ, WRDI, RDSR, WREN, FAST_READ, SE, RDSCUR, WRSCUR, \
@@ -75,6 +78,9 @@ def decode_status_reg(data):
 
     return ret
 
+class ChannelError(Exception):
+    pass
+
 class Decoder(srd.Decoder):
     api_version = 3
     id = 'spiflash'
@@ -107,6 +113,7 @@ class Decoder(srd.Decoder):
         self.reset()
 
     def reset(self):
+        self.have_cs = False
         self.device_id = -1
         self.on_end_transaction = None
         self.end_current_transaction()
@@ -121,13 +128,24 @@ class Decoder(srd.Decoder):
         self.cmd_handlers = dict((cmd, get_handler(cmd)) for cmd in cmds.keys())
 
     def end_current_transaction(self):
-        if self.on_end_transaction is not None: # Callback for CS# transition.
-            self.on_end_transaction()
-            self.on_end_transaction = None
-        self.state = None
-        self.cmdstate = 1
-        self.addr = 0
-        self.data = []
+        callback, self.on_end_transaction = self.on_end_transaction, None
+        try:
+            if callback is not None: # Callback for CS# transition.
+                callback()
+        finally:
+            self.state = None
+            self.cmdstate = 1
+            self.addr = 0
+            self.data = []
+
+    def end(self):
+        # The capture may end before CS# is de-asserted.
+        self.end_current_transaction()
+
+    def end_command(self):
+        # Only a CS# transition starts a new command, ignore what comes before it.
+        # Without CS# take the next byte for a command.
+        self.state = IGNORE if self.have_cs else None
 
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
@@ -150,18 +168,48 @@ class Decoder(srd.Decoder):
     def vendor_device(self):
         return '%s %s' % (self.chip['vendor'], self.device())
 
+    def rdid_vendor_device(self):
+        # The last byte of the RDID answer is not the device ID that RES and
+        # REMS return. Compare all three bytes with those of the known chips
+        # (some chips have more than three).
+        if None not in self.rdid:
+            for chip in chips.values():
+                if chip['rdid_id'].to_bytes(8, 'big').lstrip(b'\0')[:3] == bytes(self.rdid):
+                    return '%s %s' % (chip['vendor'], chip['model'])
+        # The Adesto family is listed by the last byte.
+        is_adesto = self.vendor == 'adesto' and self.rdid[0] == 0x1f
+        self.device_id = self.rdid[2] if is_adesto else None
+        return self.vendor_device()
+
     def cmd_ann_list(self):
         x, s = cmds[self.state][0], cmds[self.state][1]
         return ['Command: %s (%s)' % (s, x), 'Command: %s' % s,
                 'Cmd: %s' % s, 'Cmd: %s' % x, x]
 
-    def cmd_vendor_dev_list(self):
-        c, d = cmds[self.state], 'Device = %s' % self.vendor_device()
+    def cmd_vendor_dev_list(self, dev):
+        c, d = cmds[self.state], 'Device = %s' % dev
         return ['%s (%s): %s' % (c[1], c[0], d), '%s: %s' % (c[1], d),
-                '%s: %s' % (c[0], d), d, self.vendor_device()]
+                '%s: %s' % (c[0], d), d, dev]
+
+    def put_miso(self, cls, text, miso):
+        # Show a byte that the chip sent. It is None if MISO is not connected.
+        if miso is None:
+            self.putx([cls, ['%s: --' % text]])
+        else:
+            self.putx([cls, ['%s: {$}' % text, '@%02x' % miso]])
+
+    def warn_missing_wren(self):
+        if self.writestate == 0:
+            self.putx([Ann.WARN, ['Warning: WREN might be missing']])
+
+    def show_command(self, ann):
+        # TODO: Decode the bytes that follow the command.
+        if self.cmdstate == 1:
+            self.putx([ann, self.cmd_ann_list()])
+        self.cmdstate += 1
 
     def emit_cmd_byte(self):
-        self.ss_cmd = self.ss
+        self.ss_cmd, self.es_cmd = self.ss, self.es
         self.putx([Ann.FIELD, self.cmd_ann_list()])
         self.addr = 0
 
@@ -184,10 +232,12 @@ class Decoder(srd.Decoder):
     def handle_wren(self, mosi, miso):
         self.putx([Ann.WREN, self.cmd_ann_list()])
         self.writestate = 1
+        self.end_command()
 
     def handle_wrdi(self, mosi, miso):
         self.putx([Ann.WRDI, self.cmd_ann_list()])
         self.writestate = 0
+        self.end_command()
 
     def handle_rdid(self, mosi, miso):
         if self.cmdstate == 1:
@@ -195,19 +245,21 @@ class Decoder(srd.Decoder):
             self.emit_cmd_byte()
         elif self.cmdstate == 2:
             # Byte 2: Slave sends the JEDEC manufacturer ID.
-            self.putx([Ann.FIELD, ['Manufacturer ID: {$}', '@%02x' % miso]])
+            self.rdid = [miso]
+            self.put_miso(Ann.FIELD, 'Manufacturer ID', miso)
         elif self.cmdstate == 3:
             # Byte 3: Slave sends the memory type.
-            self.putx([Ann.FIELD, ['Memory type: {$}', '@%02x' % miso]])
+            self.rdid.append(miso)
+            self.put_miso(Ann.FIELD, 'Memory type', miso)
         elif self.cmdstate == 4:
             # Byte 4: Slave sends the device ID.
-            self.device_id = miso
-            self.putx([Ann.FIELD, ['Device ID: {$}', '@%02x' % miso]])
+            self.rdid.append(miso)
+            self.put_miso(Ann.FIELD, 'Device ID', miso)
 
         if self.cmdstate == 4:
             self.es_cmd = self.es
-            self.putc([Ann.RDID, self.cmd_vendor_dev_list()])
-            self.state = None
+            self.putc([Ann.RDID, self.cmd_vendor_dev_list(self.rdid_vendor_device())])
+            self.end_command()
         else:
             self.cmdstate += 1
 
@@ -221,12 +273,14 @@ class Decoder(srd.Decoder):
             self.emit_cmd_byte()
         elif self.cmdstate >= 2:
             # Bytes 2-x: Slave sends status register as long as master clocks.
-            self.es_cmd = self.es
-            self.putx([Ann.BIT, [decode_status_reg(miso)]])
+            self.es_cmd = self.es # Will be overwritten for each byte.
+            if self.cmdstate == 2:
+                self.on_end_transaction = lambda: self.putc([Ann.RDSR, self.cmd_ann_list()])
+            if miso is not None:
+                self.putx([Ann.BIT, [decode_status_reg(miso)]])
+                # Set write latch state.
+                self.writestate = 1 if (miso & (1 << 1)) else 0
             self.putx([Ann.FIELD, ['Status register']])
-            self.putc([Ann.RDSR, self.cmd_ann_list()])
-            # Set write latch state.
-            self.writestate = 1 if (miso & (1 << 1)) else 0
         self.cmdstate += 1
 
     def handle_rdsr2(self, mosi, miso):
@@ -239,11 +293,13 @@ class Decoder(srd.Decoder):
             self.emit_cmd_byte()
         elif self.cmdstate >= 2:
             # Bytes 2-x: Slave sends status register 2 as long as master clocks.
-            self.es_cmd = self.es
+            self.es_cmd = self.es # Will be overwritten for each byte.
+            if self.cmdstate == 2:
+                self.on_end_transaction = lambda: self.putc([Ann.RDSR2, self.cmd_ann_list()])
             # TODO: Decode status register 2 correctly.
-            self.putx([Ann.BIT, [decode_status_reg(miso)]])
+            if miso is not None:
+                self.putx([Ann.BIT, [decode_status_reg(miso)]])
             self.putx([Ann.FIELD, ['Status register 2']])
-            self.putc([Ann.RDSR2, self.cmd_ann_list()])
         self.cmdstate += 1
 
     def handle_wrsr(self, mosi, miso):
@@ -256,17 +312,18 @@ class Decoder(srd.Decoder):
             self.emit_cmd_byte()
         elif self.cmdstate == 2:
             # Byte 2: Master sends status register 1.
+            self.es_cmd = self.es # Will be overwritten for a second byte.
+            self.on_end_transaction = lambda: self.putc([Ann.WRSR, self.cmd_ann_list()])
             self.putx([Ann.BIT, [decode_status_reg(mosi)]])
             self.putx([Ann.FIELD, ['Status register 1']])
-            # Set write latch state.
-            self.writestate = 1 if (miso & (1 << 1)) else 0
+            # The chip resets its write enable latch after each write or erase.
+            self.writestate = 0
         elif self.cmdstate == 3:
             # Byte 3: Master sends status register 2.
             # TODO: Decode status register 2 correctly.
             self.putx([Ann.BIT, [decode_status_reg(mosi)]])
             self.putx([Ann.FIELD, ['Status register 2']])
             self.es_cmd = self.es
-            self.putc([Ann.WRSR, self.cmd_ann_list()])
         self.cmdstate += 1
 
     def handle_read(self, mosi, miso):
@@ -293,8 +350,8 @@ class Decoder(srd.Decoder):
         if self.cmdstate == 1:
             # Byte 1: Master sends command ID.
             self.emit_cmd_byte()
-            if self.writestate == 0:
-                self.putc([Ann.WARN, ['Warning: WREN might be missing']])
+            if self.chip.get('wren', True):
+                self.warn_missing_wren()
         elif self.cmdstate in (2, 3, 4):
             # Bytes 2/3/4: Master sends write address (24bits, MSB-first).
             self.emit_addr_bytes(mosi)
@@ -339,6 +396,8 @@ class Decoder(srd.Decoder):
         # de-asserts CS#. All data after the command is sent via two I/O pins.
         # MOSI = SIO0 = even bits, MISO = SIO1 = odd bits.
         if self.cmdstate != 1:
+            if miso is None: # Half of the bits are missing.
+                return
             b1, b2 = decode_dual_bytes(mosi, miso)
         if self.cmdstate == 1:
             # Byte 1: Master sends command ID.
@@ -375,44 +434,50 @@ class Decoder(srd.Decoder):
             self.es_field = self.es
             if self.cmdstate == 2:
                 self.ss_field = self.ss
-            self.putx([Ann.BIT, ['Status register byte %d: {$}' % ((self.cmdstate % 2) + 1, '@%02x' % miso)]])
+            self.put_miso(Ann.BIT, 'Status register byte %d' % ((self.cmdstate % 2) + 1), miso)
         self.cmdstate += 1
 
     # TODO: Warn/abort if we don't see the necessary amount of bytes.
-    def handle_se(self, mosi, miso):
+    def handle_erase_common(self, mosi, ann, unit, size):
         if self.cmdstate == 1:
             # Byte 1: Master sends command ID.
             self.emit_cmd_byte()
-            if self.writestate == 0:
-                self.putx([Ann.WARN, ['Warning: WREN might be missing']])
+            self.warn_missing_wren()
         elif self.cmdstate in (2, 3, 4):
             # Bytes 2/3/4: Master sends sector address (24bits, MSB-first).
             self.emit_addr_bytes(mosi)
 
         if self.cmdstate == 4:
             self.es_cmd = self.es
-            d = ['Erase sector %d ({$})' % self.addr, '@%06x' % self.addr]
-            self.putc([Ann.SE, d])
+            d = ['Erase %s %d ({$})' % (unit, self.addr // size), '@%06x' % self.addr]
+            self.putc([ann, d])
             # TODO: Max. size depends on chip, check that too if possible.
-            if self.addr % 4096 != 0:
-                # Sector addresses must be 4K-aligned (same for all 3 chips).
-                self.putc([Ann.WARN, ['Warning: Invalid sector address!']])
-            self.state = None
+            if self.addr % size != 0:
+                self.putc([Ann.WARN, ['Warning: Invalid %s address!' % unit]])
+            self.writestate = 0
+            self.end_command()
         else:
             self.cmdstate += 1
 
+    def handle_se(self, mosi, miso):
+        # Sectors have 4 KB (same for all chips that have this command).
+        self.handle_erase_common(mosi, Ann.SE, 'sector', 4 * 1024)
+
     def handle_be(self, mosi, miso):
-        pass # TODO
+        # Blocks have 64 KB (same for all chips that have this command).
+        self.handle_erase_common(mosi, Ann.BE, 'block', 64 * 1024)
 
     def handle_ce(self, mosi, miso):
         self.putx([Ann.CE, self.cmd_ann_list()])
-        if self.writestate == 0:
-            self.putx([Ann.WARN, ['Warning: WREN might be missing']])
+        self.warn_missing_wren()
+        self.writestate = 0
+        self.end_command()
 
     def handle_ce2(self, mosi, miso):
         self.putx([Ann.CE2, self.cmd_ann_list()])
-        if self.writestate == 0:
-            self.putx([Ann.WARN, ['Warning: WREN might be missing']])
+        self.warn_missing_wren()
+        self.writestate = 0
+        self.end_command()
 
     def handle_pp(self, mosi, miso):
         # Page program: Master asserts CS#, sends PP command, sends 3-byte
@@ -420,6 +485,8 @@ class Decoder(srd.Decoder):
         if self.cmdstate == 1:
             # Byte 1: Master sends command ID.
             self.emit_cmd_byte()
+            if self.chip.get('wren', True):
+                self.warn_missing_wren()
         elif self.cmdstate in (2, 3, 4):
             # Bytes 2/3/4: Master sends page address (24bits, MSB-first).
             self.emit_addr_bytes(mosi)
@@ -429,14 +496,15 @@ class Decoder(srd.Decoder):
             if self.cmdstate == 5:
                 self.ss_field = self.ss
                 self.on_end_transaction = lambda: self.output_data_block('Data', Ann.PP)
+                self.writestate = 0
             self.data.append(mosi)
         self.cmdstate += 1
 
     def handle_cp(self, mosi, miso):
-        pass # TODO
+        self.show_command(Ann.CP)
 
     def handle_dp(self, mosi, miso):
-        pass # TODO
+        self.show_command(Ann.DP)
 
     def handle_rdp_res(self, mosi, miso):
         if self.cmdstate == 1:
@@ -451,8 +519,8 @@ class Decoder(srd.Decoder):
             self.device_id = miso
             self.putx([Ann.FIELD, ['Device ID: %s' % self.device()]])
             d = 'Device = %s' % self.vendor_device()
-            self.putc([Ann.RDP_RES, self.cmd_vendor_dev_list()])
-            self.state = None
+            self.putc([Ann.RDP_RES, self.cmd_vendor_dev_list(self.vendor_device())])
+            self.end_command()
         self.cmdstate += 1
 
     def handle_rems(self, mosi, miso):
@@ -473,51 +541,57 @@ class Decoder(srd.Decoder):
             # Byte 5: Slave sends manufacturer ID (or device ID).
             self.ids = [miso]
             d = 'Manufacturer' if self.manufacturer_id_first else 'Device'
-            self.putx([Ann.FIELD, ['%s ID: {$}' % d, '@%02X' % miso]])
+            self.put_miso(Ann.FIELD, '%s ID' % d, miso)
         elif self.cmdstate == 6:
             # Byte 6: Slave sends device ID (or manufacturer ID).
             self.ids.append(miso)
             d = 'Device' if self.manufacturer_id_first else 'Manufacturer'
-            self.putx([Ann.FIELD, ['%s ID: {$}' % d, '@%02X' % miso]])
+            self.put_miso(Ann.FIELD, '%s ID' % d, miso)
 
         if self.cmdstate == 6:
             id_ = self.ids[1] if self.manufacturer_id_first else self.ids[0]
             self.device_id = id_
             self.es_cmd = self.es
-            self.putc([Ann.REMS, self.cmd_vendor_dev_list()])
-            self.state = None
+            self.putc([Ann.REMS, self.cmd_vendor_dev_list(self.vendor_device())])
+            self.end_command()
         else:
             self.cmdstate += 1
 
     def handle_rems2(self, mosi, miso):
-        pass # TODO
+        self.show_command(Ann.REMS2)
 
     def handle_enso(self, mosi, miso):
-        pass # TODO
+        self.show_command(Ann.ENSO)
 
     def handle_exso(self, mosi, miso):
-        pass # TODO
+        self.show_command(Ann.EXSO)
 
     def handle_rdscur(self, mosi, miso):
-        pass # TODO
+        self.show_command(Ann.RDSCUR)
 
     def handle_wrscur(self, mosi, miso):
-        pass # TODO
+        self.show_command(Ann.WRSCUR)
 
     def handle_esry(self, mosi, miso):
-        pass # TODO
+        self.show_command(Ann.ESRY)
 
     def handle_dsry(self, mosi, miso):
-        pass # TODO
+        self.show_command(Ann.DSRY)
+
+    def format_data(self, b):
+        if b is None: # MISO is not connected.
+            return '--'
+        if self.options['format'] == 'hex':
+            return '%02x' % b
+        # Characters that can't be printed are shown as e.g. [00].
+        return chr(b) if b in range(32, 126 + 1) else '[%02X]' % b
 
     def output_data_block(self, label, idx):
         # Print accumulated block of data
         # (called on CS# de-assert via self.on_end_transaction callback).
         self.es_cmd = self.es # End on the CS# de-assert sample.
-        if self.options['format'] == 'hex':
-            s = ' '.join([('%02x' % b) for b in self.data])
-        else:
-            s = ''.join(map(chr, self.data))
+        sep = ' ' if self.options['format'] == 'hex' else ''
+        s = sep.join([self.format_data(b) for b in self.data])
         self.putf([Ann.FIELD, ['%s (%d bytes)' % (label, len(self.data))]])
         self.putc([idx, ['%s (addr {$}, %d bytes): %s' % (cmds[self.state][1], len(self.data), s), '@%06x' % self.addr]])
 
@@ -527,19 +601,25 @@ class Decoder(srd.Decoder):
         self.ss, self.es = ss, es
 
         if ptype == 'CS-CHANGE':
+            # Without CS# there is one such packet, at the start, with None.
+            self.have_cs = miso is not None
             self.end_current_transaction()
 
         if ptype != 'DATA':
             return
+        if mosi is None:
+            raise ChannelError('MOSI pin required.')
 
         # If we encountered a known chip command, enter the resp. state.
         if self.state is None:
             self.state = mosi
             self.cmdstate = 1
+        elif self.state == IGNORE:
+            return
 
         # Handle commands.
         try:
             self.cmd_handlers[self.state](mosi, miso)
         except KeyError:
             self.putx([Ann.BIT, ['Unknown command: {$}', '@%02x' % mosi]])
-            self.state = None
+            self.end_command()

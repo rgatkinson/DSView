@@ -57,5 +57,9 @@ GVariant* Property::get_value()
     return NULL;
 }
 
+void Property::update_widget()
+{
+}
+
 } // prop
 } // pv

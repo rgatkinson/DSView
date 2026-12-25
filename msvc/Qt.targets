@@ -12,23 +12,17 @@
     <ItemGroup>
       <QtResourceFile Include="**\*.svg;**\*.png;**\*.gif;**\*.qss;**\*.qm" />
     </ItemGroup>
-    <!-- A property, because the condition below would apply to the items of a list too. -->
-    <PropertyGroup>
-      <QtResourceFiles>@(QtResourceFile->'%(FullPath)')</QtResourceFiles>
-    </PropertyGroup>
     <ItemGroup>
       <CustomBuild Condition="'%(CustomBuild.Extension)'=='.qrc'">
-        <AdditionalInputs>$(QtDir)\bin\rcc.exe;$(QtResourceFiles)</AdditionalInputs>
+        <AdditionalInputs>$(QtDir)\bin\rcc.exe;@(QtResourceFile->'%(FullPath)')</AdditionalInputs>
       </CustomBuild>
     </ItemGroup>
   </Target>
 
-  <!-- Copy Qt's DLLs and plugins beside the program, so that it runs from there. DSView's
-       icons are .svg files, which Qt reads with plugins that are found at run time: hence the
-       svg option. -->
+  <!-- Copy Qt's DLLs and plugins beside the program, so that it runs from there. -->
   <Target Name="DeployQt" AfterTargets="Link" Condition="'$(ConfigurationType)'=='Application'" Inputs="$(TargetPath);$(QtDir)\bin\windeployqt.exe" Outputs="$(IntDir)windeployqt.stamp">
     <PropertyGroup>
-      <WinDeployQtOptions>--$(Configuration.ToLower()) --svg --no-network --skip-plugin-types generic,networkinformation,tls --no-translations --no-compiler-runtime --no-system-d3d-compiler --no-system-dxc-compiler --no-opengl-sw</WinDeployQtOptions>
+      <WinDeployQtOptions>--$(Configuration.ToLower()) --no-network --skip-plugin-types generic,networkinformation,tls --no-translations --no-compiler-runtime --no-system-d3d-compiler --no-system-dxc-compiler --no-opengl-sw</WinDeployQtOptions>
     </PropertyGroup>
     <Exec Command="&quot;$(QtDir)\bin\windeployqt.exe&quot; --verbose 0 $(WinDeployQtOptions) &quot;$(TargetPath)&quot;" />
     <!-- Part of Windows itself, from System32: each machine should use its own. -->

@@ -24,10 +24,10 @@
 #include <map>
 #include <string>
 #include <vector>
+#include <mutex>
 #include <QString>
 
 #define DECODER_MAX_DATA_BLOCK_LEN 256
-#define CONVERT_STR_MAX_LEN 150
 
 struct AnnotationSourceItem
 {
@@ -46,8 +46,13 @@ class AnnotationResTable
     ~AnnotationResTable();
 
     public:
+       // The decode thread adds items while the GUI thread reads them. Who calls MakeIndex(),
+       // GetItem() or format_numberic() must hold this mutex, as long as it uses the result.
+       std::mutex m_mutex;
+       std::string m_key; //a buffer for the next key, which saves an allocation per annotation
+
        int MakeIndex(const std::string &key, AnnotationSourceItem* &newItem);
-       AnnotationSourceItem* GetItem(int index);
+       AnnotationSourceItem* GetItem(int index); //returns NULL if the table was cleared since
 
        inline int GetCount(){
            return m_resourceTable.size();} 
@@ -68,5 +73,5 @@ class AnnotationResTable
         char g_bin_format_tmp_buffer[DECODER_MAX_DATA_BLOCK_LEN * 4 + 2];
         char g_oct_format_tmp_buffer[DECODER_MAX_DATA_BLOCK_LEN * 3 + 2];
         char g_number_tmp_64[30];
-        char g_all_buf[CONVERT_STR_MAX_LEN + 1];
+        std::string g_all_buf;
 };

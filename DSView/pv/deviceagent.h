@@ -205,6 +205,8 @@ public:
     bool get_config_int32(int key, int &value, const sr_channel *ch = NULL, const sr_channel_group *cg = NULL);
     bool set_config_int32(int key, int value, const sr_channel *ch = NULL, const sr_channel_group *cg = NULL);
 
+    bool get_config_int64(int key, int64_t &value, const sr_channel *ch = NULL, const sr_channel_group *cg = NULL);
+
     bool get_config_byte(int key, int &value, const sr_channel *ch = NULL, const sr_channel_group *cg = NULL);
     bool set_config_byte(int key, int value, const sr_channel *ch = NULL, const sr_channel_group *cg = NULL);
 

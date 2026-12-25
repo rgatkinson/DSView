@@ -25,7 +25,7 @@ from .lists import fifo_registers2, fifo_registers1
 
 class Ann:
     """ Annotation ID """
-    READ, WRITE, ADDRESS, WAIT, DATA, VMK = range(6)
+    READ, WRITE, ADDRESS, DATA, WAIT, VMK = range(6)
 
 
 class Operation:
@@ -41,6 +41,7 @@ class TransactionState:
     READ_ADDRESS = 2
     WAIT = 3
     TRANSFER_DATA = 4
+    IGNORE = 5
 
 
 class Transaction:
@@ -54,7 +55,7 @@ class Transaction:
         end_sample (int): The absolute samplenumber of the last sample of this transaction.
         operation (Operation): Transaction type.
         address (bytearray): The register address in the transaction. (big-endian).
-        data (bytearray): Data in the transaction.
+        data (list): Data bytes in the transaction, None for those read without MISO.
         size (int): The number of data bytes.
         wait_count (int): Holds the number of wait states between the address and data .
     """
@@ -67,7 +68,7 @@ class Transaction:
         self.end_sample_wait = None
         self.operation = operation
         self.address = bytearray()
-        self.data = bytearray()
+        self.data = []
         self.size = transfer_size
         self.wait_count = 0
 
@@ -94,7 +95,7 @@ class Transaction:
                 register_name = fifo_registers[int.from_bytes(self.address, "big") & 0xffff]
             except KeyError:
                 register_name = "Unknown"
-            data_str = ''.join('{:02x}'.format(x) for x in self.data)
+            data_str = ''.join('--' if x is None else '{:02x}'.format(x) for x in self.data)
             op_ann = ['Read', 'Rd'] if self.operation == Operation.READ else ['Write', 'Wr']
             wait_ann = ['Wait', 'Wt']
             addr_ann = ['Register: {}'.format(register_name), '{}'.format(register_name)]
@@ -110,6 +111,9 @@ class Transaction:
                         (self.end_sample_addr, self.end_sample_data, data_ann))
         return None
 
+
+class ChannelError(Exception):
+    pass
 
 class Decoder(srd.Decoder):
     api_version = 3
@@ -140,6 +144,7 @@ class Decoder(srd.Decoder):
 
     def __init__(self):
         # TPM Profile Specification for TPM 2.0 page 133-134
+        # Only this bit tells about wait states, the TPM may set the others as it likes.
         self.end_wait = 0x01
         self.operation_mask = 0x80
         self.address_mask = 0x3f
@@ -148,6 +153,7 @@ class Decoder(srd.Decoder):
         self.vmk_meta = {"s_queue": deque(maxlen=12), "vmk_ss": 0, "vmk_es": 0}
         self.saving_vmk = False
         self.vmk = []
+        self.have_cs = False
         self.reset()
         self.state_machine = None
         self.init_state_machine()
@@ -164,10 +170,8 @@ class Decoder(srd.Decoder):
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
         if self.options['tpm_version'] == "2.0":
-            self.wait_mask = 0x00
             self.fifo_registers = fifo_registers2
         else:
-            self.wait_mask = 0xFE
             self.fifo_registers = fifo_registers1
 
     def init_state_machine(self):
@@ -177,6 +181,7 @@ class Decoder(srd.Decoder):
             TransactionState.READ_ADDRESS: self._transaction_read_addr,
             TransactionState.WAIT: self._transaction_wait,
             TransactionState.TRANSFER_DATA: self._transaction_data,
+            TransactionState.IGNORE: self._return,
             None: self._return
         }
 
@@ -193,7 +198,7 @@ class Decoder(srd.Decoder):
 
     def _transaction_wait(self, mosi, miso):
         self.current_transaction.wait_count += 1
-        if miso == self.end_wait:
+        if miso & self.end_wait:
             self.current_transaction.end_sample_wait = self.es
             self.state = TransactionState.TRANSFER_DATA
             return
@@ -220,7 +225,7 @@ class Decoder(srd.Decoder):
         self.current_transaction.address.extend(mosi.to_bytes(1, byteorder='big'))
         if self.current_transaction.is_address_complete():
             self.current_transaction.end_sample_addr = self.es
-            if miso == self.wait_mask:
+            if miso is not None and not miso & self.end_wait:
                 self.state = TransactionState.WAIT
             else:
                 self.state = TransactionState.TRANSFER_DATA
@@ -229,10 +234,10 @@ class Decoder(srd.Decoder):
     def _transaction_data(self, mosi, miso):
         self.current_transaction.end_sample_data = self.es
         if self.current_transaction.operation == Operation.READ:
-            self.current_transaction.data.extend(miso.to_bytes(1, byteorder='big'))
+            self.current_transaction.data.append(miso)
             self.recover_vmk(miso)
         elif self.current_transaction.operation == Operation.WRITE:
-            self.current_transaction.data.extend(mosi.to_bytes(1, byteorder='big'))
+            self.current_transaction.data.append(mosi)
         # Check if the transaction is complete
         annotation = self.current_transaction.frame(self.fifo_registers)
         if annotation:
@@ -249,7 +254,12 @@ class Decoder(srd.Decoder):
                 self.put(addr_ss, addr_es, self.out_ann, [Ann.ADDRESS, addr_ann])
                 self.put(wait_ss, wait_es, self.out_ann, [Ann.WAIT, wait_ann])
                 self.put(data_ss, data_es, self.out_ann, [Ann.DATA, data_ann])
+            # Without MISO nobody knows how many of the bytes that follow the header of a
+            # read are wait states. The rest of the CS# frame still belongs to this read.
+            is_blind_read = miso is None and self.current_transaction.operation == Operation.READ
             self.end_current_transaction()
+            if is_blind_read and self.have_cs:
+                self.state = TransactionState.IGNORE
 
     def _is_vmk_transaction(self):
         try:
@@ -268,6 +278,7 @@ class Decoder(srd.Decoder):
                 self.put(self.vmk_meta["s_queue"][0], self.es, self.out_ann,
                          [Ann.VMK, ['VMK header: {}'.format(potential_header)]])
                 self.saving_vmk = True
+                self.vmk = []
 
     def recover_vmk(self, miso):
         """ Check if VMK is releasing """
@@ -284,13 +295,12 @@ class Decoder(srd.Decoder):
         else:
             if len(self.vmk) == 0:
                 self.vmk_meta["vmk_ss"] = self.ss
-            if len(self.vmk) < 32:
-                # Check if the transaction actually got the VMK.
-                # Sometimes, other TPM transactions occurs when recovering the VMK
-                if self._is_vmk_transaction():
-                    self.vmk.append(miso)
-                    self.vmk_meta["vmk_es"] = self.es
-            else:
+            # Check if the transaction actually got the VMK.
+            # Sometimes, other TPM transactions occurs when recovering the VMK
+            if self._is_vmk_transaction():
+                self.vmk.append(miso)
+                self.vmk_meta["vmk_es"] = self.es
+            if len(self.vmk) == 32:
                 self.saving_vmk = False
                 self.put(self.vmk_meta["vmk_ss"], self.vmk_meta["vmk_es"], self.out_ann,
                          [Ann.VMK, ['VMK: {}'.format(''.join('{:02x}'.format(x) for x in self.vmk))]])
@@ -301,10 +311,14 @@ class Decoder(srd.Decoder):
         ptype, mosi, miso = data
 
         if ptype == 'CS-CHANGE':
+            # Without CS# there is one such packet, at the start, with None.
+            self.have_cs = miso is not None
             self.end_current_transaction()
 
         if ptype != 'DATA':
             return
+        if mosi is None:
+            raise ChannelError('MOSI pin required.')
 
         if self.state is None:
             self.state = self.transaction_state(mosi)

@@ -29,6 +29,8 @@
 #include <QDialog>
 #include <QWheelEvent>
 
+class QTimer;
+
 class IKeywordActive{
 public:
     virtual void BeginEditKeyword()=0;
@@ -81,16 +83,26 @@ signals:
 
 public slots:
     void setValue(int v);
+    void endInput();
+
+private slots:
+    void onTextEdited(const QString &text);
 
 private:
-    void keyPressEvent(QKeyEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
+    int limit_value(qlonglong v);
+    void use_value(int v);
+    void show_value();
 
 protected:
     int         _min;
     int         _max;
     bool        _is_number_mode;
     bool        _is_spin_mode;
+
+private:
+    int         _last_value; // The number in use, also while the text is empty.
+    QValidator  *_number_validator;
 };
 
 //---------PopupLineEditInput
@@ -119,11 +131,14 @@ private slots:
 
 protected: 
     void changeEvent(QEvent *event) override;
+    void keyPressEvent(QKeyEvent *event) override;
     void InputRelease();
 
 private:
     KeyLineEdit     *_textInput;
     QWidget         *_line;
+    QTimer          *_move_timer;
+    QString         _old_text;
 };
 
 //---------PopupLineEdit

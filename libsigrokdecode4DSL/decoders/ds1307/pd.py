@@ -48,11 +48,11 @@ DS1307_I2C_ADDRESS = 0x68
 
 def regs_and_bits():
     l = [('reg_' + r.lower(), r + ' register') for r in regs]
-    l += [('bit_' + re.sub('\/| ', '_', b).lower(), b + ' bit') for b in bits]
+    l += [('bit_' + re.sub(r'\/| ', '_', b).lower(), b + ' bit') for b in bits]
     return tuple(l)
 
 a = ['REG_' + r.upper() for r in regs] + \
-    ['BIT_' + re.sub('\/| ', '_', b).upper() for b in bits] + \
+    ['BIT_' + re.sub(r'\/| ', '_', b).upper() for b in bits] + \
     ['READ_DATE_TIME', 'WRITE_DATE_TIME', 'READ_REG', 'WRITE_REG', 'WARNING']
 Ann = SrdIntEnum.from_list('Ann', a)
 
@@ -92,6 +92,9 @@ class Decoder(srd.Decoder):
         self.date = -1
         self.months = -1
         self.years = -1
+        self.ampm = ''
+        self.reg = None     # Register pointer, unknown until it is written
+        self.reg_mask = 0   # Registers accessed in this transfer, one bit each
         self.bits = []
 
     def start(self):
@@ -130,10 +133,12 @@ class Decoder(srd.Decoder):
             self.putd(6, 6, [Ann.BIT_12_24_HOURS, ['12-hour mode', '12h mode', '12h']])
             a = 'PM' if (b & (1 << 5)) else 'AM'
             self.putd(5, 5, [Ann.BIT_AM_PM, [a, a[0]]])
+            self.ampm = ' ' + a
             h = self.hours = bcd2int(b & 0x1f)
             self.putd(4, 0, [Ann.BIT_HOURS, ['Hour: %d' % h, 'H: %d' % h, 'H']])
         else:
             self.putd(6, 6, [Ann.BIT_12_24_HOURS, ['24-hour mode', '24h mode', '24h']])
+            self.ampm = ''
             h = self.hours = bcd2int(b & 0x3f)
             self.putd(5, 0, [Ann.BIT_HOURS, ['Hour: %d' % h, 'H: %d' % h, 'H']])
 
@@ -179,7 +184,7 @@ class Decoder(srd.Decoder):
             'SQWE: %sabled' % s2, 'SQWE: %d' % s, 'S: %d' % s, 'S']])
         self.putd(1, 0, [Ann.BIT_RS, ['Square wave output rate: %s' % r,
             'Square wave rate: %s' % r, 'SQW rate: %s' % r, 'Rate: %s' % r,
-            'RS: %s' % s, 'RS', 'R']])
+            'RS: %d' % (b & 0x03), 'RS', 'R']])
 
     def handle_reg_0x3f(self, b): # RAM (bytes 0x08-0x3f)
         self.putd(7, 0, [Ann.REG_RAM, ['RAM', 'R']])
@@ -187,9 +192,11 @@ class Decoder(srd.Decoder):
 
     def output_datetime(self, cls, rw):
         # TODO: Handle read/write of only parts of these items.
-        d = '%s, %02d.%02d.%4d %02d:%02d:%02d' % (
+        if self.reg_mask & 0x7f != 0x7f:
+            return
+        d = '%s, %02d.%02d.%4d %02d:%02d:%02d%s' % (
             days_of_week[self.days - 1], self.date, self.months,
-            self.years, self.hours, self.minutes, self.seconds)
+            self.years, self.hours, self.minutes, self.seconds, self.ampm)
         self.put(self.ss_block, self.es, self.out_ann,
                  [cls, ['%s date/time: %s' % (rw, d)]])
 
@@ -197,6 +204,7 @@ class Decoder(srd.Decoder):
         r = self.reg if self.reg < 8 else 0x3f
         fn = getattr(self, 'handle_reg_0x%02x' % r)
         fn(b)
+        self.reg_mask |= 1 << self.reg
         # Honor address auto-increment feature of the DS1307. When the
         # address reaches 0x3f, it will wrap around to address 0.
         self.reg += 1
@@ -230,13 +238,21 @@ class Decoder(srd.Decoder):
             self.state = 'GET SLAVE ADDR'
             self.ss_block = ss
         elif self.state == 'GET SLAVE ADDR':
-            # Wait for an address write operation.
-            if cmd != 'ADDRESS WRITE':
+            # Wait for an address operation. A read without a register address
+            # begins at the register after the last one accessed.
+            if cmd not in ('ADDRESS WRITE', 'ADDRESS READ'):
                 return
             if not self.is_correct_chip(databyte):
                 self.state = 'IDLE'
                 return
-            self.state = 'GET REG ADDR'
+            self.reg_mask = 0
+            if cmd == 'ADDRESS WRITE':
+                self.state = 'GET REG ADDR'
+            elif self.reg is None:
+                self.putx([Ann.WARNING, ['Register address not known yet']])
+                self.state = 'IDLE'
+            else:
+                self.state = 'READ RTC REGS2'
         elif self.state == 'GET REG ADDR':
             # Wait for a data write (master selects the slave register).
             if cmd != 'DATA WRITE':
@@ -246,6 +262,7 @@ class Decoder(srd.Decoder):
         elif self.state == 'WRITE RTC REGS':
             # If we see a Repeated Start here, it's an RTC read.
             if cmd == 'START REPEAT':
+                self.reg_mask = 0
                 self.state = 'READ RTC REGS'
                 return
             # Otherwise: Get data bytes until a STOP condition occurs.

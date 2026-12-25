@@ -121,33 +121,31 @@ void LissajousTrace::paint_mid(QPainter &p, int left, int right, QColor fore, QC
             return;
         }
 
-        int left = _border.left();
-        int bottom = _border.bottom();
+        int right = _border.right();
+        int top = _border.top();
         double scale = _border.width() / 255.0;
         uint64_t sample_count = _data->get_sample_count() * min(_percent / 100.0, 1.0);
-        QPointF *points = new QPointF[sample_count];
-        QPointF *point = points;
 
-        if (_xIndex >= channel_num || _yIndex >= channel_num) {
+        if (!_data->has_data(_xIndex) || !_data->has_data(_yIndex)) {
             p.setPen(view::View::Red);
             p.drawText(_border.marginsRemoved(QMargins(10, 30, 10, 30)),
                        L_S(STR_PAGE_DLG, S_ID(IDS_DLG_DATA_SOURCE_ERROR), "Data source error."));
         }
-        else {
-            const uint8_t* chan_data_array[2];
-            chan_data_array[_xIndex] = _data->get_samples(0, sample_count-1, _xIndex);
-            chan_data_array[_yIndex] = _data->get_samples(0, sample_count-1, _yIndex);
+        else if (sample_count > 0) {
+            const uint8_t* dx = _data->get_samples(0, sample_count-1, _xIndex);
+            const uint8_t* dy = _data->get_samples(0, sample_count-1, _yIndex);
 
+            QPointF *points = new QPointF[sample_count];
+            QPointF *point = points;
+
+            // A higher voltage has a smaller value.
             for (uint64_t i = 0; i < sample_count; i++) {
-                const uint8_t* dx = chan_data_array[_xIndex];
-                const uint8_t* dy = chan_data_array[_yIndex];
-
-                *point++ = QPointF(left + dx[i] * scale,
-                                    bottom - dy[i] * scale);
+                *point++ = QPointF(right - dx[i] * scale,
+                                    top + dy[i] * scale);
             }
 
             p.setPen(view::View::Blue);
-            p.drawPolyline(points, point - points);
+            draw_polyline(p, points, point - points);
             delete[] points;
         }
     }

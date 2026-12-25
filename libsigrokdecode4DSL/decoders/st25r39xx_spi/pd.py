@@ -34,6 +34,9 @@ Ann = SrdIntEnum.from_str('Ann', 'BURST_READ BURST_WRITE \
 Pos = namedtuple('Pos', ['ss', 'es'])
 Data = namedtuple('Data', ['mosi', 'miso'])
 
+class ChannelError(Exception):
+    pass
+
 class Decoder(srd.Decoder):
     api_version = 3
     id = 'st25r39xx_spi'
@@ -122,6 +125,7 @@ class Decoder(srd.Decoder):
         c = self.parse_command(pos, b)
         if c is None:
             self.warn(pos, 'Unknown command')
+            self.cmd = None
             return
 
         self.cmd, self.dat, self.min, self.max = c
@@ -201,7 +205,7 @@ class Decoder(srd.Decoder):
                     return ('Read', b, 1, 99999)
                 if b == 0x9F:
                     return ('FIFO Read', b, 1, 99999)
-                if (b >= 0x0C and b <= 0xE8) :
+                if (b >= 0xC0 and b <= 0xE8) :
                     return ('Cmd', b, 0, 0)
                 if b == 0xFB:
                     return ('Space B', b, 0, 0)
@@ -312,7 +316,7 @@ class Decoder(srd.Decoder):
                     # Check if we got the minimum number of data bytes
                     # after the command byte.
                     if len(self.mb) < self.min:
-                        self.warn((ss, ss), 'Missing data bytes')
+                        self.warn(Pos(ss, ss), 'Missing data bytes')
                     elif self.mb:
                         self.finish_command(Pos(self.ss_mb, self.es_mb))
 
@@ -343,9 +347,12 @@ class Decoder(srd.Decoder):
                     # First MISO byte is always the status register.
                     #self.decode_reg(pos, ANN_STATUS, 'STATUS', [miso])
                 else:
-                    self.first = False
                     # First MOSI byte is always the command.
                     self.decode_command(pos, mosi)
+                    # After most direct commands another command of any kind
+                    # can follow without releasing CS# (command chaining).
+                    self.first = self.cmd == 'Cmd' and \
+                        self.dat in dir_cmd and self.dat not in dir_cmd_last
                     # First MISO byte is always the status register.
                     #self.decode_reg(pos, ANN_STATUS, 'STATUS', [miso])
             else:

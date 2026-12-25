@@ -58,6 +58,9 @@ public:
 
     virtual GVariant* get_value();
 
+    // Shows the present value again, after something else than the widget has changed it.
+    virtual void update_widget();
+
 	virtual void commit() = 0;
 
 protected:

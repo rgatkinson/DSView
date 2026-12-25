@@ -48,7 +48,7 @@ START_TEST(test_driver_available)
 	struct sr_dev_driver **drivers;
 
 	drivers = sr_driver_list();
-	fail_unless(drivers != NULL, "No drivers found.");
+	fail_unless(drivers[0] != NULL, "No drivers found.");
 }
 END_TEST
 

@@ -75,6 +75,7 @@ class Decoder(srd.Decoder):
         self.oldpl = 0
         self.oldsamplenum = 0
         self.last_bit_pos = 0
+        self.ss_region = 0
         self.ss_first = 0
         self.first_one = 0
         self.state = 'HEADER'
@@ -100,7 +101,10 @@ class Decoder(srd.Decoder):
         self.out_ann = self.register(srd.OUTPUT_ANN)
 
     def putbit(self, bit, ss, es):
-        self.put(ss, es, self.out_ann, [0, [str(bit)]])
+        # The first pulse counts from sample 0, but the decoded region may begin later.
+        ss = max(ss, self.ss_region)
+        if ss <= es:
+            self.put(ss, es, self.out_ann, [0, [str(bit)]])
         if self.state == 'HEADER':
             if bit == 1:
                 if self.first_one > 0:
@@ -215,6 +219,7 @@ class Decoder(srd.Decoder):
 
         # Initialize internal state from the very first sample.
         (pin,) = self.wait()
+        self.ss_region = self.samplenum
         self.oldpin = pin
         self.last_samplenum = self.samplenum
         self.lastlast_samplenum = self.samplenum

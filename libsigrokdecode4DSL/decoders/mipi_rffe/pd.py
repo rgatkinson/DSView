@@ -138,6 +138,7 @@ class Decoder(srd.Decoder):
         self.Pes = 0
         self.sdata = -1
         self.Pdata = -1
+        self.SA = 0
         self.parity = False
 
         self.isWrite = False
@@ -171,6 +172,8 @@ class Decoder(srd.Decoder):
                 self.Pdata = self.Pdata + (3*(2**(self.Pkey+1)))                 
             if self.cmdkey == 'R0W' :
                 self.Pdata = self.Pdata + (1*(2**(self.Pkey+1))) 
+            # The parity of a Command Frame covers its slave address, too.
+            self.Pdata = self.Pdata + (self.SA << 8)
         while self.Pdata :
             self.parity = not self.parity
             self.Pdata = self.Pdata & (self.Pdata - 1)
@@ -251,6 +254,8 @@ class Decoder(srd.Decoder):
         if cmd != 'P':
             self.Pdata = d
             self.Pkey = key
+        if cmd == 'SA':
+            self.SA = d
         if cmd == 'BC':
             self.BC = d + 1
             if self.cmdkey == 'ERW' or self.cmdkey == 'ERR' :
@@ -333,6 +338,12 @@ class Decoder(srd.Decoder):
                 return
 
         if self.bitcount == 4:      
+            if self.isWrite: # 0001xxxx is no extended register command.
+                self.ss = self.DATAss
+                self.es = self.samplenum
+                self.putx([proto['CMD_WARNINGS'][0], proto['CMD_WARNINGS'][1:]])
+                self.init()
+                return
             if self.sdata :              
                 self.cmdset('ERRL','FIND BTEY_COUNT')
                 return

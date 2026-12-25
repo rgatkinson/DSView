@@ -188,7 +188,7 @@ class Decoder(srd.Decoder):
 
     def handle_transfer(self):
         request_started = 0
-        request_end = self.handshake in ('ACK', 'STALL', 'timeout')
+        request_end = self.handshake in ('ACK', 'STALL', 'timeout', 'no handshake')
         ep = self.transaction_ep
         addr = self.transaction_addr
 
@@ -198,11 +198,21 @@ class Decoder(srd.Decoder):
             if request['type'] in ('SETUP IN', 'SETUP OUT'):
                 request['es'] = self.ss_transaction
                 self.handle_request(0, 1)
+            else:
+                # The rest of a CONTROL request whose SETUP was not seen
+                del self.request[(addr, ep)]
+
+        if self.transaction_type == 'SETUP' and len(self.transaction_data) < 8:
+            self.putr(self.ss_transaction, self.es_transaction,
+                [4, ['ERR: SETUP with %d instead of 8 bytes : %s' %
+                (len(self.transaction_data), self.handshake)]])
+            return
 
         if not (addr, ep) in self.request:
             self.request[(addr, ep)] = {'setup_data': [], 'data': [],
                 'type': None, 'ss': self.ss_transaction, 'es': None,
-                'ss_data': None, 'id': self.request_id, 'addr': addr, 'ep': ep}
+                'ss_data': None, 'id': self.request_id, 'addr': addr, 'ep': ep,
+                'handshake': self.handshake}
             self.request_id += 1
             request_started = 1
         request = self.request[(addr,ep)]
@@ -220,7 +230,7 @@ class Decoder(srd.Decoder):
             self.handle_request(request_started, request_end)
         elif request['type'] in (None, 'BULK OUT') and self.transaction_type == 'OUT':
             request['type'] = 'BULK OUT'
-            if self.handshake == 'ACK':
+            if self.handshake in ('ACK', 'no handshake'):
                 request['data'] += self.transaction_data
             self.handle_request(request_started, request_end)
 
@@ -235,6 +245,10 @@ class Decoder(srd.Decoder):
             else:
                 request['type'] = 'SETUP OUT'
                 self.handle_request(request['wLength'] == 0, 0)
+
+        # CONTROL, later stages: the host repeats what got no handshake
+        elif self.handshake == 'no handshake':
+            return
 
         # CONTROL, DATA stage
         elif request['type'] == 'SETUP IN' and self.transaction_type == 'IN':
@@ -287,7 +301,7 @@ class Decoder(srd.Decoder):
         request = self.request[(addr, ep)]
 
         ss, es, ss_data = request['ss'], request['es'], request['ss_data']
-        if self.in_request_start == 'submit':
+        if self.in_request_start == 'submit' or ss_data is None:
             ss_data = ss
 
         if request_start == 1:
@@ -328,6 +342,12 @@ class Decoder(srd.Decoder):
         pcategory, pname, pinfo = pdata
 
         if pcategory == 'TOKEN':
+            if self.transaction_state == 'DATA RECEIVED':
+                # Isochronous transfers have no handshake (USB 2.0 8.5.5), with
+                # the others it can get lost.
+                self.handshake = 'no handshake'
+                self.transaction_state = 'IDLE'
+                self.handle_transfer()
             if pname == 'SOF':
                 return
             if self.transaction_state == 'TOKEN RECEIVED':
@@ -338,8 +358,8 @@ class Decoder(srd.Decoder):
                 if ss > transaction_timeout:
                     self.es_transaction = transaction_timeout
                     self.handshake = 'timeout'
-                    self.handle_transfer()
                     self.transaction_state = 'IDLE'
+                    self.handle_transfer()
 
             if self.transaction_state != 'IDLE':
                 self.putr(ss, es, [4, ['ERR: received %s token in state %s' %
@@ -364,6 +384,7 @@ class Decoder(srd.Decoder):
                 return
 
             self.transaction_data = pinfo[2]
+            self.es_transaction = es
             self.transaction_state = 'DATA RECEIVED'
 
         elif pcategory == 'HANDSHAKE':

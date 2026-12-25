@@ -148,6 +148,8 @@ struct cmd_zero_info {
     uint8_t trans0;
     uint8_t trans1;
     uint8_t comb_comp;
+    uint8_t digi_fgain0;
+    uint8_t digi_fgain1;
     uint8_t fgain0_code;
     uint8_t fgain1_code;
     uint8_t fgain2_code;

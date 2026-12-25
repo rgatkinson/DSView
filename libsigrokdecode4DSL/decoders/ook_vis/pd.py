@@ -114,15 +114,21 @@ class Decoder(srd.Decoder):
 
             if len(ook) >= preamble_end:
                 preamble_end += int(self.sync_offset) - 1
-                self.ss, self.es = ook[0][0], ook[preamble_end][1]
-                self.putx([line, ['Preamble', 'Pre', 'P']])
+                if preamble_end >= len(ook): # The offset leads out of the packet.
+                    return
+                self.ss = self.es = ook[0][0]
+                if preamble_end >= 0: # Otherwise the sync begins with the packet or before it.
+                    self.es = ook[preamble_end][1]
+                    self.putx([line, ['Preamble', 'Pre', 'P']])
                 self.decode_pos += preamble_end
 
-                if len(ook) > self.decode_pos + int(self.sync_length):
-                    self.ss = self.es
-                    self.es = ook[self.decode_pos + int(self.sync_length)][1]
-                    self.putx([line, ['Sync', 'Syn', 'S']])
-                    self.decode_pos += int(self.sync_length) + 1
+                sync_end = self.decode_pos + int(self.sync_length)
+                if len(ook) > sync_end:
+                    if sync_end >= 0:
+                        self.ss = self.es
+                        self.es = ook[sync_end][1]
+                        self.putx([line, ['Sync', 'Syn', 'S']])
+                    self.decode_pos = sync_end + 1
 
                 ookstring = self.ookstring[self.decode_pos:]
                 rem_nibbles = len(ookstring) // bits
@@ -144,7 +150,7 @@ class Decoder(srd.Decoder):
         self.decode_pos += numbits
 
     def display_all(self):
-        ookstring = ''
+        self.ookstring = ''
         self.decode_pos = 0
         ook = self.decoded
         for i in range(len(ook)):

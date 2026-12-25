@@ -117,6 +117,29 @@ static int GetSizeFrame(int metric)
     return GetSystemMetrics(metric) + GetSystemMetrics(SM_CXPADDEDBORDER);
 }
 
+// The Qt key of a virtual key, or 0 if the main window has no use for it. Letters and digits
+// have the same codes in both, but VK_LEFT, for example, is what Qt calls "%".
+static int GetQtKey(WPARAM vk)
+{
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')){
+        return (int)vk;
+    }
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9){
+        return Qt::Key_0 + (int)(vk - VK_NUMPAD0);
+    }
+
+    switch (vk)
+    {
+        case VK_PRIOR: return Qt::Key_PageUp;
+        case VK_NEXT:  return Qt::Key_PageDown;
+        case VK_LEFT:  return Qt::Key_Left;
+        case VK_RIGHT: return Qt::Key_Right;
+        case VK_UP:    return Qt::Key_Up;
+        case VK_DOWN:  return Qt::Key_Down;
+    }
+    return 0;
+}
+
 static void UninitCapturePowerEvent()
 {
     if (g_hPowerNotification != NULL){
@@ -232,6 +255,10 @@ void WinNativeWidget::SetChildWidget(MainFrame *w)
 
 void WinNativeWidget::ReShowWindow()
 {
+    if (IsMinsized()){
+        return;
+    }
+
     if (IsMaxsized()){
         ShowMax();
     }
@@ -253,28 +280,11 @@ LRESULT CALLBACK WinNativeWidget::WndProc(HWND hWnd, UINT message, WPARAM wParam
 
     switch (message)
     { 
-        case WM_SYSCOMMAND:
-        {
-            if (wParam == SC_KEYMENU)
-            {
-                RECT rc;
-                GetWindowRect(hWnd, &rc);
-                TrackPopupMenu(GetSystemMenu(hWnd, false), TPM_TOPALIGN | TPM_LEFTALIGN, 
-                            rc.left + 5, rc.top + 5, 0, hWnd, NULL);
-            }
-            break;
-        }
         case WM_KEYDOWN:
+        case WM_KEYUP:
         { 
             //enable the hot key.
-            QKeyEvent keyEvent(QEvent::KeyPress, (int)wParam, Qt::NoModifier);
-            QApplication::sendEvent(self->_childWidget->GetBodyView(), &keyEvent);
-            break;
-        }
-        case WM_KEYUP:
-        {   
-            QKeyEvent keyEvent(QEvent::KeyRelease, (int)wParam, Qt::NoModifier);
-            QApplication::sendEvent(self->_childWidget->GetBodyView(), &keyEvent);
+            self->sendKeyToView(message == WM_KEYDOWN, wParam, lParam);
             break;
         }
         case WM_ENTERSIZEMOVE:
@@ -332,7 +342,11 @@ LRESULT CALLBACK WinNativeWidget::WndProc(HWND hWnd, UINT message, WPARAM wParam
         case WM_CLOSE:
         {
             if (self->_childWidget != NULL) {
-                self->_childWidget->close();
+                // An open dialog comes first, as with Qt's own windows. It may be the question
+                // whether to save the data.
+                if (QApplication::activeModalWidget() == NULL){
+                    self->_childWidget->close();
+                }
                 return 0;
             }
             break;
@@ -493,6 +507,29 @@ LRESULT CALLBACK WinNativeWidget::WndProc(HWND hWnd, UINT message, WPARAM wParam
     return DefWindowProc(hWnd, message, wParam, lParam);
 }
 
+// The native window has the keyboard most of the time. It passes the keys on as Qt would send
+// them to the main window if Qt's own window had the keyboard.
+void WinNativeWidget::sendKeyToView(bool pressed, WPARAM wParam, LPARAM lParam)
+{
+    const int key = GetQtKey(wParam);
+
+    if (key == 0 || _childWidget == NULL){
+        return;
+    }
+
+    // An open dialog or menu blocks the main window, but Windows does not know about that.
+    if (QApplication::activeModalWidget() != NULL || QApplication::activePopupWidget() != NULL){
+        return;
+    }
+
+    // Bit 30: the key was down before, so it is being held.
+    const bool isRepeat = pressed && (lParam & 0x40000000) != 0;
+
+    QKeyEvent keyEvent(pressed ? QEvent::KeyPress : QEvent::KeyRelease, key,
+                    QGuiApplication::queryKeyboardModifiers(), QString(), isRepeat);
+    QApplication::sendEvent(_childWidget->GetBodyView(), &keyEvent);
+}
+
 LRESULT WinNativeWidget::hitTest(HWND hWnd, WPARAM wParam, LPARAM lParam)
 {
     int k = GetDevicePixelRatio();
@@ -622,7 +659,8 @@ bool WinNativeWidget::getMonitorWorkArea(HMONITOR hMonitor, int *outWidth, int *
 
 void WinNativeWidget::ResizeChild()
 {
-    if (_childWindow != NULL){ 
+    // A minimized window has no size to fill. It gets one when it is restored.
+    if (_childWindow != NULL && !IsMinsized()){
 
         int k =  GetDevicePixelRatio();
         
@@ -640,12 +678,33 @@ void WinNativeWidget::ResizeChild()
         int h = rc.bottom - rc.top;
   
         if (IsMaxsized()){
-            int borderSizeX = GetSizeFrame(SM_CXSIZEFRAME) - 2;
-            int borderSizeY = GetSizeFrame(SM_CYSIZEFRAME) - 2;
-            x += borderSizeX;
-            y += borderSizeY;
-            w -= borderSizeX * 2;
-            h -= borderSizeY * 2;
+            // Windows makes the window larger than the work area by its frame, which it hides past
+            // the edges. Measure that, as the frame's thickness depends on the scale of the monitor
+            // that the window is on, and GetSizeFrame() knows only that of the main monitor.
+            RECT wnd;
+            GetWindowRect(_hWnd, &wnd);
+            RECT work = GetMonitorArea(MonitorFromWindow(_hWnd, MONITOR_DEFAULTTONEAREST), false);
+
+            int left = work.left - wnd.left;
+            int top = work.top - wnd.top;
+            int right = wnd.right - work.right;
+            int bottom = wnd.bottom - work.bottom;
+
+            if (work.right <= work.left){ // The monitor is gone.
+                left = right = GetSizeFrame(SM_CXSIZEFRAME);
+                top = bottom = GetSizeFrame(SM_CYSIZEFRAME);
+            }
+
+            // Leave no gap: the child covers 2 pixels of the frame.
+            left = qMax(left - 2, 0);
+            top = qMax(top - 2, 0);
+            right = qMax(right - 2, 0);
+            bottom = qMax(bottom - 2, 0);
+
+            x += left;
+            y += top;
+            w -= left + right;
+            h -= top + bottom;
         }
 
         MoveWindow(_childWindow, x, y, w + 1 , h + 1 , 1);
@@ -790,7 +849,7 @@ bool WinNativeWidget::IsMinsized()
     WINDOWPLACEMENT wp;
     wp.length = sizeof(WINDOWPLACEMENT);
     GetWindowPlacement(_hWnd, &wp);
-    return wp.showCmd == SW_MINIMIZE;
+    return wp.showCmd == SW_SHOWMINIMIZED;
 }
 
 bool WinNativeWidget::IsNormalsized()

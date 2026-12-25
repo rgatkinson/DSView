@@ -207,7 +207,8 @@ class Decoder(srd.Decoder):
     def get_parity_bit(self, signal):
         self.paritybit = signal
 
-        if parity_ok(self.options['parity_type'], self.paritybit,
+        if self.options['parity_check'] == 'no' or \
+           parity_ok(self.options['parity_type'], self.paritybit,
                      self.datavalue, self.options['num_data_bits']):
             self.putg([2, ['Parity bit', 'Parity', 'P']])
         else:
@@ -221,13 +222,19 @@ class Decoder(srd.Decoder):
     def get_stop_bits(self, signal):
         self.stopbit1 = signal
 
+        # The sample is in the middle of the stop bit.
+        halfbit = self.bit_width / 2.0
+        if self.options['num_stop_bits'] == 0.5:
+            halfbit /= 2.0
+        ss, es = self.samplenum - floor(halfbit), self.samplenum + ceil(halfbit)
+
         # Stop bits must be 1. If not, we report an error.
         if self.stopbit1 != 1:
-            self.putg([5, ['Frame error', 'Frame err', 'FE']])
+            self.putgse(ss, es, [5, ['Frame error', 'Frame err', 'FE']])
             self.frame_valid = False
 
         if self.options['anno_startstop'] == 'yes':
-            self.putg([2, ['Stop bit', 'Stop', 'T']])
+            self.putgse(ss, es, [4, ['Stop bit', 'Stop', 'T']])
 
         # Pass the complete UART frame to upper layers.
         es = self.samplenum + ceil(self.bit_width / 2.0)
@@ -250,6 +257,9 @@ class Decoder(srd.Decoder):
         elif state == 'GET STOP BITS':
             bitnum = 1 + self.options['num_data_bits']
             bitnum += 0 if self.options['parity_type'] == 'none' else 1
+            # The middle of half a stop bit comes a quarter of a bit earlier.
+            if self.options['num_stop_bits'] == 0.5:
+                bitnum -= 0.25
         want_num = ceil(self.get_sample_point(bitnum))
         return {'skip': want_num - self.samplenum}
 

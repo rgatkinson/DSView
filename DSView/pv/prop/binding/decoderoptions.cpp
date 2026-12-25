@@ -62,6 +62,12 @@ DecoderOptions::DecoderOptions(pv::data::DecoderStack* decoder_stack, data::deco
 		const srd_decoder_option *const opt =
 			(srd_decoder_option*)l->data;
 
+		// The UART decoders don't read it. How their data are shown is chosen in the list of
+		// decoders.
+		if (strcmp(opt->id, "format") == 0
+			&& (strcmp(dec->id, "0:uart") == 0 || strcmp(dec->id, "1:uart") == 0))
+			continue;
+
 		const char *desc_str = NULL;
 		const char *lang_str = NULL;
 
@@ -88,7 +94,7 @@ DecoderOptions::DecoderOptions(pv::data::DecoderStack* decoder_stack, data::deco
 		if (opt->values)
             prop = bind_enum(name, opt, getter, setter);
 		else if (g_variant_is_of_type(opt->def, G_VARIANT_TYPE("d")))
-            prop = new Double(name, name, 2, "",none, none, getter, setter);
+            prop = new Double(name, name, 2, "", make_pair(-999999.99, 999999.99), none, getter, setter);
 		else if (g_variant_is_of_type(opt->def, G_VARIANT_TYPE("x")))
 			prop = new Int(name, name, "", none, getter, setter);
 		else if (g_variant_is_of_type(opt->def, G_VARIANT_TYPE("s")))
@@ -98,6 +104,12 @@ DecoderOptions::DecoderOptions(pv::data::DecoderStack* decoder_stack, data::deco
 
 		_properties.push_back(prop);
 	}
+}
+
+DecoderOptions::~DecoderOptions()
+{
+	for (auto &change : _changes)
+		g_variant_unref(change.second);
 }
 
 Property* DecoderOptions::bind_enum(
@@ -150,8 +162,20 @@ GVariant* DecoderOptions::getter(const char *id)
 
 void DecoderOptions::setter(const char *id, GVariant *value)
 {
+	g_variant_ref_sink(value);
+
+	GVariant *&change = _changes[id];
+	if (change)
+		g_variant_unref(change);
+	change = value;
+}
+
+void DecoderOptions::apply_changes()
+{
 	assert(_decoder);
-	_decoder->set_option(id, value);
+
+	for (auto &change : _changes)
+		_decoder->set_option(change.first.c_str(), change.second);
 }
 
 } // binding

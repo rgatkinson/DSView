@@ -120,7 +120,7 @@ QString Ruler::format_freq(double period, unsigned int precision)
     } else {
         const int order = ceil(log10f(period));
         assert(order >= FirstSIPrefixPower);
-        const int prefix = ceil((order - FirstSIPrefixPower) / 3.0f);
+        const int prefix = min((int)ceil((order - FirstSIPrefixPower) / 3.0f), (int)countof(FreqPrefixes) - 1);
         const double multiplier = pow(10.0, max(-prefix * 3.0 - FirstSIPrefixPower, 0.0));
 
         /*
@@ -209,6 +209,9 @@ TimeMarker* Ruler::get_grabbed_cursor()
 
 void Ruler::set_grabbed_cursor(TimeMarker *grabbed_marker)
 {
+    if (_grabbed_marker)
+        _grabbed_marker->set_grabbed(false);
+
     _grabbed_marker = grabbed_marker;
     _grabbed_marker->set_grabbed(true);
 }
@@ -218,6 +221,11 @@ void Ruler::rel_grabbed_cursor()
     if (_grabbed_marker) {
         _grabbed_marker->set_grabbed(false);
         _grabbed_marker = NULL;
+
+        // Either the ruler or the waveform view may have picked it up. For both it is over.
+        _hitCursor = false;
+        _curs_moved = false;
+        _view.get_time_view()->end_cursor_move();
     }
 }
 
@@ -260,15 +268,14 @@ void Ruler::mouseMoveEvent(QMouseEvent *e)
     (void)e;
 
     if (_grabbed_marker) {
-        int msx = _view.hover_point().x();
-        if (msx < 0)
-            msx = 0;   
-        int body_width = _view.get_body_width();
-        if (msx > body_width)
-            msx = body_width;
-
+        const int msx = _view.limit_to_view(_view.hover_point().x());
         uint64_t index = _view.pixel2index(msx);
         _grabbed_marker->set_index(index);
+
+        if (_grabbed_marker == _view.get_search_cursor()) {
+            _view.set_search_pos(index, false);
+        }
+
         _view.cursor_moving();
         _curs_moved = true;
     }
@@ -292,10 +299,13 @@ void Ruler::mousePressEvent(QMouseEvent *event)
 
         if (!_cursor_sel_visible && cursor_list.size()) {
             _view.show_cursors(true);
-            auto i = cursor_list.begin();
+            const bool has_hoff = _view.session().is_stopped_status();
 
-            while (i != cursor_list.end()) {
-                const QRect cursor_rect((*i)->get_label_rect(rect(), visible));
+            // The last label is painted on top.
+            auto i = cursor_list.rbegin();
+
+            while (i != cursor_list.rend()) {
+                const QRect cursor_rect((*i)->get_label_rect(rect(), visible, has_hoff));
                 if ((*i)->get_close_rect(cursor_rect).contains(event->pos())) {
                     _view.del_cursor(*i);
 
@@ -333,16 +343,9 @@ void Ruler::mouseReleaseEvent(QMouseEvent *event)
                 } 
                 else {
                     int overCursor;
-                    int msx = _cursor_sel_x;
-                    if (msx < 0)
-                        msx = 0;
-                    
-                    int body_width = _view.get_body_width();
-                    if (msx > body_width)
-                        msx = body_width;
-
+                    const int msx = _view.limit_to_view(_cursor_sel_x);
                     auto &cursor_list = _view.get_cursorList();
-                    uint64_t index = _view.pixel2index(_cursor_sel_x);
+                    uint64_t index = _view.pixel2index(msx);
                     overCursor = in_cursor_sel_rect(event->pos());
 
                     if (overCursor == 0) {
@@ -377,8 +380,6 @@ void Ruler::mouseReleaseEvent(QMouseEvent *event)
 
         if (_curs_moved && _grabbed_marker) {
             rel_grabbed_cursor();
-            _hitCursor = false;
-            _curs_moved = false;
             _view.cursor_moved();
         }
 
@@ -449,7 +450,7 @@ void Ruler::draw_logic_tick_mark(QPainter &p)
 
     const int order = (int)floorf(log10f(scale * _view.get_view_width()));
     //const double order_decimal = pow(10, order);
-    const unsigned int prefix = (order - FirstSIPrefixPower) / 3;
+    const unsigned int prefix = min((order - FirstSIPrefixPower) / 3, (int)countof(SIPrefixes) - 1);
     _cur_prefix = prefix;
     assert(prefix < countof(SIPrefixes));
     typical_width = p.boundingRect(0, 0, INT_MAX, INT_MAX,
@@ -472,7 +473,7 @@ void Ruler::draw_logic_tick_mark(QPainter &p)
     const double minor_tick_period = tick_period / MinPeriodScale;
     const int minor_order = (int)floorf(log10f(minor_tick_period));
     //const double minor_order_decimal = pow(10, minor_order);
-    const unsigned int minor_prefix = (minor_order - FirstSIPrefixPower) / 3;
+    const unsigned int minor_prefix = min((minor_order - FirstSIPrefixPower) / 3, (int)countof(SIPrefixes) - 1);
     assert(minor_prefix < countof(SIPrefixes));
 
     const double first_major_division =
@@ -537,17 +538,6 @@ void Ruler::draw_logic_tick_mark(QPainter &p)
     for (auto cursor : cursor_list)
     {
         cursor->paint_label(p, rect(), prefix, bWorkStoped);
-    }
-
-    if (cursor_list.size()) {
-        auto i = cursor_list.begin();
-        int index = 1;
-
-        while (i != cursor_list.end()) {
-            (*i)->paint_label(p, rect(), prefix, bWorkStoped);
-            index++;
-            i++;
-        }
     }
 
     if (_view.trig_cursor_shown()) {

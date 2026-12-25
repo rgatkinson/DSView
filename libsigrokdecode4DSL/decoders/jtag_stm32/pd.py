@@ -166,6 +166,7 @@ class Decoder(srd.Decoder):
 
     def reset(self):
         self.state = 'IDLE'
+        self.reg_size = 0
         self.samplenums = None
 
     def start(self):
@@ -181,7 +182,10 @@ class Decoder(srd.Decoder):
         self.putx([0, ['BYPASS: ' + bits]])
 
     def handle_reg_idcode(self, cmd, bits):
-        bits = bits[1:]
+        # The ID code is complete even if the bit of the BS TAP is missing.
+        has_bs_bit = len(bits) > 32
+        if has_bs_bit:
+            bits = bits[1:]
 
         id_hex, manuf, ver, part = decode_device_id_code(bits)
         cc = '0x%x' % int('0b' + bits[-12:-8], 2)
@@ -193,7 +197,8 @@ class Decoder(srd.Decoder):
         self.putf(1, 11, [1, ['Manufacturer: %s' % manuf, 'Manuf', 'M']])
         self.putf(12, 27, [1, ['Part: %s' % part, 'Part', 'P']])
         self.putf(28, 31, [1, ['Version: %s' % ver, 'Version', 'V']])
-        self.putf(32, 32, [1, ['BYPASS (BS TAP)', 'BS', 'B']])
+        if has_bs_bit:
+            self.putf(32, 32, [1, ['BYPASS (BS TAP)', 'BS', 'B']])
 
         self.putx([2, ['IDCODE: %s (%s: %s/%s)' % \
                   decode_device_id_code(bits)]])
@@ -210,13 +215,15 @@ class Decoder(srd.Decoder):
 
     def handle_reg_abort(self, cmd, bits):
         bits = bits[1:]
-        # Bits[31:1]: reserved. Bit[0]: DAPABORT.
-        a = '' if (bits[0] == '1') else 'No '
-        s = 'DAPABORT = %s: %sDAP abort generated' % (bits[0], a)
+        # Bits[34:3] = DATA[31:0], of which DATA[31:1] is reserved and DATA[0]
+        # is DAPABORT. Bits[2:0] are A[3:2] and RnW, as in DPACC/APACC.
+        abort = bits[-4:-3]
+        a = '' if (abort == '1') else 'No '
+        s = 'DAPABORT = %s: %sDAP abort generated' % (abort, a)
         self.putx([2, [s]])
 
         # Warn if DAPABORT[31:1] contains non-zero bits.
-        if (bits[:-1] != ('0' * 31)):
+        if '1' in bits[:-4]:
             self.putx([3, ['WARNING: DAPABORT[31:1] reserved!']])
 
     def handle_reg_unknown(self, cmd, bits):
@@ -238,32 +245,38 @@ class Decoder(srd.Decoder):
             # The STM32F10xxx has two serially connected JTAG TAPs, the
             # boundary scan tap (5 bits) and the Cortex-M3 TAP (4 bits).
             # See UM 31.5 "STM32F10xxx JTAG TAP connection" for details.
-            self.state = ir.get(val[5:9], ['UNKNOWN', 0])[0]
+            self.state, self.reg_size = ir.get(val[5:9], ['UNKNOWN', 0])
+            if len(val) < 9:
+                self.putx([3, ['WARNING: IR scan too short, %d of 9 bits!' % len(val)]])
+                return
             bstap_ir = bs_ir.get(val[:5], ['UNKNOWN', 0])[0]
             self.putf(4, 8, [1, ['IR (BS TAP): ' + bstap_ir]])
             self.putf(0, 3, [1, ['IR (M3 TAP): ' + self.state]])
             self.putx([2, ['IR: %s' % self.state]])
 
-        # State machine
-        if self.state == 'BYPASS':
+        # State machine. An instruction stays selected until the next IR scan or a reset.
+        if cmd == 'NEW STATE':
+            if val == 'TEST-LOGIC-RESET':
+                self.state = 'IDLE'
+        elif self.state != 'IDLE' and cmd in ('DR TDI', 'DR TDO') and len(val) < self.reg_size:
+            # Not the whole register. The state stays, as the instruction does.
+            if cmd == 'DR TDI':
+                self.putx([3, ['WARNING: %s scan too short, %d of %d bits!' % (self.state, len(val), self.reg_size)]])
+        elif self.state in ('BYPASS', 'ABORT'):
             # Here we're interested in incoming bits (TDI).
             if cmd != 'DR TDI':
                 return
             handle_reg = getattr(self, 'handle_reg_%s' % self.state.lower())
             handle_reg(cmd, val)
-            self.state = 'IDLE'
-        elif self.state in ('IDCODE', 'ABORT', 'UNKNOWN'):
+        elif self.state in ('IDCODE', 'UNKNOWN'):
             # Here we're interested in outgoing bits (TDO).
             if cmd != 'DR TDO':
                 return
             handle_reg = getattr(self, 'handle_reg_%s' % self.state.lower())
             handle_reg(cmd, val)
-            self.state = 'IDLE'
         elif self.state in ('DPACC', 'APACC'):
             # Here we're interested in incoming and outgoing bits (TDI/TDO).
             if cmd not in ('DR TDI', 'DR TDO'):
                 return
             handle_reg = getattr(self, 'handle_reg_%s' % self.state.lower())
             handle_reg(cmd, val)
-            if cmd == 'DR TDO': # Assumes 'DR TDI' comes before 'DR TDO'.
-                self.state = 'IDLE'

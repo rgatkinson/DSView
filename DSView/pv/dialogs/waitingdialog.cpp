@@ -24,15 +24,15 @@
 
 #include <QMovie>
 #include <QAbstractButton>
-#include <QFuture>
-#include <QProgressDialog>
-#include <QtConcurrent/QtConcurrent>
 #include <QVBoxLayout>
+#include <chrono>
+#include <thread>
 
 #include "../view/trace.h"
 #include "../view/dsosignal.h"
 #include "../config/appconfig.h"
 #include "../ui/langresource.h"
+#include "../ui/msgbox.h"
 #include "../appcontrol.h"
 
 using namespace boost;
@@ -52,6 +52,7 @@ WaitingDialog::WaitingDialog(QWidget *parent, SigSession *session, int key) :
         Qt::Horizontal, this)
 {
     _device_agent = _session->get_device();
+    _is_device_updated = false;
 
     this->setFixedSize((GIF_WIDTH+2*TIP_WIDTH)*1.2, (GIF_HEIGHT+2*TIP_HEIGHT)*4);
     this->setWindowOpacity(0.7);
@@ -67,7 +68,7 @@ WaitingDialog::WaitingDialog(QWidget *parent, SigSession *session, int key) :
 
     QString iconPath = GetIconPath();
     label = new QLabel(this);
-    movie = new QMovie(iconPath+"/wait.gif");
+    movie = new QMovie(iconPath+"/wait.gif", QByteArray(), this);
     label->setMovie(movie);
     label->setAlignment(Qt::AlignCenter);
 
@@ -77,7 +78,7 @@ WaitingDialog::WaitingDialog(QWidget *parent, SigSession *session, int key) :
     tips->setAlignment(Qt::AlignCenter);
 
     index = 0;
-    timer = new QTimer();
+    timer = new QTimer(this);
     connect(timer, SIGNAL(timeout()), this, SLOT(changeText()));
     connect(&_button_box, SIGNAL(accepted()), this, SLOT(accept()));
     connect(&_button_box, SIGNAL(rejected()), this, SLOT(reject()));
@@ -105,24 +106,12 @@ void WaitingDialog::accept()
     timer->stop();
     QDialog::accept();
 
-    QFuture<void> future;
-    future = QtConcurrent::run([&]{
-        _device_agent->set_config_bool(SR_CONF_ZERO_SET, true);
+    const bool is_saved = do_device_work(L_S(STR_PAGE_DLG, S_ID(IDS_DLG_SAVE_CALIBRATION_RESULTS), "Save calibration results... It can take a while."), [this]{
+        return _device_agent->set_config_bool(SR_CONF_ZERO_SET, true);
     });
 
-    Qt::WindowFlags flags = Qt::CustomizeWindowHint;
-    QProgressDialog dlg(L_S(STR_PAGE_DLG, S_ID(IDS_DLG_SAVE_CALIBRATION_RESULTS), "Save calibration results... It can take a while."),
-                        L_S(STR_PAGE_DLG, S_ID(IDS_DLG_CANCEL), "Cancel"),0,0,this,flags);
-    dlg.setWindowModality(Qt::WindowModal);
-    dlg.setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint | Qt::WindowSystemMenuHint |
-                       Qt::WindowMinimizeButtonHint | Qt::WindowMaximizeButtonHint);
-    dlg.setCancelButton(NULL);
-
-    QFutureWatcher<void> watcher;
-    connect(&watcher,SIGNAL(finished()),&dlg,SLOT(cancel()));
-    watcher.setFuture(future);
-
-    dlg.exec();
+    if (is_saved == false)
+        MsgBox::Show(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_SAVE_CALIBRATION_FAILED), "Failed to save the calibration in the device!"));
 }
 
 void WaitingDialog::reject()
@@ -133,31 +122,17 @@ void WaitingDialog::reject()
     timer->stop();
     QDialog::reject();
 
-    QFuture<void> future;
-    future = QtConcurrent::run([&]{
+    do_device_work(L_S(STR_PAGE_DLG, S_ID(IDS_DLG_LOAD_CURRENT_SETTING), "Load current setting... It can take a while."), [this]() -> bool {
         _device_agent->set_config_bool(_key, false);
-        _device_agent->set_config_bool(SR_CONF_ZERO_LOAD, true);
+        return _device_agent->set_config_bool(SR_CONF_ZERO_LOAD, true);
     });
-
-    Qt::WindowFlags flags = Qt::CustomizeWindowHint;
-    QProgressDialog dlg(L_S(STR_PAGE_DLG, S_ID(IDS_DLG_LOAD_CURRENT_SETTING), "Load current setting... It can take a while."),
-                        L_S(STR_PAGE_DLG, S_ID(IDS_DLG_CANCEL), "Cancel"),0,0,this,flags);
-    dlg.setWindowModality(Qt::WindowModal);
-    dlg.setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint | Qt::WindowSystemMenuHint |
-                       Qt::WindowMinimizeButtonHint | Qt::WindowMaximizeButtonHint);
-    dlg.setCancelButton(NULL);
-
-    QFutureWatcher<void> watcher;
-    connect(&watcher,SIGNAL(finished()),&dlg,SLOT(cancel()));
-    watcher.setFuture(future);
-
-    dlg.exec();
 }
 
 void WaitingDialog::stop()
 {
     using namespace Qt;
 
+    _is_device_updated = true;
     movie->stop();
     timer->stop();
     QDialog::reject();

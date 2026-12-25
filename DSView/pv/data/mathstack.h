@@ -127,6 +127,7 @@ public:
         uint64_t start, uint64_t end, float min_length);
 
     void calc_math(uint64_t mathFactor);
+    void update_math(uint64_t mathFactor);
     void reallocate_envelope(Envelope &e);
     void append_to_envelope_level(bool header);
 
@@ -141,6 +142,11 @@ private:
     uint64_t _sample_num;
     uint64_t _total_sample_num;
     math_state _math_state;
+
+    // The factors that _math was computed with.
+    uint64_t _factor1;
+    uint64_t _factor2;
+    uint64_t _math_factor;
 
     struct Envelope _envelope_level[ScaleStepCount];
     std::vector<double> _math;

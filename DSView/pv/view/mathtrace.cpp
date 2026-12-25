@@ -62,6 +62,7 @@ MathTrace::MathTrace(bool enable,data::MathStack *math_stack,
 MathTrace::~MathTrace()
 {
     DESTROY_OBJECT(_math_stack);
+    DESTROY_OBJECT(_vDial);
 }
 
 bool MathTrace::enabled()
@@ -102,6 +103,9 @@ void MathTrace::update_vDial()
     auto k = _math_stack->default_factor();
     _vDial->set_value(v);
     _vDial->set_factor(k);
+
+    // The stored values depend on the factors.
+    _math_stack->update_math(k);
 }
 
 void MathTrace::go_vDialPre()
@@ -289,10 +293,11 @@ void MathTrace::paint_trace(QPainter &p,
 
         double top = get_view_rect().top();
         double bottom = get_view_rect().bottom();
-        float x = (start / samples_per_pixel - pixels_offset) + left + _view->trig_hoff()/samples_per_pixel;
+        const double start_x = (start / samples_per_pixel - pixels_offset) + left + _view->trig_hoff()/samples_per_pixel;
         double  pixels_per_sample = 1.0/samples_per_pixel;
 
         for (int64_t index = 0; index < sample_count; index++) {
+            const double x = start_x + index * pixels_per_sample;
             const float y = min(max(top, zeroY - (values[index] * _scale)), bottom);
             if (x > get_view_rect().right()) {
                 point--;
@@ -302,10 +307,9 @@ void MathTrace::paint_trace(QPainter &p,
                 break;
             }
             *point++ = QPointF(x, y);
-            x += pixels_per_sample;
         }
 
-        p.drawPolyline(points, point - points);
+        draw_polyline(p, points, point - points);
         delete[] points;
     }
 }
@@ -375,15 +379,31 @@ void MathTrace::paint_type_options(QPainter &p, int right, const QPoint pt, QCol
     p.setRenderHint(QPainter::Antialiasing, false);
 }
 
-bool MathTrace::mouse_wheel(int right, const QPoint pt, const int shift)
+bool MathTrace::mouse_press(int right, const QPoint pt)
+{
+    int y = get_y();
+    const QRectF vDial_rect = get_rect(DSO_VDIAL, y, right);
+
+    if (enabled() && vDial_rect.contains(pt) && pt.x() > vDial_rect.center().x()) {
+        if (pt.y() > vDial_rect.center().y())
+            go_vDialNext();
+        else
+            go_vDialPre();
+        return true;
+    }
+    return false;
+}
+
+bool MathTrace::mouse_wheel(int right, const QPoint pt, const double shift)
 {
     int y = get_y();
     const QRectF vDial_rect = get_rect(DSO_VDIAL, y, right);
 
     if (vDial_rect.contains(pt)) {
-        if (shift > 0.5)
+        const int step = _vDial->wheel_step(shift);
+        if (step > 0)
             go_vDialPre();
-        else if (shift < -0.5)
+        else if (step < 0)
             go_vDialNext();
         return true;
     } else {

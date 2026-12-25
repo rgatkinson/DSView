@@ -21,31 +21,46 @@
 
 #include "dsapplication.h"
 
-#include <QMessageBox>
+#include <QEvent>
+#include "pv/log.h"
+#include "pv/ui/msgbox.h"
+#include "pv/ui/langresource.h"
 
 DSApplication::DSApplication(int &argc, char **argv):
     QApplication(argc, argv)
 {
+    _is_showing_error = false;
 }
 
 bool DSApplication::notify(QObject *receiver_, QEvent *event_)
 {
+    const bool is_paint = event_->type() == QEvent::Paint;
+    QString error;
+
     try {
         return QApplication::notify(receiver_, event_);
     } catch ( std::exception& e ) {
-        QMessageBox msg(NULL);
-        msg.setText(tr("Application Error"));
-        msg.setInformativeText(e.what());
-        msg.setStandardButtons(QMessageBox::Ok);
-        msg.setIcon(QMessageBox::Warning);
-        msg.exec();
+        error = e.what();
     } catch (...) {
-        QMessageBox msg(NULL);
-        msg.setText(tr("Application Error"));
-        msg.setInformativeText(tr("An unexpected error occurred"));
-        msg.setStandardButtons(QMessageBox::Ok);
-        msg.setIcon(QMessageBox::Warning);
-        msg.exec();
+        error = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_UNEXPECTED_ERROR), "An unexpected error occurred");
     }
+
+    dsv_err("Application error: %s", error.toUtf8().data());
+
+    // What can't be painted is painted again when a message box is closed, so the next one
+    // would open at once.
+    if (is_paint || _is_showing_error)
+        return false;
+
+    // An error that keeps repeating itself is shown only once, or the window could not be used.
+    if (error != _last_error || !_last_error_time.isValid() || _last_error_time.elapsed() > 10000)
+    {
+        _is_showing_error = true;
+        MsgBox::Show("", L_S(STR_PAGE_MSG, S_ID(IDS_MSG_APPLICATION_ERROR), "Application Error"), error, NULL, NULL);
+        _is_showing_error = false;
+    }
+
+    _last_error = error;
+    _last_error_time.start();
     return false;
 }

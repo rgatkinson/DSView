@@ -83,7 +83,8 @@ class Decoder(srd.Decoder):
     def decode(self, ss, es, data):
         self.ss, self.es = ss, es
         for (clause45, clause45_addr, is_read, portad, devad, reg) in data:
-            if not is_read:
+            # Clause 22 frames are for other devices on the bus.
+            if not clause45 or not is_read:
                 continue
             if clause45_addr in range(0x8000, 0x807F + 1):
                 self.putx([0, ['CFP NVR 1: Basic ID register', 'NVR1']])

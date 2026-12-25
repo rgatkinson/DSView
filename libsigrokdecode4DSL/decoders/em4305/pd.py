@@ -77,8 +77,9 @@ class Decoder(srd.Decoder):
                           'Unused', 'Unused', 'RF/64',]
         self.encoder = ['not used', 'Manchester', 'Bi-phase', 'not used']
         self.delayed_on = ['No delay', 'Delayed on - BP/8', 'Delayed on - BP/4', 'No delay']
-        self.em4100_decode1_partial = 0
+        self.em4100_decode1_partial = None
         self.cmds = ['Invalid', 'Login', 'Write word', 'Invalid', 'Read word', 'Disable', 'Protect', 'Invalid']
+        self.data_cmd_bits = [0, 50, 57, 0, 0, 50, 50, 0] # Length of the commands with data
 
     def metadata(self, key, value):
         if key == srd.SRD_CONF_SAMPLERATE:
@@ -90,12 +91,15 @@ class Decoder(srd.Decoder):
         self.ffs = self.options['first_field_stop'] * self.field_clock
         self.writegap = self.options['w_gap'] * self.field_clock
         self.nogap = 300 * self.field_clock
+        self.max_ones = 17 * self.womax
 
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
 
     def decode_config(self, idx):
-        bitrate = self.get_3_bits(idx+2)
+        # As all words, the configuration is sent with the lowest bit first.
+        bitrate = self.bits_pos[idx+2][0]<<0 | self.bits_pos[idx+3][0]<<1 | \
+                 self.bits_pos[idx+4][0]<<2
         self.put(self.bits_pos[idx][1], self.bits_pos[idx+5][2],
                  self.out_ann, [10, ['Data rate: ' + \
                  self.br_string[bitrate], self.br_string[bitrate]]])
@@ -109,8 +113,8 @@ class Decoder(srd.Decoder):
         self.put(self.bits_pos[idx+13][1], self.bits_pos[idx+14][2],
                  self.out_ann, [10, ['Delayed on: ' + \
                  self.delayed_on[delay_on], self.delayed_on[delay_on]]])
-        lwr = self.bits_pos[idx+15][0]<<3 | self.bits_pos[idx+16][0]<<2 | \
-                 self.bits_pos[idx+18][0]<<1 | self.bits_pos[idx+19][0]<<0
+        lwr = self.bits_pos[idx+15][0]<<0 | self.bits_pos[idx+16][0]<<1 | \
+                 self.bits_pos[idx+18][0]<<2 | self.bits_pos[idx+19][0]<<3
         self.put(self.bits_pos[idx+15][1], self.bits_pos[idx+19][2],
                  self.out_ann, [10, ['Last default read word: %d' % lwr, 'LWR: %d' % lwr, '%d' % lwr]])
         self.put(self.bits_pos[idx+20][1], self.bits_pos[idx+20][2],
@@ -154,11 +158,11 @@ class Decoder(srd.Decoder):
                  self.out_ann, [10, ['Partial nibble']])
 
     def em4100_decode2(self, idx):
-        if self.em4100_decode1_partial != 0:
+        if self.em4100_decode1_partial is not None:
             bits = self.em4100_decode1_partial + self.bits_pos[idx][0]
             self.put(self.bits_pos[idx][1], self.bits_pos[idx][2],
                      self.out_ann, [10, ['%X' % bits]])
-            self.em4100_decode1_partial = 0
+            self.em4100_decode1_partial = None
         else:
             self.put(self.bits_pos[idx][1], self.bits_pos[idx][2],
                      self.out_ann, [10, ['Partial nibble']])
@@ -184,8 +188,7 @@ class Decoder(srd.Decoder):
     def get_8_bits(self, idx):
         retval = 0
         for i in range(0, 8):
-            retval <<= 1
-            retval |= self.bits_pos[i+idx][0]
+            retval |= self.bits_pos[i+idx][0]<<i
         return retval
 
     def get_3_bits(self, idx):
@@ -261,7 +264,7 @@ class Decoder(srd.Decoder):
 
             if cmd == 1:
                 password = self.get_32_bits(5)
-                self.put(self.bits_pos[12][1], self.bits_pos[46][2], self.out_ann,
+                self.put(self.bits_pos[5][1], self.bits_pos[39][2], self.out_ann,
                      [10, ['Login password: %X' % password]])
 
         if self.bit_nr == 57:
@@ -320,6 +323,15 @@ class Decoder(srd.Decoder):
 
         self.bit_nr = 0
 
+    # A field that stays on means the end of a command, or ones in a command with data. Up
+    # to 16 of them can follow each other, the parity bits don't allow more, and then a zero.
+    def is_run_of_ones(self, on_time):
+        if self.bit_nr < 4:
+            incomplete = self.bit_nr > 0
+        else:
+            incomplete = self.bit_nr < self.data_cmd_bits[self.get_3_bits(1)]
+        return incomplete and on_time < self.max_ones
+
     def add_bits_pos(self, bit, ss_bit, es_bit):
         if self.bit_nr < 70:
             self.bits_pos[self.bit_nr][0] = bit
@@ -331,10 +343,12 @@ class Decoder(srd.Decoder):
         if not self.samplerate:
             raise SamplerateError('Cannot decode without samplerate.')
 
-        # Initialize internal state.
+        # Initialize internal state from the very first sample, which is not
+        # sample 0 if only a region is decoded.
+        self.wait()
         self.last_samplenum = self.samplenum
-        self.oldsamplenum = 0
-        self.old_gap_end = 0
+        self.oldsamplenum = self.samplenum
+        self.old_gap_end = self.samplenum
         self.gap_detected = 0
         self.bit_nr = 0
 
@@ -349,7 +363,8 @@ class Decoder(srd.Decoder):
             if self.state == 'FFS_DETECTED':
                 if pl > self.writegap:
                     self.gap_detected = 1
-                if (self.last_samplenum - self.old_gap_end) > self.nogap:
+                if (self.last_samplenum - self.old_gap_end) > self.nogap \
+                        and (pl > self.ffs or not self.is_run_of_ones(self.last_samplenum - self.old_gap_end)):
                     self.gap_detected = 0
                     self.state = 'FFS_SEARCH'
                     self.put(self.old_gap_end, self.last_samplenum,
@@ -371,7 +386,8 @@ class Decoder(srd.Decoder):
                              self.out_ann, [0, ['0']])
                     self.add_bits_pos(0, self.old_gap_end, self.samplenum)
                 if (self.last_samplenum - self.old_gap_end) > self.womax \
-                        and (self.last_samplenum-self.old_gap_end) < self.nogap:
+                        and ((self.last_samplenum-self.old_gap_end) < self.nogap
+                        or self.is_run_of_ones(self.last_samplenum - self.old_gap_end)):
                     # One or more 1 bits
                     one_bits = (int)((self.last_samplenum - self.old_gap_end) / self.womax)
                     for ox in range(0, one_bits):

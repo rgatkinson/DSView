@@ -47,7 +47,7 @@ class Decoder(srd.Decoder):
         {'id': 'channels', 'desc': 'Channels per frame', 'default': MAX_CHANNELS,
             'values': tuple(range(1, MAX_CHANNELS + 1)), 'idn':'dec_tdm_audio_opt_channels' },
         {'id': 'edge', 'desc': 'Clock edge to sample on', 'default': 'rising', 'values': ('rising', 'falling') , 'idn':'dec_tdm_audio_opt_edge'},
-        {'id': 'sampling edge', 'desc': 'Sampling Edge', 'default': 'first edge', 'values': ('first edge', 'second edge'), 'idn':'dec_tdm_audio_opt_sampling_edge'},
+        {'id': 'sampling edge', 'desc': 'Sampling Edge', 'default': 'second edge', 'values': ('first edge', 'second edge'), 'idn':'dec_tdm_audio_opt_sampling_edge'},
     )
     annotations = tuple(('ch%d' % i, 'Ch%d' % i) for i in range(MAX_CHANNELS))
     annotation_rows = tuple(('ch%d-vals' % i, 'Ch%d' % i, (i,)) for i in range(MAX_CHANNELS))
@@ -74,9 +74,13 @@ class Decoder(srd.Decoder):
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
         self.bitdepth = self.options['bps']
+        self.channels = self.options['channels']
         self.edge = self.options['edge']
 
     def decode(self):
+        # A frame sync that is high from the first sample on began before it.
+        clock, self.lastframe, data = self.wait()
+
         while True:
             # Wait for edge of clock (sample on rising/falling edge).
             clock, frame, data = self.wait({0: self.edge[0]})
@@ -100,9 +104,13 @@ class Decoder(srd.Decoder):
                     
                     ch = self.channel % self.channels
 
-                    self.put(self.ss_block, self.samplenum, self.out_ann,
-                             [ch, ['%s: %s' % (c1, v), '%s: %s' % (c2, v),
-                                   '%s: %s' % (c3, v)]])
+                    # The clocks after the last channel of a frame are unused.
+                    # With the most channels that can be chosen there may still be
+                    # more in the frame, they go to the first rows again.
+                    if self.channel < self.channels or self.channels == MAX_CHANNELS:
+                        self.put(self.ss_block, self.samplenum, self.out_ann,
+                                 [ch, ['%s: %s' % (c1, v), '%s: %s' % (c2, v),
+                                       '%s: %s' % (c3, v)]])
 
                     self.data = 0
                     self.ss_block = self.samplenum
@@ -115,13 +123,15 @@ class Decoder(srd.Decoder):
             
             if frame != self.lastframe and frame == 1:
                 self.channel = 0
+                bits_read = self.bitcount
                 if self.options['sampling edge'] == 'first edge':
                     self.bitcount = 1
                     self.data = data
                 else:
                     self.bitcount = 0
                     self.data = 0
-                if self.ss_block is None:
+                # Unused clocks before the frame sync don't belong to channel 0.
+                if self.ss_block is None or bits_read > self.bitcount:
                     self.ss_block = self.samplenum
                     
             self.lastframe = frame

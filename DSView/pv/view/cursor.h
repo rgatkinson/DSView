@@ -81,8 +81,12 @@ public:
         unsigned int prefix, QChar label, QColor color, bool has_hoff);
 
 public: 
+	/**
+	 * A number that no other cursor ever gets, not even after this one is deleted.
+	 * Decoders keep it to know the cursors of their range; 0 stands for none.
+	 */
 	inline uint64_t get_key(){
-		return (uint64_t)this;
+		return _key;
 	}
  
 	inline uint64_t get_index(){
@@ -94,6 +98,7 @@ private:
 
 private:
 	QSizeF 		_text_size;
+	uint64_t 	_key;
 };
 
 } // namespace view

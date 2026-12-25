@@ -100,6 +100,7 @@ SR_PRIV int ezusb_upload_firmware(libusb_device *dev, int configuration,
 {
 	struct libusb_device_handle *hdl;
 	int ret;
+	int result = SR_ERR;
 
     sr_info("uploading firmware to device on %d.%d",
 		libusb_get_bus_number(dev), libusb_get_device_address(dev));
@@ -119,7 +120,7 @@ SR_PRIV int ezusb_upload_firmware(libusb_device *dev, int configuration,
 		if ((ret = libusb_detach_kernel_driver(hdl, 0)) < 0) {
             sr_err("failed to detach kernel driver: %s",
 					libusb_error_name(ret));
-            return SR_ERR;
+            goto done;
 		}
 	}
 #endif
@@ -127,20 +128,23 @@ SR_PRIV int ezusb_upload_firmware(libusb_device *dev, int configuration,
 	if ((ret = libusb_set_configuration(hdl, configuration)) < 0) {
         sr_err("Unable to set configuration: %s",
 				libusb_error_name(ret));
-        return SR_ERR;
+        goto done;
 	}
 
 	if ((ezusb_reset(hdl, 1)) < 0)
-        return SR_ERR;
+        goto done;
 
-	if (ezusb_install_firmware(hdl, filename) < 0)
-        return SR_ERR;
+	/* Without all of its code the CPU must not start. */
+	if (ezusb_install_firmware(hdl, filename) != SR_OK)
+        goto done;
 
 	if ((ezusb_reset(hdl, 0)) < 0)
-        return SR_ERR;
+        goto done;
 
-	if (hdl != NULL)
-		libusb_close(hdl);
+	result = SR_OK;
 
-    return SR_OK;
+done:
+	libusb_close(hdl);
+
+    return result;
 }

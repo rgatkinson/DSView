@@ -100,6 +100,7 @@ class Decoder(srd.Decoder):
 
     def reset(self):
         self.samplerate = None
+        self.esi_delay = None
         self.reset_variables()
 
     def start(self):
@@ -164,12 +165,15 @@ class Decoder(srd.Decoder):
         self.rtr_type = None
         self.fd = False
         self.rtr = None
+        self.brs_snum = None
+        self.crc_len = 0
         self.crc_data = []
 
         #Parity Calculate
         self.stuff_count_start = None
         self.stuff_count = 0 
 
+        self.stuff_error = False
 
     # Poor man's clock synchronization. Use signal edges which change to
     # dominant state in rather simple ways. This naive approach is neither
@@ -179,6 +183,12 @@ class Decoder(srd.Decoder):
     def dom_edge_seen(self, force = False):
         self.dom_edge_snum = self.samplenum
         self.dom_edge_bcount = self.curbit
+
+    # Remember how long after our sample of a recessive BRS bit a dominant ESI
+    # bit starts.
+    def measure_esi_delay(self, esi):
+        if esi == 0 and self.brs_snum is not None:
+            self.esi_delay = self.dom_edge_snum - self.brs_snum
 
     # Determine the position of the next desired bit's sample point.
 
@@ -194,6 +204,13 @@ class Decoder(srd.Decoder):
         # After 5 identical bits, a stuff bit of opposite value is added.
         # But not in the CRC delimiter, ACK, and end of frame fields.
 
+        # Up to the CRC delimiter, 6 identical bits are an error. In the CRC
+        # field of a CAN FD frame, the fixed stuff bits keep them away.
+        last_6_bits = self.rawbits[-6:]
+        if last_6_bits in ([1, 1, 1, 1, 1, 1], [0, 0, 0, 0, 0, 0]) and \
+                len(self.bits) <= self.last_databit + self.crc_len + 2:
+            self.putx([16, ['Stuff Error' ,'Error','E']])
+            self.stuff_error = True
 
         if len(self.bits) > self.last_databit + 17:
             return False
@@ -201,7 +218,6 @@ class Decoder(srd.Decoder):
         if self.fd and len(self.bits) > self.last_databit + 1:
             return False
 
-        last_6_bits = self.rawbits[-6:]
         if last_6_bits not in ([0, 0, 0, 0, 0, 1], [1, 1, 1, 1, 1, 0]):
             return False
 
@@ -210,6 +226,19 @@ class Decoder(srd.Decoder):
         # Stuff bit. Keep it in self.rawbits, but drop it from self.bits.
         self.bits.pop() # Drop last bit.
         return True
+
+    # Nodes that see an error break the frame off with six equal bits, nothing
+    # else of it comes then. The next frame, often a new attempt, starts after
+    # 11 recessive bits: the error delimiter has 8, the intermission 3.
+    def give_up_frame(self):
+        # If the six bits were recessive, they are the first ones of the 11.
+        self.ss_recessive = self.samplenum - self.sample_point - 5 * self.bit_width
+        # A wrong delay can be the reason for an error in the fast part.
+        if self.brs_snum is not None:
+            self.esi_delay = None
+        self.set_nominal_bitrate()
+        self.reset_variables()
+        self.state = 'WAIT IDLE'
 
     def is_valid_crc(self, crc_bits,crc_type):
         return True # TODO
@@ -261,6 +290,7 @@ class Decoder(srd.Decoder):
 
             if self.stuff_count %  8 != stuff_count_bin_val:
                 self.putb([16,['Gray Code Error','GCE','GCE']])
+                self.esi_delay = None
             self.stuff_count = 0
 
             self.putb([11,['Stuff count: %s' % stuff_count,
@@ -376,6 +406,7 @@ class Decoder(srd.Decoder):
             self.putx([7, ['Bit rate switch: %d' % can_rx, 'BRS: %d' % can_rx, '%d' % can_rx]])
 
         if bitnum == 17 and self.fd:
+            self.measure_esi_delay(can_rx)
             self.putx([7, ['Error state indicator: %d' % can_rx, 'ESI: %d' % can_rx, '%d' % can_rx]])
 
         # Remember start of DLC (see below).
@@ -389,7 +420,6 @@ class Decoder(srd.Decoder):
                             'DLC: %d' % self.dlc, '%d' % self.dlc]])
             self.last_databit = self.dlc_start + 3 + (dlc2len(self.dlc) * 8)
             if self.dlc != 0 and self.rtr_type == 'remote':
-                self.putb([16, ['Data length code (DLC) != 0 is not allowed']])
                 self.dlc = 0
                 self.last_databit = self.dlc_start + 3 + (dlc2len(self.dlc) * 8)
             elif self.dlc > 8 and not self.fd:
@@ -480,6 +510,7 @@ class Decoder(srd.Decoder):
                            'BRS: %d' % can_rx, '%d' % can_rx]])
 
         elif bitnum == 36 and self.fd:
+            self.measure_esi_delay(can_rx)
             self.putx([7, ['Error state indicator: %d' % can_rx,
                            'ESI: %d' % can_rx, '%d' % can_rx]])
 
@@ -536,7 +567,20 @@ class Decoder(srd.Decoder):
             if bitnum == 16 and self.frame_type == 'standard' \
                     or bitnum == 35 and self.frame_type == 'extended':
                 self.dom_edge_seen(force=True)
+                self.brs_snum = self.samplenum
                 self.set_fast_bitrate()
+                # The bus changes its bit rate at its sample point of this bit.
+                # So the start of the next one, ESI, depends on a sample point
+                # that need not be ours, and a recessive ESI has no edge there.
+                # If a frame with a dominant ESI has shown the delay, use that.
+                if self.esi_delay is not None:
+                    self.dom_edge_snum += self.esi_delay - self.bit_width
+                # Until then, sample ESI 1.1 fast bits after this sample: right
+                # for all usual sample points, if the fast bit rate is at most
+                # 4 times the nominal one. Above that, only a dominant ESI is
+                # safe.
+                elif self.options['fast_bitrate'] <= 4 * self.options['nominal_bitrate']:
+                    self.dom_edge_snum += 0.1 * self.bit_width - self.sample_point
 
         if self.is_stuff_bit():
             self.putx([15, [str(can_rx)]])
@@ -544,6 +588,10 @@ class Decoder(srd.Decoder):
             return
         else:
             self.putx([17, [str(can_rx)]])
+
+        if self.stuff_error:
+            self.give_up_frame()
+            return
 
         # Bit 0: Start of frame (SOF) bit
         if bitnum == 0:
@@ -609,6 +657,17 @@ class Decoder(srd.Decoder):
                 self.sof = self.samplenum
                 self.dom_edge_seen(force = True)
                 self.state = 'GET BITS'
+            elif self.state == 'WAIT IDLE':
+                # Look for a dominant state after 11 recessive bits, or half a
+                # bit less, since no two clocks are quite the same.
+                if can_rx == 0:
+                    (can_rx,) = self.wait({0: 'h'})
+                    self.ss_recessive = self.samplenum
+                (can_rx,) = self.wait({0: 'f'})
+                if self.samplenum - self.ss_recessive >= 10.5 * self.bit_width:
+                    self.sof = self.samplenum
+                    self.dom_edge_seen(force = True)
+                    self.state = 'GET BITS'
             elif self.state == 'GET BITS':
                 # Wait until we're in the correct bit/sampling position.
                 

@@ -182,10 +182,6 @@ class Decoder(srd.Decoder):
     inputs = ['usb_signalling']
     outputs = ['usb_packet']
     tags = ['PC']
-    options = (
-        {'id': 'signalling', 'desc': 'Signalling',
-            'default': 'full-speed', 'values': ('full-speed', 'low-speed'), 'idn':'dec_usb_packet_opt_signalling'},
-    )
     annotations = (
         ('sync-ok', 'SYNC'),
         ('sync-err', 'SYNC (error)'),
@@ -327,6 +323,10 @@ class Decoder(srd.Decoder):
                 self.putb([7, ['CRC5 ERROR: 0x%02X' % crc5, 'CRC5 ERR', 'CE', 'C']])
             self.packet.append(crc5)
         elif pidname in ('DATA0', 'DATA1', 'DATA2', 'MDATA'):
+            if len(packet) < 32:
+                self.putp([28, ['Invalid packet (shorter than 32 bits)']])
+                return
+
             # Bits[16:packetlen-16]: Data
             data = packet[16:-16]
             # TODO: len(data) must be a multiple of 8.

@@ -6,10 +6,10 @@ Every finding of a review of all C, C++ and Python sources and build files at co
 
 | | Total | Fixed | Partly fixed | Open |
 |---|---|---|---|---|
-| New in this branch | 11 | 0 | 0 | 11 |
-| Older bugs | 604 | 0 | 0 | 604 |
-| Nits | 48 | 0 | 0 | 48 |
-| **All** | **663** | **0** | **0** | **663** |
+| New in this branch | 11 | 11 | 0 | 0 |
+| Older bugs | 604 | 595 | 5 | 4 |
+| Nits | 48 | 47 | 0 | 1 |
+| **All** | **663** | **653** | **5** | **5** |
 
 ## How to read this
 
@@ -22,8 +22,44 @@ Every finding of a review of all C, C++ and Python sources and build files at co
   several places.
 - **"Not certain"** marks the 32 findings that timing or hardware decides. The code allows the
   failure, but nobody has seen it happen.
+- **"Fixed"** means that the change is in the source tree. The status line says what the
+  program does now, and what could not be tested.
 
-## What was checked, and what was not
+## State of the fixes
+
+- Every finding has been worked on. For the ten that are open or only partly fixed, the status
+  line says what is missing, mostly a try with a real device or a decision about the product.
+- 128 more bugs turned up on the way. They are listed under "Found while fixing"; 90 of them
+  are fixed.
+- The changes are in the source tree and not committed yet.
+- `DSView.sln` builds in Release and Debug, and the 37 unit tests (18 before) pass in both. The
+  CMake build on Debian 12 has no errors with Qt 5.15 and with Qt 6.4, and gives fewer kinds of
+  warnings than before.
+- A test program ran the real main window without showing it: captures with the demo device in
+  all three modes, decoders, saving, opening, and exports in every format. The results are the
+  same on Windows and Linux. AddressSanitizer found nothing on either; the undefined-behavior
+  sanitizer on Linux names two harmless old places (`mainframe.cpp`, `eventFilter()`, and
+  `instance.c`, `oldpins_array_seed()`).
+- 5390 recorded or generated signals were decoded with the old and the new program. 1469 gave
+  an error before. Now 54 do, and all of them say what is missing: a line, a sample rate, a
+  sensible option, or the library of the IRMP decoder.
+- Random tests of the sample memory, the pattern search and the export of ranges found no wrong
+  result. With the old program, those of the memory and of the ranges fail at once.
+- The test programs are in the repository since 2026-12-25: `DSView/tests` for the program, and
+  `libsigrokdecode4DSL/tests` for the decoders. Each has a `ReadMe.md`.
+- Moving them there showed a gap in one fix, which is closed too. If a device was unplugged while
+  File > Open asked whether to save, the data could be gone although the answer was Yes.
+- They also showed two bugs that are still open:
+  - If the display changes, for example because a remote session begins, DSView closes its open
+    dialogs. The question "Save captured data?" then counts as answered with No, and the data are
+    dropped (`popupdlglist.cpp`, `TryCloseAllByScreenChanged()`).
+  - The columns of stacked decoders in the decode list can have another order at each start of
+    the program (`row.cpp`, `Row::operator<()` compares addresses).
+- No fix has been tried with a real DSLogic or DSCope, and nothing was run on macOS. Starting,
+  stopping, unplugging and sleeping were tried with a USB library that plays a DSLogic or a
+  DSCope.
+
+## What was checked in the review, and what was not
 
 - Many findings were seen to fail in small test programs built on Windows from this
   repository's own sources, or with the real decoder library. The rest come from reading.
@@ -32,16 +68,17 @@ Every finding of a review of all C, C++ and Python sources and build files at co
 - No DSLogic or DSCope was used, `DSView.exe` was not started, and nothing was run on macOS.
 - The zip library, minizip, was only checked for local changes and for flaws DSView can reach.
 
-
 ## New in this branch
 
-- **R1** `libsigrok4DSL/hardware/DSL/dslogic.c:1490` (open)
+- **R1** `libsigrok4DSL/hardware/DSL/dslogic.c:1490` (**fixed**)
   The `DSView.sln` build crashes when a real DSLogic or DSCope starts a capture: on Windows its
   `libusb_get_pollfds()` returns NULL, and this loop reads lupfd\[0\] (`dscope.c:2092` too).
   - *Fix:* use a timed dummy source, removed explicitly, as `remove_sources()` stops at fd -1.
   - *Example:* Start → access violation on the collect thread
+  - *Status:* Captures work where libusb offers no list of files to wait for, as in the Visual
+    Studio build.
 
-- **R2** `libsigrok4DSL/lib_main.c:174` (open)
+- **R2** `libsigrok4DSL/lib_main.c:174` (**fixed**)
   Hotplug does not work in the Visual Studio build, and devices needing firmware vanish after
   the upload: its Windows libusb lacks support, and the failed registration (`backend.c:423`)
   is ignored.
@@ -53,151 +90,200 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       DSCope that needs firmware vanishes after the upload, because `scan()` waits for it to
       reconnect. The shipped libusb has no hotplug support on Windows, so registration fails,
       and `lib_main.c:174` ignores the result.
+  - *Status:* Where libusb has no hotplug events, as on Windows, the library looks at the USB
+    devices once a second. What it finds goes through the same queue as the events on Linux,
+    and all changes seen in one look are handled, not only the first.
 
-- **R3** `libsigrok4DSL/hardware/DSL/dslogic.c:462` (open)
+- **R3** `libsigrok4DSL/hardware/DSL/dslogic.c:462` (**fixed**)
   Firmware uploads to a first-generation DSLogic or a DSLogic Pro corrupt the heap in the
   Visual Studio build: the `_WIN32` block drops a reference this libusb never took
   (`dscope.c:377` too).
   - *Fix:* remove both blocks.
   - *Example:* Freshly powered PID 0001 → `libusb_unref_device()` on freed memory, crash
+  - *Status:* A firmware upload no longer releases the device twice.
 
-- **R4** `DSView/pv/storesession.cpp:672` (open)
+- **R4** `DSView/pv/storesession.cpp:672` (**fixed**)
   Saving from a start cursor keeps the whole capture's trigger position and length: the view
   opens empty and, as the branch always sets the trigger status, always with a wrong mark.
   - *Fix:* write the new length, and the position minus the start rounded down to 64.
   - *Example:* Trigger at 50M, save 40M to 60M → mark at 50M, not 10M
+  - *Status:* A recording of a range has its own length, and the trigger position counted from
+    its start.
 
-- **R5** `libsigrok4DSL/hardware/demo/demo.c:1632` (open)
+- **R5** `libsigrok4DSL/hardware/demo/demo.c:1632` (**fixed**)
   In a Debug build of `DSView.sln` every finished 'random' demo capture ends with 'Packet
   Error' and starts no decoder: Debug fills the end packet's unset status with `0xCC`.
   - *Fix:* packet.status = `SR_PKT_OK` before the branch.
   - *Example:* Logic mode, Run
+  - *Status:* The end of the demo's 'random' capture always carries a status.
 
-- **R6** `DSView/pv/winnativewidget.cpp:117` (open)
+- **R6** `DSView/pv/winnativewidget.cpp:117` (**fixed**)
   A maximized window is cut off or leaves a gap on a monitor scaled unlike the main one:
   `GetSystemMetrics()` uses the system DPI, Qt 6 each monitor's (inset at line 643).
   - *Fix:* `GetSystemMetricsForDpi()` with `GetDpiForWindow()`.
   - *Example:* Main monitor 100 %, other 200 % → 7, not 2 pixels cut per side
+  - *Status:* The inset is measured from the window and its monitor. Tested by giving the
+    maximized window other frame sizes, not with two monitors.
 
-- **R7** `DSView/pv/data/logicsnapshot.cpp:1260` (open)
+- **R7** `DSView/pv/data/logicsnapshot.cpp:1260` (**fixed**)
   A pattern search in a long capture freezes the Visual Studio build, and Cancel works only
   afterwards: the search holds the mutex that painting needs, and since Qt 6.6 the view
   repaints when the progress dialog opens.
   - *Fix:* search in pieces, and release the mutex between them.
   - *Example:* 420M samples, a pattern that never occurs → dead for 3.5 s; minutes with 16G
+  - *Status:* The search works in pieces of about a millisecond and lets the painting in
+    between.
 
-- **R8** `msvc/DSView.Deploy.targets:23` (open)
+- **R8** `msvc/DSView.Deploy.targets:23` (**fixed**)
   Removed or renamed decoders, demos and language files stay in the output folder and still
   load: the target only copies.
   - *Fix:* delete deployed files without a source.
   - *Example:* Rename a decoder folder → repeated-id warning at every start
+  - *Status:* The build deletes what has no source any more, and folders of removed decoders
+    with all they contain.
 
-- **R9** `msvc/ReadMe.md:66` (open)
+- **R9** `msvc/ReadMe.md:66` (**fixed**)
   Linking what `libsigrok4DSL-tests.vcxproj` names is said to suffice for using a library, but
   libsigrokdecode4DSL also needs `python3.lib`.
   - *Fix:* name the folder of Python's libs.
   - *Example:* A program calling `srd_init()` → LNK1104
+  - *Status:* The text names the folder of Python's library.
 
-- **R10** `DSView/pv/utility/encoding.cpp:36` (open)
+- **R10** `DSView/pv/utility/encoding.cpp:36` (**fixed**)
   The new Qt 6 build garbles non-ASCII names on Windows 10 before 1903 (LTSC 2019), which
   ignores the manifest's UTF-8 code page.
   - *Fix:* `toUtf8()` and `fromUtf8()` in `deviceagent.cpp:54`, `mainwindow.cpp:907`, 918, 1208
     and `storesession.cpp:1266`, or require 1903.
   - *Example:* Channel name with an umlaut, reopened
+  - *Status:* Names, paths, settings and messages are converted as UTF-8 in all places where
+    they may have other than ASCII letters. Not tried on such an old Windows.
 
-- **R11** `DSView/main.cpp:153` (open)
+- **R11** `DSView/main.cpp:153` (**fixed**)
   Programs DSView starts inherit `QT_ENABLE_HIGHDPI_SCALING`=0 (small screens from 150 %) and
   `QT_DPI_ADJUSTMENT_POLICY` (line 174).
   - *Fix:* unset both once the real QApplication exists.
   - *Example:* 1080p laptop, Help > Manual → unscaled Qt 6 viewer
+  - *Status:* Both variables get their old values back once Qt has read them. Checked that Qt
+    does not read them again, also for a screen that appears later.
 
 ## Older bugs: USB devices (libsigrok4DSL) (39)
 
-- **R28** `libsigrok4DSL/session.c:256` (open)
+- **R28** `libsigrok4DSL/session.c:256` (**fixed**)
   Stop is lost while a capture is being armed, and the window hangs until it ends by itself:
   `sr_session_stop()` sets the abort flag only once 'running' is set.
   - *Fix:* set it always.
   - *Example:* Repeat mode, Stop during re-arming, no trigger
+  - *Status:* Stop works from the first moment of a capture, also while the device is still
+    being set up.
 
-- **R52** `libsigrok4DSL/hardware/DSL/dsl.c:2197` (open)
+- **R52** `libsigrok4DSL/hardware/DSL/dsl.c:2197` (**fixed**)
   A Loop capture can become unstoppable: if a resubmit fails while data flows,
   `submitted_transfers` never reaches 0.
   - *Fix:* decrement it for every freed transfer, and set `DSL_ERROR`.
   - *Example:* Stream, cable pulled → Stop hangs in `g_thread_join()`
+  - *Status:* If the device stops answering in a loop capture, the capture ends by itself, and
+    Stop works.
 
-- **R56** `libsigrok4DSL/lib_main.c:1310` (not certain, open)
+- **R56** `libsigrok4DSL/lib_main.c:1310` (not certain, **fixed**)
   Unplugging a device during a capture can abort or freeze DSView: libusb's event handling runs
   the hotplug callback, possibly on the collect thread, which it joins.
   - *Fix:* only set flags there, and join in the hotplug thread.
   - *Example:* Linux or macOS → self-join or deadlock
+  - *Status:* Pulling the cable during a capture no longer aborts or freezes the program.
+    libusb's callback only puts a note into a queue, and the hotplug thread does the work. The
+    end of a capture is waited for with a condition, so no thread can wait for itself.
 
-- **R58** `libsigrok4DSL/hardware/DSL/dsl.c:2168` (open)
+- **R58** `libsigrok4DSL/hardware/DSL/dsl.c:2168` (**fixed**)
   If a USB transfer fails during a capture, the truncated data looks complete: `SR_DF_END`
   always says `SR_PKT_OK`.
   - *Fix:* report the error, but keep the data.
   - *Example:* Bad hub → 40 s of a 170 s capture
+  - *Status:* If the USB connection fails during a capture, the program now says that the
+    capture ended too early. The data received before is kept, and Repeat mode stops.
 
-- **R63** `libsigrok4DSL/lib_main.c:444` (open)
+- **R63** `libsigrok4DSL/lib_main.c:444` (**fixed**)
   Choosing a device no longer listed leaves the current one active but closed, so the next
   access crashes.
   - *Fix:* reopen `old_dev` and return that, as after a failed open.
   - *Example:* File open, stale handle → `config_get()` through `sdi->priv` == NULL
+  - *Status:* If the chosen device is not in the list any more, the previous one is opened
+    again and stays usable.
 
-- **R64** `libsigrok4DSL/hardware/DSL/dsl.c:1470` (open)
+- **R64** `libsigrok4DSL/hardware/DSL/dsl.c:1470` (**fixed**)
   Selecting a device with a damaged FPGA file freezes DSView: the GUI thread polls `FPGA_DONE`
   for ever (1238, 1372, 1452 too).
   - *Fix:* give up after about a second.
   - *Example:* `DSLogicPlus.bin` cut off by a full disk
+  - *Status:* The program waits at most one second for each step of loading the FPGA file, then
+    reports an error. For a damaged file the user sees 'USB IO error'; the log names the step.
 
-- **R73** `libsigrok4DSL/hardware/DSL/dscope.c:1631` (open)
+- **R73** `libsigrok4DSL/hardware/DSL/dscope.c:1631` (**fixed**)
   Saving a DSCope calibration overruns a stack record and loses two of four fine gains per
   channel: `cmd_zero_info` has 30 bytes, the code uses 32 (651 too).
   - *Fix:* add both fields, and redo old records.
   - *Example:* U2B100 or U3P100, restart, one channel → mismatched ADC cores
+  - *Status:* The stored calibration of a DSCope U2B100 or U3P100 now holds all four gains per
+    channel, and nothing is written past the record. These two models ask for a new calibration
+    once. The other DSCopes keep their record, so their stored calibrations stay valid.
 
-- **R75** `libsigrok4DSL/hardware/DSL/dsl.c:2545` (open)
+- **R75** `libsigrok4DSL/hardware/DSL/dsl.c:2545` (**fixed**)
   If one transfer cannot be submitted, all captures fail until the device is closed: the others
   stay in flight.
   - *Fix:* cancel and await them on every failure path.
   - *Example:* usbfs limit reached → next Start gets stale data, 'Packet Error'
+  - *Status:* If a capture can't be started, everything already under way is cancelled and
+    awaited, so the next capture starts clean.
 
-- **R80** `libsigrok4DSL/hardware/DSL/dsl.c:2424` (security, open)
+- **R80** `libsigrok4DSL/hardware/DSL/dsl.c:2424` (security, **fixed**)
   A short last USB transfer in a single scope capture reads far outside the buffer:
   `over_bytes` may exceed `actual_length`, and the offset wraps.
   - *Fix:* count and check the bytes received.
   - *Example:* Faulty device → crash in `get_measure()`
+  - *Status:* A last transfer that is too short ends the single capture with an error instead
+    of reading outside the buffer.
 
-- **R83** `libsigrok4DSL/lib_main.c:824` (open)
+- **R83** `libsigrok4DSL/lib_main.c:824` (**fixed**)
   Captures that end by themselves leak their thread: `collect_run_proc()` clears
   `collect_thread`, so nobody joins or unrefs it (`post_event_async()` at 1614 too).
   - *Fix:* `g_thread_unref()` here.
   - *Example:* Linux, about 32,000 repeats → `g_thread_new()` fails, GLib aborts
+  - *Status:* The threads of captures and events are released when they end.
 
-- **R87** `libsigrok4DSL/hardware/DSL/dscope.c:829` (open)
+- **R87** `libsigrok4DSL/hardware/DSL/dscope.c:829` (**fixed**)
   Aborting the calibration of a running DSCope with none stored reads and may write before a
   heap block, or freezes the trace: `zero_stage` is -1 until the next Start.
   - *Fix:* do not set `devc->zero` from `SR_CONF_ZERO_LOAD` (1597) during a capture.
   - *Example:* Manual Calibration, Start, Abort → `vga_ptr[-1]`
+  - *Status:* Aborting a calibration no longer disturbs the running trace or the memory. The
+    driver only notes that a calibration is due. It begins with the next Start, which asks for
+    it as before.
 
-- **R88** `libsigrok4DSL/hardware/DSL/dscope.c:433` (open)
+- **R88** `libsigrok4DSL/hardware/DSL/dscope.c:433` (**fixed**)
   Without a stored calibration a DSCope records DAQ data with a wrong offset and no AC
   coupling: `devc->zero` stays set and selects `zero_offset`, still 0.
   - *Fix:* honour it only in DSO mode.
   - *Example:* New DSCope → DAQ traces about five divisions off
+  - *Status:* In Data Acquisition mode the user's offset and coupling now apply, also on a
+    DSCope without a stored calibration. The question about the calibration still comes in the
+    oscilloscope mode.
 
-- **R89** `libsigrok4DSL/hardware/DSL/dscope.c:734` (open)
+- **R89** `libsigrok4DSL/hardware/DSL/dscope.c:734` (**fixed**)
   Aborting Auto Calibration in its last stage leaves the scope in calibration state.
   - *Fix:* on reset, write `COMB_ADDR`+6 = 0b0011 and clear `zero_branch`, `zero_comb` and
     `zero_comb_fgain`.
   - *Example:* U3P100 → later Mean values several divisions off
+  - *Status:* An abort in the last stage of the Auto Calibration puts the scope back into its
+    normal state. A lock keeps the capture thread from doing another calibration step at that
+    moment.
 
-- **R93** `libsigrok4DSL/hardware/DSL/dsl.c:1104` (open)
+- **R93** `libsigrok4DSL/hardware/DSL/dsl.c:1104` (**fixed**)
   At the longest RLE duration a 25, 50 or 75 % trigger position keeps only 64 samples before
   the trigger: a multiple of 2^32 is cut to 0.
   - *Fix:* take the minimum in 64 bits, then cast.
   - *Example:* DSLogic with 16M samples, 50 %, 171.8 s at 100 MHz
+  - *Status:* The trigger position is right for the longest RLE durations too.
 
-- **R98** `libsigrok4DSL/hardware/DSL/dsl.c:1946` (open)
+- **R98** `libsigrok4DSL/hardware/DSL/dsl.c:1946` (**fixed**)
   Failed opens and firmware uploads keep the USB handle, so retries say 'The device is busy'
   (363, 1938 too, `ezusb.c:122-140`).
   - *Fix:* close it on all error paths.
@@ -211,229 +297,308 @@ Every finding of a review of all C, C++ and Python sources and build files at co
     - `libsigrok4DSL/hardware/common/ezusb.c:130` Every failed firmware upload leaves the USB
       device open for as long as DSView runs. All error returns after `libusb_open()` (lines
       122, 130, 134, 137, 140) skip `libusb_close()`.
+  - *Status:*
+    - `libsigrok4DSL/hardware/DSL/dsl.c:1946` fixed: When opening a device fails, it is closed
+      again. Every further attempt gives the real reason and not 'The device is busy'.
+    - `libsigrok4DSL/hardware/common/ezusb.c:130` fixed: A failed firmware upload closes the
+      device.
 
-- **R108** `libsigrok4DSL/lib_main.c:692` (open)
+- **R108** `libsigrok4DSL/lib_main.c:692` (**fixed**)
   Recordings with paths of 255 bytes or more open without decoders, names and colours: the path
   is cut and unterminated (the name at line 684 too).
   - *Fix:* terminate it, and fit all of it.
   - *Example:* 85 Chinese characters → settings read from a nonexistent file
+  - *Status:* Paths of up to 4095 bytes are passed on whole, so recordings in deep or Chinese
+    folders open with their decoders, names and colours.
 
-- **R113** `libsigrok4DSL/hardware/common/ezusb.c:136` (open)
+- **R113** `libsigrok4DSL/hardware/common/ezusb.c:136` (**fixed**)
   A failed firmware upload counts as success, and the CPU starts with missing code: '&lt; 0'
   never matches the positive `SR_ERR`.
   - *Fix:* compare with `SR_OK`.
   - *Example:* `DSLogic.fw` missing → the log awaits a reconnect, no device appears
+  - *Status:* A failed firmware upload is recognized. The same kind of dead test is corrected
+    in `backend.c`, `hwdriver.c` and `std.c`.
 
-- **R119** `libsigrok4DSL/hardware/DSL/dslogic.c:1230` (open)
+- **R119** `libsigrok4DSL/hardware/DSL/dslogic.c:1230` (**fixed**)
   The first-generation DSLogic offers an analog and a scope channel mode, which empty the view.
   - *Fix:* require `channel_modes[i].mode` == LOGIC (in `config_set` at 1047 too).
   - *Example:* Buffer Mode, 'Use Channels 0~1 (Max 200MHz)' → no channels, even after a restart
+  - *Status:* The first DSLogic offers only its logic modes. A saved choice of one of the two
+    others is ignored.
 
-- **R133** `libsigrok4DSL/hardware/DSL/dsl.c:342` (open)
+- **R133** `libsigrok4DSL/hardware/DSL/dsl.c:342` (**fixed**)
   On Linux without the udev rule a missing permission shows as 'The device is busy', like all
   `libusb_open()` errors.
   - *Fix:* report `LIBUSB_ERROR_ACCESS` separately, and name `DreamSourceLab.rules`.
   - *Example:* Run from the build folder without make install
+  - *Status:* On Linux (and macOS) a missing permission has its own message, which names
+    `DreamSourceLab.rules` and says where to put it. On Windows the same error still means that
+    another program uses the device.
 
-- **R154** `libsigrok4DSL/hardware/DSL/dscope.c:445` (open)
+- **R154** `libsigrok4DSL/hardware/DSL/dscope.c:445` (**fixed**)
   On the first DSCope (PID 0002) traces sit up to 1 mV off their zero marker:
   `DSCOPE_TRANS_CMULTI` is an integer divisor (852, 1171, 1694 too).
   - *Fix:* 10.0 in `dsl.h:139`.
   - *Example:* 10 mV/div → up to 2.5 codes, a tenth of a division
+  - *Status:* On the first DSCope the traces sit on their zero marker.
 
-- **R162** `libsigrok4DSL/hardware/DSL/dscope.c:1658` (open)
+- **R162** `libsigrok4DSL/hardware/DSL/dscope.c:1658` (**fixed**)
   A failed EEPROM write of the calibration passes as success: the result of `dsl_wr_nvm()` is
   overwritten here, and both dialogs ignore it.
   - *Fix:* keep and show the first error.
   - *Example:* USB error during Save → old calibration after a restart
+  - *Status:* If the calibration can't be stored in the device, both calibration dialogs say
+    so.
 
-- **R163** `libsigrok4DSL/hardware/DSL/dsl.c:1925` (open)
+- **R163** `libsigrok4DSL/hardware/DSL/dsl.c:1925` (**fixed**)
   A missing FPGA file gives 'USB IO error!', which overwrites the error of `dsl_fpga_config()`
   here.
   - *Fix:* keep the first one.
   - *Example:* `DSLogicPlus.bin` missing → the user looks at cables
+  - *Status:* A missing FPGA file is reported as a missing file, not as a USB error.
 
-- **R193** `libsigrok4DSL/lib_main.c:1318` (open)
+- **R193** `libsigrok4DSL/lib_main.c:1318` (**fixed**)
   If two devices leave within half a second, the first stays listed for ever: only one detached
   device is kept, and not compared with what returns.
   - *Fix:* keep a list, and compare product and port.
   - *Example:* Unplug a hub with two devices
+  - *Status:* Several devices may leave at the same time. Each one is waited for on its own,
+    and a device that comes back is recognized by its product, speed and port.
 
-- **R204** `libsigrok4DSL/lib_main.c:1214` (open)
+- **R204** `libsigrok4DSL/lib_main.c:1214` (**fixed**)
   A device that briefly drops out gets a new handle unknown to DSView: choosing it fails once
   and removes the open file's decoders.
   - *Fix:* post an event, or keep the old handle.
   - *Example:* File open, DSLogic gone for 300 ms, pick it → 'can't find the device'
+  - *Status:* A device that loses contact for a moment keeps its handle, so choosing it works
+    at once.
 
-- **R361** `libsigrok4DSL/lib_main.c:1194` (not certain, open)
+- **R361** `libsigrok4DSL/lib_main.c:1194` (not certain, **fixed**)
   With two devices on Linux or macOS DSView may freeze while opening one if the other drops out
   and returns just then: the hotplug callback locks a mutex that `ds_active_device()` holds.
   - *Fix:* only note the reconnect in the callback, and handle it in the hotplug thread.
   - *Example:* Device B loses contact during the 0.3 s in which device A opens
+  - *Status:* Opening one device while another one drops out and returns no longer locks the
+    program.
 
-- **R406** `libsigrok4DSL/lib_main.c:255` (open)
+- **R406** `libsigrok4DSL/lib_main.c:255` (**fixed**)
   Installation paths from about 490 bytes overrun fixed buffers: `strcpy()` fills `DS_RES_PATH`
   and `DS_USR_PATH` (line 265), and `demo.c:523` appends to a 500-byte stack buffer.
   - *Fix:* build paths with GLib.
   - *Example:* 163 Chinese characters in the data path, at startup
+  - *Status:* The program folder and the data folder may have paths of up to 4095 bytes. Longer
+    ones are refused, with a line in the log.
 
-- **R467** `libsigrok4DSL/hardware/DSL/dscope.c:1403` (not certain, open)
+- **R467** `libsigrok4DSL/hardware/DSL/dscope.c:1403` (not certain, **fixed**)
   In DAQ mode a DSCope channel may stay off in hardware.
   - *Fix:* send `DSL_CTL_DSO_EN0`/EN1 in `dev_acquisition_start()`.
   - *Example:* Channel 1 off in scope mode, for DAQ enabled only in Options → flat line
+  - *Status:* Start in Data Acquisition mode now switches on the input of every enabled
+    channel. No device was tried, so it is not known whether a channel really stayed silent
+    before.
 
 - **R504** `libsigrok4DSL/hardware/DSL/dscope.c:2001` (not certain, open)
   In DAQ mode a DSCope can silently lose samples: only `dslogic.c` checks `bmSYS_OVERFLOW`.
   - *Fix:* check it in `receive_data()` too when streaming.
   - *Example:* U2B20 at 10 MHz, PC stalls → time gap unreported by `dscope.c`
+  - *Status:* Only a DSCope can show whether its FPGA sets the overflow bit in Data Acquisition
+    mode. If it sets the bit without a loss, a check would stop good recordings.
 
-- **R507** `libsigrok4DSL/hardware/DSL/dsl.c:1897` (open)
+- **R507** `libsigrok4DSL/hardware/DSL/dsl.c:1897` (**fixed**)
   The first DSLogic may show a 3.3 V threshold with the 5 V file in the FPGA.
   - *Fix:* load the file for `th_level` at the first opening.
   - *Example:* Choose 5.0 V, kill DSView before it saves, restart
+  - *Status:* When the program opens a first-generation DSLogic for the first time, it loads
+    the FPGA file for the threshold that it shows. This costs one more upload per program start
+    for this model.
 
-- **R541** `libsigrok4DSL/lib_main.c:1462` (not certain, open)
+- **R541** `libsigrok4DSL/lib_main.c:1462` (not certain, **fixed**)
   A device plugged in during a scan may never be listed.
   - *Fix:* clear `attach_event_flag` before the scan, not after.
   - *Example:* Two devices on a hub → the second is missing until another plug event
+  - *Status:* A device that is plugged in while another one is being scanned is listed too.
 
-- **R542** `libsigrok4DSL/lib_main.c:1275` (not certain, open)
+- **R542** `libsigrok4DSL/lib_main.c:1275` (not certain, **fixed**)
   A device without power for under half a second may stay dead: taken for a loose contact, it
   gets no firmware upload.
   - *Fix:* attach normally if the firmware version cannot be read.
   - *Example:* Cable out for 300 ms → 'USB io error' until replugged
+  - *Status:* A device that comes back without its firmware is treated as a new one: it gets
+    its firmware and can be used again. Without hotplug events, as on Windows, this needs a gap
+    that the program notices (see 'noticed').
 
-- **R543** `libsigrok4DSL/lib_main.c:772` (not certain, open)
+- **R543** `libsigrok4DSL/lib_main.c:772` (not certain, **fixed**)
   A capture failing at once can leave the library 'collecting' for good: the thread may clear
   `collect_thread` before it is stored here.
   - *Fix:* hold the mutex around both, or use a state variable.
   - *Example:* Every further Run is refused
+  - *Status:* A capture that fails at once can't leave the library 'collecting' any more.
 
-- **R544** `libsigrok4DSL/hardware/DSL/dscope.c:1873` (not certain, open)
+- **R544** `libsigrok4DSL/hardware/DSL/dscope.c:1873` (not certain, **fixed**)
   After an automatic reopen of a U2B100 or U3P100 the '20MHz' limit shows but is not set in the
   new FPGA configuration.
   - *Fix:* write `bmBW20M_SET` or `_CLR` after `dso_init()`.
   - *Example:* Loose cable back within 500 ms → full bandwidth
+  - *Status:* After an automatic reopen the 20 MHz limit is sent to the scope again. No device
+    was tried.
 
-- **R584** `libsigrok4DSL/hardware/DSL/command.c:71` (not certain, open)
+- **R584** `libsigrok4DSL/hardware/DSL/command.c:71` (not certain, **partly fixed**)
   Too short device answers count as complete, so a DSCope may run on uninitialized calibration
   values.
   - *Fix:* treat ret != cmd.header.size as an error, try it on hardware.
   - *Example:* EEPROM read returns 0 bytes
+  - *Status:* An empty answer from the device is no longer taken for a stored calibration; a
+    new one is asked for. The function that reads from the device still accepts short answers:
+    a change there concerns all its callers and needs a try on real hardware.
 
-- **R587** `libsigrok4DSL/lib_main.c:228` (open)
+- **R587** `libsigrok4DSL/lib_main.c:228` (**fixed**)
   After `ds_lib_exit()` the library still points at the freed active device.
   - *Fix:* set `actived_device_instance` to NULL.
   - *Example:* Other program: `ds_lib_init()` again, `ds_active_device()` → use after free
+  - *Status:* After `ds_lib_exit()` the library can be started again.
 
-- **R588** `libsigrok4DSL/hardware/DSL/dsl.c:2308` (not certain, open)
+- **R588** `libsigrok4DSL/hardware/DSL/dsl.c:2308` (not certain, **fixed**)
   32-bit Windows builds call `receive_transfer()` and `receive_header()` (2441) with the wrong
   calling convention, hidden by casts.
   - *Fix:* declare both `LIBUSB_CALL`.
   - *Example:* Any capture → stack pointer off after each callback
+  - *Status:* Both USB callbacks have the calling convention that libusb expects in 32-bit
+    Windows builds.
 
-- **R589** `libsigrok4DSL/hardware/DSL/dslogic.c:1016` (not certain, open)
+- **R589** `libsigrok4DSL/hardware/DSL/dslogic.c:1016` (not certain, **fixed**)
   Internal Test can run with the last capture's RLE.
   - *Fix:* clear `devc->rle_mode` on entering `LO_OP_INTEST`.
   - *Example:* RLE capture, then the test → `RLE_MODE_BIT` still sent
+  - *Status:* Choosing the Internal Test switches RLE off. No device was tried.
 
-- **R590** `libsigrok4DSL/hardware/DSL/dsl.c:2019` (open)
+- **R590** `libsigrok4DSL/hardware/DSL/dsl.c:2019` (**fixed**)
   After a single capture that ends by itself, the ADC of a U2B100 or U3P100 stays on, as only a
   second call powers it down (since 60b446eb).
   - *Fix:* make the else-if in line 2024 a plain if.
   - *Example:* The scope stays warm until a capture is stopped by hand
+  - *Status:* The ADC of a DSCope U2B100 or U3P100 is switched off after every capture, also
+    after one that ends by itself.
 
-- **R614** `libsigrok4DSL/hwdriver.c:74` (open)
+- **R614** `libsigrok4DSL/hwdriver.c:74` (**fixed**)
   Profiles from 1.2.2 and older no longer restore the first DSLogic's threshold.
   - *Fix:* in version 2 files also look for its old key 'Threshold Level'.
   - *Example:* '5.0V Level' → stays at 1.8/2.5/3.3 V
+  - *Status:* Profiles of version 1.2.2 and older restore the threshold of the first DSLogic
+    again.
 
 ## Older bugs: Demo device (14)
 
-- **R43** `libsigrok4DSL/hardware/demo/demo.c:1617` (open)
+- **R43** `libsigrok4DSL/hardware/demo/demo.c:1617` (**fixed**)
   Long 'random' demo captures at 200 kHz or less divide by zero: the 16-bit `target_packet`
   overflows.
   - *Fix:* `uint64_t`.
   - *Example:* 16 channels, 1 hour → crash after the first packet
+  - *Status:* Long 'random' demo captures at 200 kHz and below run.
 
-- **R45** `libsigrok4DSL/hardware/demo/demo.c:1598` (open)
+- **R45** `libsigrok4DSL/hardware/demo/demo.c:1598` (**fixed**)
   A long demo capture with fewer channels than the last overflows the heap:
   `logic_sel_probe_list` is not reset.
   - *Fix:* `logic_sel_probe_num` = 0 at every start.
   - *Example:* 16 channels, 50 MHz, 20 s; then 2, 50 s → up to 112 bytes
+  - *Status:* Each demo capture starts with a fresh choice of channels, so a long capture with
+    fewer channels no longer writes past its buffer.
 
-- **R68** `libsigrok4DSL/hardware/demo/demo.c:1074` (open)
+- **R68** `libsigrok4DSL/hardware/demo/demo.c:1074` (**fixed**)
   The demo can have 16 channels in 3-channel mode and divide by zero: loading a pattern file
   does not clear `channel_mode_change`.
   - *Fix:* clear it there.
   - *Example:* 3 channels, 'protocol', 'random', 1 GHz, short run → crash at line 1605
+  - *Status:* After a pattern file, 'random' has its own 16 channels and their sample rates
+    again.
 
-- **R95** `libsigrok4DSL/hardware/demo/demo.c:1803` (open)
+- **R95** `libsigrok4DSL/hardware/demo/demo.c:1803` (**fixed**)
   With a channel off, the demo's 'protocol' pattern gives later ones their neighbour's data:
   the k-th enabled channel reads file L-k.
   - *Fix:* use the channel's own index.
   - *Example:* Channel 0 off → SCL shows SDA, decoders fail
+  - *Status:* With a channel off, the other channels of the demo's 'protocol' pattern keep
+    their own data.
 
-- **R147** `libsigrok4DSL/hardware/demo/demo.c:1192` (open)
+- **R147** `libsigrok4DSL/hardware/demo/demo.c:1192` (**fixed**)
   In the demo's DAQ mode with Map Default on, a new volts/div gives wrong voltages: the
   greyed-out Map Min and Max are stored too (1189, 1195).
   - *Fix:* ignore them if `map_default` is set, like `dsl.c`.
   - *Example:* 1 V to 2 V → half the wave, the axis still ends at 5 V
+  - *Status:* While 'Map Default' is on, the demo ignores the greyed-out unit, minimum and
+    maximum, as the hardware driver does.
 
-- **R164** `libsigrok4DSL/hardware/demo/demo.c:1991` (open)
+- **R164** `libsigrok4DSL/hardware/demo/demo.c:1991` (**fixed**)
   Switching off one demo scope channel halves the other's frequency: packets always hold both,
   the store expects only enabled ones.
   - *Fix:* send only those.
   - *Example:* Sine at 10 us/div, channel 1 off
+  - *Status:* The demo's scope sends only the channels that are on, and a channel alone keeps
+    its frequency. The review expected errors only from 10 us/div up. In the real window it was
+    wrong at faster time bases too, because the rate is then 125 MHz, not 200 MHz. That is
+    right now as well, and so are the measured times.
 
-- **R181** `libsigrok4DSL/hardware/demo/demo.c:1116` (open)
+- **R181** `libsigrok4DSL/hardware/demo/demo.c:1116` (**fixed**)
   After turning volts/div, the next demo scope capture shows the old pattern: the old block
   counts as unread.
   - *Fix:* set `block_data_len` to 0 at every start.
   - *Example:* Sawtooth, turn it, stop, 'square', run → sawtooth
+  - *Status:* Every demo capture starts with the pattern that is chosen.
 
-- **R182** `libsigrok4DSL/hardware/demo/demo.c:2366` (open)
+- **R182** `libsigrok4DSL/hardware/demo/demo.c:2366` (**fixed**)
   A single demo scope capture skips the first sample and ends with memory from behind the
   buffer: `post_data_len` has already advanced.
   - *Fix:* subtract `post_len`.
   - *Example:* Each channel's last sample is random
+  - *Status:* A single demo scope capture begins with the first sample and ends within its
+    buffer. It still takes about 0.3 s, now on purpose: the window paints only what comes while
+    a capture runs (see 'noticed').
 
-- **R255** `libsigrok4DSL/hardware/demo/demo.c:1128` (open)
+- **R255** `libsigrok4DSL/hardware/demo/demo.c:1128` (**fixed**)
   On the stopped demo scope, dragging a channel moves its zero line but not the trace, so all
   voltages change (AC/DC at 1163 and volts/div too).
   - *Fix:* set `hw_offset` for each packet, when its samples are made.
   - *Example:* 200 mV/div, drag down two divisions → values 400 mV off
+  - *Status:* Moving a channel, or changing volts/div or AC/DC after Stop, no longer changes
+    the voltages of the demo's trace.
 
-- **R288** `libsigrok4DSL/hardware/demo/demo.c:541` (open)
+- **R288** `libsigrok4DSL/hardware/demo/demo.c:541` (**fixed**)
   Backups such as `protocol.demo`.bak are offered as demo patterns but unusable.
   - *Fix:* match '.demo' only at the end, by `g_str_has_suffix()`.
   - *Example:* 'protocol.dem' → 'random' runs
+  - *Status:* Only files that end in '.demo' are offered as patterns.
 
-- **R307** `libsigrok4DSL/hardware/demo/demo.c:191` (open)
+- **R307** `libsigrok4DSL/hardware/demo/demo.c:191` (**fixed**)
   On the demo scope channel 1 shows channel 0's measurements.
   - *Fix:* compute them per channel.
   - *Example:* 1 V/div and 2 V/div → twice its Vpp
+  - *Status:* Each channel of the demo's scope has its own measurements.
 
-- **R346** `libsigrok4DSL/hardware/demo/demo.c:286` (open)
+- **R346** `libsigrok4DSL/hardware/demo/demo.c:286` (**fixed**)
   The demo scope's RMS depends only on the highest sample.
   - *Fix:* add up (value - offset)^2.
   - *Example:* 500 mV/div sine → 0.78 V, not 1.39 V
+  - *Status:* RMS on the demo's scope is calculated from the samples. So is the mean now, which
+    was a fixed number: it is no longer exactly 0, but for example 9 mV for the sine at 1
+    V/div.
 
-- **R383** `libsigrok4DSL/hardware/demo/demo.c:1878` (open)
+- **R383** `libsigrok4DSL/hardware/demo/demo.c:1878` (**fixed**)
   Running a demo pattern file with an empty first block crashes DSView: no buffer is allocated
   (2180 too).
   - *Fix:* send an error packet for 0 bytes.
   - *Example:* Empty L-0/0 in `protocol.demo`
+  - *Status:* An empty block in a demo pattern file ends the capture with an error.
 
-- **R384** `libsigrok4DSL/hardware/demo/demo.h:360` (open)
+- **R384** `libsigrok4DSL/hardware/demo/demo.h:360` (**fixed**)
   OK in Device Options drops a demo DAQ recording's temperature unit: the demo spells it unlike
   the other drivers (361 too).
   - *Fix:* use the same strings.
   - *Example:* Save in degrees, open, Options, OK → V
+  - *Status:* The demo uses the same characters for degrees Celsius and Fahrenheit as the other
+    drivers, so the unit stays when Options is confirmed for a saved recording.
 
 ## Older bugs: Opening recordings (17)
 
-- **R14** `libsigrok4DSL/session_driver.c:1859` (security, open)
+- **R14** `libsigrok4DSL/session_driver.c:1859` (security, **fixed**)
   Over 64 logic, 4 scope or 4 DAQ channels in a .dsl corrupt the heap on opening
   (`logicsnapshot.cpp:198`, `analogsnapshot.cpp:137`, `dsosnapshot.cpp:71`, `csv.c:348`).
   - *Fix:* refuse it here.
@@ -447,8 +612,11 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       channels corrupts memory in the Windows release, where this assert is compiled out; on
       Linux and macOS it aborts DSView. The per-channel members (lines 203-208) and the stack
       array `chans_read_addr` (line 326) are then written for every channel of the file.
+  - *Status:* A recording with more channels than DSView has room for (64 logic, 4
+    oscilloscope, 4 data acquisition) is refused with 'Failed to load'. The log names the wrong
+    entry of the header. The assertion in the logic store now accepts 64 channels.
 
-- **R15** `libsigrok4DSL/session_driver.c:1818` (security, open)
+- **R15** `libsigrok4DSL/session_driver.c:1818` (security, **fixed**)
   A .dsl whose 'total probes' and channels differ crashes DSView or corrupts memory: packets
   are sized by one and read by the other (line 287, `analogsnapshot.cpp:204`).
   - *Fix:* compare them after loading, and refuse it.
@@ -459,8 +627,11 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       packet. The file driver divides a chunk by 'total probes' (`session_driver.c:335`, 350,
       692), the snapshot multiplies the sample count by the number of channels (also
       `dsosnapshot.cpp:261-269`).
+  - *Status:* A recording whose 'total probes' does not match its list of channels is refused.
+    One exception: DSView 0.97 to 0.99 sometimes listed channels that have no data. These are
+    left out, so such files open and show the right signals.
 
-- **R19** `libsigrok4DSL/session_driver.c:97` (security, open)
+- **R19** `libsigrok4DSL/session_driver.c:97` (security, **fixed**)
   Opening a file name of 150 bytes or more writes a byte past a stack buffer: the loop at line
   91 uses &lt;=.
   - *Fix:* &lt; buflen.
@@ -470,8 +641,9 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       more writes a zero past the end of a buffer on the stack. The loop copies one character
       more than buflen, and buflen is already the last index; line 97 then puts the terminator
       behind that. In Chinese, 50 characters are enough.
+  - *Status:* A long file name is cut off inside its buffer.
 
-- **R36** `libsigrok4DSL/session_driver.c:1758` (open)
+- **R36** `libsigrok4DSL/session_driver.c:1758` (**fixed**)
   Bad .dsl headers crash or hang DSView on opening, as only the sample rate is checked: zero
   'total samples' (`demo.c:2661` too), 'bits' (350) or 'hDiv min' or 'max'
   (`samplingbar.cpp:550`, 585), version 0 or no 'capturefile' (281), 'total probes' 65536 in
@@ -508,96 +680,143 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       `dslDial::set_value()` asserts that the value is one of the eight known ones, and
       `set_factor()` that it is not 0. An unknown 'device mode' is not refused either;
       `receive_data()` then forwards a packet whose type was never set.
+  - *Status:*
+    - `DSView/pv/toolbars/samplingbar.cpp:585` fixed: Oscilloscope recordings with 0 for the
+      shortest or longest time base are refused.
+    - `libsigrok4DSL/session_driver.c:281` fixed: The version of the format is read whether or
+      not the entry 'capturefile' is there, and version 0 is refused.
+    - `libsigrok4DSL/session_driver.c:350` fixed: Only 1 to 64 bits per sample are accepted.
+      The value is checked before it is cut to a byte, so 256 is refused too.
+    - `libsigrok4DSL/session_driver.c:1745` fixed: Header values that are not valid UTF-8 no
+      longer crash DSView. The file is refused if it can't be played without the value. A
+      channel name that can't be read is replaced by the channel's number.
+    - `libsigrok4DSL/session_driver.c:1758` fixed: A recording or pattern file without 'total
+      samples', or with 0 there, is refused.
+    - `libsigrok4DSL/session_driver.c:1826` fixed: A header of the oldest format with an
+      impossible number of channels is refused at once instead of freezing the program.
 
-- **R39** `libsigrok4DSL/session_driver.c:608` (open)
+- **R39** `libsigrok4DSL/session_driver.c:608` (**fixed**)
   Damaged recordings silently play invented samples: only -1 counts as a read error, not zlib's
   -3 or short reads, and the CRC is ignored (274, 320, `demo.c:1863`, 2165, 2450).
   - *Fix:* check the length and `unzCloseCurrentFile()`.
   - *Example:* Bad bytes in L-0/0 → random memory to the block's end
+  - *Status:* If the data of a recording or a demo pattern is damaged or too short, playback
+    ends with DSView's error message, and no invented samples are shown. Length and checksum
+    are both tested.
 
-- **R78** `libsigrok4DSL/session_driver.c:460` (open)
+- **R78** `libsigrok4DSL/session_driver.c:460` (**fixed**)
   Read callback errors do not end the capture: it floods the log, and after a failed malloc
   writes through NULL (464, 474, 490, `demo.c:1745`, 1782, 2030, 2050).
   - *Fix:* `send_error_packet()` and release the buffer.
   - *Example:* 'total probes = 600' → 100,000 log lines a second
+  - *Status:* An impossible channel count or a lack of memory ends the playback or the demo
+    capture with an error, instead of an endless run or a crash. A failed allocation at the
+    start of the demo's random DAQ pattern is reported too.
 
-- **R101** `libsigrok4DSL/strutil.c:344` (open)
+- **R101** `libsigrok4DSL/strutil.c:344` (**fixed**)
   Negative or overflowing sample rates in session files pass the branch's new check:
   `strtoull()` accepts a minus, and the product can wrap.
   - *Fix:* refuse '-', and check errno and the multiplication.
   - *Example:* -5 Hz → 18446744073709551611 Hz
+  - *Status:* Negative sample rates, and those that do not fit into 64 bits, are errors.
 
-- **R107** `libsigrok4DSL/session_driver.c:455` (open)
+- **R107** `libsigrok4DSL/session_driver.c:455` (**fixed**)
   With a channel switched off, Start garbles an opened logic recording: the reader still
   interleaves every channel.
   - *Fix:* read and pack only the enabled ones, for logic only.
   - *Example:* 3 channels, 0 off → a third or more of the samples wrong
+  - *Status:* With a channel switched off, an opened logic recording plays the right samples
+    for the others.
 
-- **R161** `libsigrok4DSL/session_driver.c:518` (open)
+- **R161** `libsigrok4DSL/session_driver.c:518` (**fixed**)
   A recording lacking one channel's data opens silently, with others under wrong names: files
   are assigned in the order found.
   - *Fix:* compare the index (logic) or count the files (scope).
   - *Example:* No L-1/0 → channel 1 shows channel 2
+  - *Status:* If a logic recording lacks the data of a channel, or a scope recording has fewer
+    data files than channels, playback ends with an error. No channel gets the signal of
+    another one. A scope recording of channel 1 alone still opens.
 
-- **R216** `libsigrok4DSL/session_driver.c:83` (open)
+- **R216** `libsigrok4DSL/session_driver.c:83` (**fixed**)
   A file given without a folder opens under an empty or garbled name: the loop copies the byte
   at index -1.
   - *Fix:* stop at 0.
   - *Example:* 'DSView `capture.dsl`' on the command line
+  - *Status:* A file given without a folder appears under its name.
 
-- **R227** `libsigrok4DSL/session_driver.c:769` (open)
+- **R227** `libsigrok4DSL/session_driver.c:769` (**fixed**)
   Scope and DAQ files before v1.00 show wrong voltages, the oldest a flat line: missing vOffset
   or bits become 0 or 1.
   - *Fix:* default to 128 and 8, or derive the offset from vPos.
   - *Example:* 0.9x scope file → 5 divisions too low
+  - *Status:* Scope and DAQ recordings from before version 1.00 show the right position and
+    voltages. A missing 'bits' counts as 8. The offset is calculated from 'vPos', as those
+    versions did, or is the middle if there is neither.
 
-- **R238** `libsigrok4DSL/session_driver.c:1149` (open)
+- **R238** `libsigrok4DSL/session_driver.c:1149` (**fixed**)
   A version 1 file with 'total probes' before 'capturefile' crashes DSView.
   - *Fix:* allocate the buffer after reading all keys; check it.
   - *Example:* Crafted or edited header → NULL write
+  - *Status:* In recordings of the oldest format, the order of the header's entries no longer
+    matters. The buffer is made when all of them are known.
 
-- **R253** `libsigrok4DSL/session_driver.c:335` (open)
+- **R253** `libsigrok4DSL/session_driver.c:335` (**fixed**)
   Scope files up to 0.98 with one channel off play wrongly.
   - *Fix:* for version 1 divide by the enabled channels, not by both.
   - *Example:* enable1 = 0 → channel 0 at half length, every second sample
+  - *Status:* Scope recordings up to 0.98 with one channel off play that channel in full. The
+    other one, of which there is no data, is left out.
 
-- **R254** `libsigrok4DSL/session_driver.c:2101` (open)
+- **R254** `libsigrok4DSL/session_driver.c:2101` (**fixed**)
   v0.99 DAQ files get a wrong scale in decimal-comma locales: `strtod()` reads mapMax and
   mapMin.
   - *Fix:* `g_ascii_strtod()`, still accepting a comma; write with `g_ascii_formatd()`.
   - *Example:* 'mapMax0 = 3.300000' on German Linux → 3
+  - *Status:* The range of a DAQ channel is read right in every language, with a decimal point
+    or a comma, and is always written with a point.
 
-- **R272** `libsigrok4DSL/session_driver.c:236` (open)
+- **R272** `libsigrok4DSL/session_driver.c:236` (**fixed**)
   After a read error, the recording's next run starts with leftovers.
   - *Fix:* drop the pending packet buffer in `dev_acquisition_start()`.
   - *Example:* Network drive fails once, Run again → all shifted, end cut off
+  - *Status:* After a failed run, a recording starts from its beginning again.
 
-- **R308** `libsigrok4DSL/session_driver.c:1563` (open)
+- **R308** `libsigrok4DSL/session_driver.c:1563` (**fixed**)
   A recording refused for an empty header entry stays open (1688 too), and line 777 leaves the
   device marked open.
   - *Fix:* close and free on these paths.
   - *Example:* Windows: file cannot be deleted until DSView ends
+  - *Status:* A refused recording is always closed again, and the device is not left marked as
+    open.
 
-- **R540** `libsigrok4DSL/session_driver.c:768` (open)
+- **R540** `libsigrok4DSL/session_driver.c:768` (**fixed**)
   Scope recordings without stored measurements show invented ones.
   - *Fix:* set `measure_valid` only when the first key is read, and test it in
     `dsosignal.cpp:822`.
   - *Example:* File from 0.96 or older → Vmax and Vmin both 5 V
+  - *Status:* A scope recording without stored measurements shows '--' instead of invented
+    values. The change in the file driver is enough for that. Files of 0.97 to 0.99 have some
+    measurements, but no RMS and mean, so these two are still not right there.
 
 ## Older bugs: Saving and exporting (36)
 
-- **R16** `DSView/pv/storesession.cpp:689` (security, open)
+- **R16** `DSView/pv/storesession.cpp:689` (security, **fixed**)
   Saving a channel name of 289 bytes or more overflows a 300-byte stack buffer (694, 791 too).
   - *Fix:* `std::string` or snprintf.
   - *Example:* 1000 characters in a .dsl's probe0
+  - *Status:* Names, triggers and units of any length can be saved. The numbers of a DAQ
+    channel's value map are written without a fixed buffer as well (1e300 would not have fitted
+    either), and with a decimal point in every language.
 
-- **R24** `DSView/pv/ZipMaker.cpp:111` (open)
+- **R24** `DSView/pv/ZipMaker.cpp:111` (**fixed**)
   A full disk leaves a broken .dsl but reports success: `AddFromBuffer()` and `Close()` (88)
   ignore minizip errors (`srzip.c:88-95`, 305 too).
   - *Fix:* check each call and set `m_error`.
   - *Example:* 2 GB capture, 1 GB free → 100 %, data lost
+  - *Status:* Every step of writing a recording is checked. If one fails, for example because
+    the disk is full, there is a message and the broken file is removed.
 
-- **R25** `DSView/pv/dialogs/storeprogress.cpp:128` (open)
+- **R25** `DSView/pv/dialogs/storeprogress.cpp:128` (**fixed**)
   Exports and cancelled or failed saves count as saved: `closeEvent()` always sends
   `DSV_MSG_SAVE_COMPLETE`, so DSView never asks again and makes a waiting device switch.
   - *Fix:* only after a successful save.
@@ -608,56 +827,80 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       capture, and if a device switch was waiting for the save, it switches at once and the
       data is gone. `StoreProgress::closeEvent()` (`DSView/pv/dialogs/storeprogress.cpp:128`)
       sends `DSV_MSG_SAVE_COMPLETE` however the dialog ends.
+  - *Status:* Only a recording that was written completely counts as saved. After Cancel or an
+    error the data stay, and DSView asks about them again. A switch to a device chosen in the
+    list is called off. If a device was plugged in or unplugged meanwhile, DSView asks 'Save
+    captured data?' again before it switches. An export no longer counts as a save.
 
-- **R26** `DSView/pv/storesession.cpp:1685` (open)
+- **R26** `DSView/pv/storesession.cpp:1685` (**fixed**)
   Saving overwrites files unasked: all saves of a capture propose one name, and '.dsl' is added
   after the dialog's check (1780 too).
   - *Fix:* ask if the file exists.
   - *Example:* Save all, then a range → the full capture is gone
+  - *Status:* DSView asks once before it overwrites a file, when OK is pressed and the name is
+    complete; with No the dialog stays open. The second file of a capture is proposed with '-2'
+    at the end, the third with '-3'.
 
-- **R32** `DSView/pv/storesession.cpp:929` (open)
+- **R32** `DSView/pv/storesession.cpp:929` (**fixed**)
   Failed exports look successful: the results of `open()`, the stream and the output module are
   ignored.
   - *Fix:* check them and set `_error`.
   - *Example:* Export over a CSV open in Excel → nothing written
+  - *Status:* An export that cannot open or write its file says so, with the system's reason,
+    for example that another program has the file open. Only if writing a .sr file fails in the
+    middle is the reason missing. A file that could not be opened stays as it was; one that was
+    written only in part is removed.
 
-- **R33** `DSView/pv/storesession.cpp:217` (open)
+- **R33** `DSView/pv/storesession.cpp:217` (**fixed**)
   A save that cannot open its target deletes the recording there, despite the failed
   `CreateNew()` (180, 185, 190 too).
   - *Fix:* only after a successful one.
   - *Example:* Linux: save over write-protected `run1.dsl` → an error, file gone
+  - *Status:* A file that could not be opened for writing is no longer deleted. Nothing is
+    removed before DSView has created the file itself.
 
-- **R35** `DSView/pv/storesession.cpp:1038` (open)
+- **R35** `DSView/pv/storesession.cpp:1038` (**fixed**)
   Exports up to an end cursor in the first 16,777,216 samples include all later blocks:
   `end_block` > 0 doubles as 'there is an end' (295 in saving too).
   - *Fix:* test `end_index` > 0.
   - *Example:* 50M samples, cursors at 1003 and 5000 → 33M extra rows
+  - *Status:* A saved range contains exactly the samples between the two cursors, rounded to
+    whole groups of 64.
 
-- **R49** `DSView/pv/dialogs/protocolexp.cpp:129` (open)
+- **R49** `DSView/pv/dialogs/protocolexp.cpp:129` (**fixed**)
   The export dialog deletes itself while exporting: on device changes, or if `closeSelf()`'s
   timer hits the end.
   - *Fix:* delete it after `exec()`, and hold back device switches until then.
   - *Example:* Long export, unplug → heap corruption
+  - *Status:* The export dialog is deleted only when it has returned, and the timer that could
+    close it too early is gone. The export works on copies of the times and texts, so a device
+    may come or go meanwhile. A device switch therefore does not have to wait for the export,
+    and DSView still asks 'Save captured data?' at once.
 
-- **R53** `libsigrok4DSL/output/gnuplot.c:147` (open)
+- **R53** `libsigrok4DSL/output/gnuplot.c:147` (**fixed**)
   Exporting an opened recording to gnuplot crashes if a lower channel is missing: the channel
   index serves as list position.
   - *Fix:* look it up by index.
   - *Example:* Only channels 1 and 2 → read through NULL
+  - *Status:* The gnuplot export names the channels in the order of the columns, and no longer
+    looks them up by their number.
 
-- **R55** `DSView/pv/dialogs/protocolexp.cpp:283` (open)
+- **R55** `DSView/pv/dialogs/protocolexp.cpp:283` (**fixed**)
   A decoder export can use freed annotations: a repeat capture or removing the decoder deletes
   them meanwhile.
   - *Fix:* copy them first, or block both.
   - *Example:* Long export in Repeat mode
+  - *Status:* The export copies the times and texts before its worker starts. A repeated
+    capture goes on meanwhile and may clear the results, and the decoder may be removed.
 
-- **R57** `DSView/pv/storesession.cpp:603` (open)
+- **R57** `DSView/pv/storesession.cpp:603` (**fixed**)
   A range ending on a multiple of 16,777,216 takes a block too many; at the data's end the
   saved file cannot be opened (264, 1019 too).
   - *Fix:* use the block of `end_index` - 1, its offset plus one.
   - *Example:* 2^25 samples, end cursor at the edge → 3 blocks promised, 2 written
+  - *Status:* A range is right too if it ends exactly at the end of a block.
 
-- **R76** `DSView/pv/storesession.cpp:243` (open)
+- **R76** `DSView/pv/storesession.cpp:243` (**fixed**)
   A start cursor at or behind the data's end silently saves an unusable .dsl over any existing
   file (line 241 needs >=; the export at 1005 too).
   - *Fix:* check it in `StoreProgress::accept()`.
@@ -667,14 +910,17 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       lies behind the end of the data gives a useless file and no message. The range is checked
       only if both cursors are chosen, and the store thread then just logs the error and
       returns.
+  - *Status:* If there are no data in the range, DSView says so and writes no file.
 
-- **R81** `DSView/pv/ZipMaker.cpp:231` (open)
+- **R81** `DSView/pv/ZipMaker.cpp:231` (**fixed**)
   A crafted .dsl can end DSView: the 64-bit size of its 'session' or 'decoders' entry is cut to
   an int.
   - *Fix:* refuse sizes above a few MB, and check the bytes read.
   - *Example:* `0x80000000` bytes → QByteArray throws
+  - *Status:* The 'session' and 'decoders' parts of a recording are read only up to 16 MB, and
+    only if they are complete. Otherwise the file opens without these settings.
 
-- **R84** `DSView/pv/storesession.cpp:1136` (open)
+- **R84** `DSView/pv/storesession.cpp:1136` (**fixed**)
   Exports are garbled if channels were switched after the capture: the modules count enabled
   channels, not captured ones (1055, `csv.c:304`, 327, `vcd.c:225`, `gnuplot.c:218`).
   - *Fix:* pass the exported channels.
@@ -688,8 +934,11 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       channels into one column when one of them was switched off after the capture.
       StoreSession interleaves all captured channels, but the module counts only those that are
       on now.
+  - *Status:* An export holds the channels that are on and were captured, under their own
+    names. Channels switched on later are left out, and one that was switched off as well. If
+    none is left, there is the message 'No data to save.', for saving a logic recording too.
 
-- **R90** `DSView/pv/storesession.cpp:366` (open)
+- **R90** `DSView/pv/storesession.cpp:366` (**fixed**)
   On Windows a cancelled save leaves a broken .dsl: the zip still has it open on removal (217,
   339, 442, 453, 499, 511 too), and the StoreSession is never deleted
   (`storeprogress.cpp:115`).
@@ -700,14 +949,17 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       cancelled save its zip file stays open until the program ends. On Windows the
       half-written .dsl then can't be removed: `QFile::remove()` fails on the open file, and it
       stays behind, locked. Every save or export leaks the object as well.
+  - *Status:* A cancelled or failed save closes its file and then removes it, also on Windows.
+    The object behind the dialog is now deleted, so no file stays locked.
 
-- **R96** `libsigrok4DSL/output/csv.c:328` (open)
+- **R96** `libsigrok4DSL/output/csv.c:328` (**fixed**)
   On Linux, and on macOS from a shell, decimal-comma locales make scope and DAQ CSV files
   unusable (382 too).
   - *Fix:* `g_ascii_formatd()`.
   - *Example:* LANG=`de_DE`, two channels → '0,98425,-1,96850'
+  - *Status:* Scope and DAQ values in CSV files have a decimal point in every language.
 
-- **R97** `libsigrok4DSL/output/csv.c:130` (open)
+- **R97** `libsigrok4DSL/output/csv.c:130` (**fixed**)
   The device's present volts/div scales older captures: scope exports and saved files
   (`storesession.cpp:704`, 787), FFTs (`spectrumstack.cpp:164`) and the DAQ view
   (`analogsignal.cpp:355`, 668).
@@ -727,31 +979,48 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       present setting, while the GUI's own measurements use the setting of the capture
       (`get_measure_voltage_factor`). `storesession.cpp:704` saves the present setting too, so
       a saved recording is wrong as well.
+  - *Status:*
+    - `DSView/pv/data/spectrumstack.cpp:164` fixed: The FFT is scaled with the volts/div the
+      samples were taken with, not with the dial.
+    - `DSView/pv/view/analogsignal.cpp:668` fixed: The ruler, the hover box and the cursors of
+      DAQ traces use the volts/div or the entered value map that belong to the captured
+      samples. Another volts/div chosen later in the device options does not change them.
+    - `libsigrok4DSL/output/csv.c:130` fixed: The view, the measurements, exported files and
+      recordings all use the volts/div that the samples were taken with. A value map that the
+      user enters applies at once.
 
-- **R109** `libsigrok4DSL/output/srzip.c:214` (open)
+- **R109** `libsigrok4DSL/output/srzip.c:214` (**fixed**)
   With channels off, a .sr export shows wrong signals in PulseView: 'probeN' names the channel,
   but data is packed by position.
   - *Fix:* number the exported channels 1, 2, 3.
   - *Example:* 1 and 3 on → channel 1 shows 3
+  - *Status:* In a .sr file the exported channels are now probe1, probe2 and so on, and 'total
+    probes' is their number. libsigrok's reader (`session_file.c`) takes probeN for bit N-1 of
+    a sample; the format's page in sigrok's wiki does not say it.
 
-- **R114** `DSView/pv/storesession.cpp:915` (open)
+- **R114** `DSView/pv/storesession.cpp:915` (**fixed**)
   CSV times from a start cursor are up to 7 samples late: data starts at a byte boundary,
   labels at the exact sample.
   - *Fix:* round `_start_index` down to 8 for both.
   - *Example:* 1 MHz, cursor at 1003 → edges 3 us late
+  - *Status:* A range begins at the right sample, in recordings and in exported files.
 
-- **R125** `libsigrok4DSL/output/srzip.c:250` (open)
+- **R125** `libsigrok4DSL/output/srzip.c:250` (**fixed**)
   A .sr export of over 268 million samples is only partly readable: the chunk number is cast to
   short.
   - *Fix:* print it as int.
   - *Example:* Chunk 32768 becomes logic-1--32768
+  - *Status:* The pieces of a .sr file are numbered without a limit at 32,767.
 
-- **R136** `DSView/pv/dialogs/protocolexp.cpp:232` (open)
+- **R136** `DSView/pv/dialogs/protocolexp.cpp:232` (**fixed**)
   A decoder export that cannot create its file looks successful, and the first proposal is '/'.
   - *Fix:* check `open()`, and start in the home folder.
   - *Example:* Linux, first export, OK → no file
+  - *Status:* If the file can't be created, DSView says 'Open file error!', and the dialog
+    stays open. The first export starts in the home folder. If writing fails later, for example
+    on a full disk, there is a message too, and the incomplete file is removed.
 
-- **R140** `DSView/pv/storesession.cpp:1250` (open)
+- **R140** `DSView/pv/storesession.cpp:1250` (**fixed**)
   VCD exports end at the last edge, as `vcd.c:259` never gets `SR_DF_END` to write the final
   time.
   - *Fix:* send it before `cleanup()`.
@@ -760,40 +1029,53 @@ Every finding of a review of all C, C++ and Python sources and build files at co
     - `libsigrok4DSL/output/vcd.c:259` An exported VCD file ends at the last edge, so the quiet
       end of a capture is lost. The final timestamp is written when the end packet comes, but
       `StoreSession::export_exec()` never sends one to the module.
+  - *Status:* A VCD file ends with the time of the end of the capture.
 
-- **R143** `DSView/pv/dialogs/protocolexp.cpp:343` (open)
+- **R143** `DSView/pv/dialogs/protocolexp.cpp:343` (**fixed**)
   A comma or quote in a text breaks decoder CSV files.
   - *Fix:* quote such fields, and double their quotes.
   - *Example:* UART as ascii: a comma shifts columns, a quote swallows rows
+  - *Status:* Texts and row titles with a comma, a quote or a line break are put in quotes, as
+    programs that read CSV expect. This holds for the .txt export too, which has the same
+    columns.
 
-- **R165** `libsigrok4DSL/output/csv.c:129` (open)
+- **R165** `libsigrok4DSL/output/csv.c:129` (**fixed**)
   With 32 channels a compressed CSV has extra rows: the negative 1 &lt;&lt; 31 fills the 64-bit
   mask's upper half.
   - *Fix:* 1ULL &lt;&lt; i, and compare only unitsize bytes.
   - *Example:* Edge at sample 10 → also rows at 9 and each buffer end
+  - *Status:* Compressed CSV files with 32 channels have no extra rows. Only the bytes that
+    belong to a sample are compared.
 
-- **R172** `libsigrok4DSL/output/csv.c:280` (open)
+- **R172** `libsigrok4DSL/output/csv.c:280` (**fixed**)
   A compressed CSV from a start cursor lacks its first row if all channels are low there: the
   first sample is told by its absolute index.
   - *Fix:* a first-row flag.
   - *Example:* Idle-low start → it begins at the first edge
+  - *Status:* A compressed CSV file always has a first row, also if it begins at a cursor where
+    all channels are low.
 
-- **R195** `libsigrok4DSL/output/vcd.c:240` (open)
+- **R195** `libsigrok4DSL/output/vcd.c:240` (**fixed**)
   VCD edges are half a unit off at 400 kHz, 400 MHz and 800 MHz: times are rounded to us or ns.
   - *Fix:* a finer unit and a 64-bit period.
   - *Example:* Toggling at 400 kHz → 2 and 3 us pulses
+  - *Status:* VCD files get a finer time unit, down to 1 ps, if a sample would take a fraction
+    of the unit, as at 400 kHz, 400 MHz and 800 MHz. Files of other rates keep their unit. IEEE
+    1364 allows 1, 10 or 100 of s, ms, us, ns, ps or fs.
 
-- **R212** `DSView/pv/dialogs/protocolexp.cpp:254` (open)
+- **R212** `DSView/pv/dialogs/protocolexp.cpp:254` (**fixed**)
   Exporting with no row ticked silently empties the chosen file.
   - *Fix:* check before opening it.
   - *Example:* Untick the first row, confirm an existing CSV → 0 bytes
+  - *Status:* With no row ticked, DSView says 'No data to export!' before it asks for a file.
 
-- **R222** `DSView/pv/dialogs/protocolexp.cpp:249` (open)
+- **R222** `DSView/pv/dialogs/protocolexp.cpp:249` (**fixed**)
   Only the first 20 ticked rows are exported, silently.
   - *Fix:* use vectors, not fixed arrays.
   - *Example:* 'Numbers and State', 25 rows
+  - *Status:* All ticked rows are exported, however many there are.
 
-- **R229** `DSView/pv/storesession.cpp:1249` (open)
+- **R229** `DSView/pv/storesession.cpp:1249` (**fixed**)
   Cancelled exports leave partial files that look complete (decoder results at
   `protocolexp.cpp:359` too).
   - *Fix:* delete them after `cleanup()`.
@@ -805,55 +1087,76 @@ Every finding of a review of all C, C++ and Python sources and build files at co
     - `DSView/pv/storesession.cpp:1249` Cancelling an export leaves the part written so far,
       which looks like a complete file. The save functions remove the file when `_canceled` is
       set; `export_exec()` doesn't.
+  - *Status:*
+    - `DSView/pv/dialogs/protocolexp.cpp:359` fixed: A cancelled export removes its incomplete
+      file.
+    - `DSView/pv/storesession.cpp:1249` fixed: A cancelled export leaves no file behind, in any
+      format.
 
-- **R273** `DSView/pv/storesession.cpp:1236` (open)
+- **R273** `DSView/pv/storesession.cpp:1236` (**fixed**)
   With Qt 5, non-ASCII units and names in DAQ CSV files are garbled: const char\* is read as
   Latin-1 (1174 too).
   - *Fix:* `QString::fromUtf8()`, as in line 1110.
   - *Example:* Degrees Celsius on Linux
+  - *Status:* Names and units in all CSV files are now written the way the logic export did it
+    already, as UTF-8 also with Qt 5.
 
-- **R306** `DSView/pv/storesession.cpp:1492` (open)
+- **R306** `DSView/pv/storesession.cpp:1492` (**fixed**)
   Files saved up to 1.3.1 (Modbus set to RX) or 1.3.2 (LED colours) silently lose settings of
   renamed decoder options.
   - *Fix:* map the old names, or report unused options.
   - *Example:* Modbus, 'channel' = RX → 'Frame contains error'
+  - *Status:* Renamed decoder options are translated when a file is loaded: the 'channel' of
+    Modbus, the 'colors' of the LED decoder, and '`nominal_bitrate`' of CAN, which only version
+    1.2.2 had. The LED decoder gets the old value for both new options.
 
-- **R309** `libsigrok4DSL/output/vcd.c:164` (open)
+- **R309** `libsigrok4DSL/output/vcd.c:164` (**fixed**)
   Channel names with spaces make VCD files other programs misread.
   - *Fix:* replace the spaces.
   - *Example:* 'SPI CLK'
+  - *Status:* Spaces in channel names become '\_' in VCD files. In IEEE 1364, white space ends
+    a name.
 
-- **R407** `DSView/pv/storesession.cpp:1296` (open)
+- **R407** `DSView/pv/storesession.cpp:1296` (**fixed**)
   Each save, even automatic ones of the settings, leaks every decoder's option objects.
   - *Fix:* make `dec_binding`, never deleted, a local object (1395 leaks a list).
   - *Example:* A few KB each
+  - *Status:* Saving the decoders no longer makes the option objects that were never freed. The
+    copied decoder list that leaked in `load_decoders()` is gone too.
 
-- **R410** `DSView/pv/storesession.cpp:319` (open)
+- **R410** `DSView/pv/storesession.cpp:319` (**fixed**)
   In Chinese, most save and export errors appear in English: they are looked up on the dialog
   page (333, 413, 437, 494, 814-850, 898, 1080 too).
   - *Fix:* `STR_PAGE_MSG`.
   - *Example:* Export without data
+  - *Status:* The error messages of the save thread and of the export are looked up on the page
+    where their translations are.
 
-- **R413** `DSView/pv/dialogs/protocolexp.cpp:192` (open)
+- **R413** `DSView/pv/dialogs/protocolexp.cpp:192` (**fixed**)
   A decoder export's folder is not remembered if it is the last opened file's.
   - *Fix:* compare with protocolExportPath.
   - *Example:* Open and export in `D:/data`, export again
+  - *Status:* The folder of a decoder export is always remembered.
 
-- **R468** `DSView/pv/dialogs/storeprogress.cpp:139` (open)
+- **R468** `DSView/pv/dialogs/storeprogress.cpp:139` (**fixed**)
   Enter does nothing in the Save and Export dialogs once another control has focus: keys go to
   QWidget, not QDialog.
   - *Fix:* `DSDialog::keyPressEvent(event)`.
   - *Example:* Pick a listed cursor, press Enter
+  - *Status:* Enter presses OK in the Save and Export dialogs, whichever control has the focus.
 
 ## Older bugs: Capture session (28)
 
-- **R31** `DSView/pv/sigsession.cpp:1004` (open)
+- **R31** `DSView/pv/sigsession.cpp:1004` (**fixed**)
   OK in Device Options or loading a profile distorts the shown capture's times: `reload()`
   stamps the device's present rate and depth (1005) on it.
   - *Fix:* only without captured data.
   - *Example:* 100 MHz capture, 16 channels (20 MHz) → 5 times too long, even when saved
+  - *Status:* OK in the device options, or loading a profile, no longer changes the times,
+    frequencies and stored sample rate of the capture on screen; the new settings count from
+    the next capture.
 
-- **R47** `DSView/pv/appcontrol.cpp:111` (open)
+- **R47** `DSView/pv/appcontrol.cpp:111` (**fixed**)
   A decoders folder path over 255 bytes in UTF-8 overruns a 256-byte stack buffer at start.
   - *Fix:* pass the QByteArray's data to `srd_init()` directly.
   - *Example:* About 85 Chinese characters → crash before the window appears
@@ -862,19 +1165,25 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       it is installed in a folder with a very long path. The path (up to 499 bytes) and
       '/demo/analog' are copied into 500 bytes; `ds_set_user_data_dir()` in `lib_main.c:265`
       has no limit either.
+  - *Status:* DSView no longer crashes at start when the path of its decoders folder is longer
+    than 255 bytes, as it easily is with Chinese names.
 
-- **R48** `DSView/pv/sigsession.cpp:2496` (open)
+- **R48** `DSView/pv/sigsession.cpp:2496` (**fixed**)
   A new demo pattern, or Single, Repeat or Loop, frees the samples a running decode reads.
   - *Fix:* `clear_all_decode_task2()` first, as `switch_work_mode()` does.
   - *Example:* 'Single' during a long demo decode → access violation
+  - *Status:* Choosing Single, Repeat, Loop or another pattern of the demo device now stops a
+    running decoder before the samples are freed, so DSView no longer crashes.
 
-- **R50** `DSView/pv/sigsession.cpp:348` (open)
+- **R50** `DSView/pv/sigsession.cpp:348` (**fixed**)
   Closing a .dsl with decoders reads freed memory: `ds_remove_device()` frees the channels
   before the decoders and signals that use them (`view.cpp:741`).
   - *Fix:* clear both first.
   - *Example:* Click its close button → `Signal::enabled()` on a freed `sr_channel`
+  - *Status:* Closing a recording removes its decoders and signals before its channels are
+    freed, so the view no longer reads freed memory.
 
-- **R60** `DSView/pv/sigsession.cpp:2621` (not certain, open)
+- **R60** `DSView/pv/sigsession.cpp:2621` (not certain, **fixed**)
   PC sleep in an armed single capture closes the USB handle under running transfers:
   `stop_capture()` only asks for the upload and returns false before `ds_close_all_device()`
   (`lib_main.c:1768`).
@@ -886,89 +1195,118 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       the captured data, `stop_capture()` only asks for the upload and returns false;
       `SigSession::ProcessPowerEvent()` ignores that, and `ds_close_all_device()` closes the
       USB handle under the running transfers.
+  - *Status:* When the PC goes to sleep, DSView ends a running capture completely before it
+    closes the device, also one that still waits for its trigger.
 
-- **R71** `DSView/pv/sigsession.cpp:1808` (open)
+- **R71** `DSView/pv/sigsession.cpp:1808` (**fixed**)
   Math on stopped scope data can write far past a heap buffer sized by the device's present
   limit, not the capture.
   - *Fix:* use the snapshot's sample count.
   - *Example:* DSCope U2B20: Single, channel 1 off and on, Math → 51 KB
+  - *Status:* Math on a stopped oscilloscope capture gets as much room as the capture has
+    samples, whatever the device is set to meanwhile.
 
-- **R115** `DSView/pv/sigsession.cpp:2626` (open)
+- **R115** `DSView/pv/sigsession.cpp:2626` (**fixed**)
   After sleep, settings made before the next Start are silently refused: only Start reopens the
   closed device.
   - *Fix:* reopen the active device in `ds_reload_device_list()`.
   - *Example:* Scope, wake, dial 1 V to 2 V, Start → voltages doubled
+  - *Status:* When the PC wakes, DSView opens the device again, so settings made before the
+    next Start reach it.
 
-- **R124** `DSView/pv/sigsession.cpp:2105` (open)
+- **R124** `DSView/pv/sigsession.cpp:2105` (**fixed**)
   A capture that cannot start ends silently, and queued decoders stay at 0 %:
   `DS_EV_COLLECT_TASK_END_BY_ERROR` counts as a normal end.
   - *Fix:* report it and stop the decode tasks.
   - *Example:* Open a .dsl, rename it, Run → empty view
+  - *Status:* A capture that can't be started now ends with a message, which names the file if
+    it is a recording, and its decoders no longer wait for data.
 
-- **R128** `DSView/pv/sigsession.cpp:264` (open)
+- **R128** `DSView/pv/sigsession.cpp:264` (**fixed**)
   Selecting a recording whose file is gone silently returns to the previous device and clears
   its capture: only some error codes are handled.
   - *Fix:* accept only `SR_OK` and report all else.
   - *Example:* Open `a.dsl`, capture with the demo, delete `a.dsl`, choose it
+  - *Status:* If a recording chosen in the device list can't be opened, DSView now says so and
+    names the file; the capture that was on screen is cleared, as before.
 
-- **R155** `DSView/pv/sigsession.cpp:1100` (open)
+- **R155** `DSView/pv/sigsession.cpp:1100` (**fixed**)
   Switching a channel in Device Options scrambles the user's order: positions are handed back
   by list place, not by channel.
   - *Fix:* copy each channel's own.
   - *Example:* Drag D3 to the top, untick D0 → D3 at the bottom
+  - *Status:* Channels, and decoders between them, keep their order when a channel is switched
+    on or off; a channel that is switched on goes next to its neighbour, so an order that was
+    never changed stays as it was.
 
-- **R157** `DSView/pv/sigsession.cpp:1948` (open)
+- **R157** `DSView/pv/sigsession.cpp:1948` (**fixed**)
   Removing all decoders or opening the next file while one runs leaks it and its results: the
   thread to delete it is already joined.
   - *Fix:* delete it here.
   - *Example:* Long decode → hundreds of MB
+  - *Status:* When all decoders are removed, or another file is opened, while one is decoding,
+    that one is deleted as well, with all its results.
 
-- **R184** `DSView/pv/sigsession.cpp:2075` (open)
+- **R184** `DSView/pv/sigsession.cpp:2075` (**fixed**)
   At start, a device on a too slow USB port is silently missing: the 'USB port speed is too
   low' event precedes the main window's callback.
   - *Fix:* keep it until then.
   - *Example:* DSLogic at 12 Mbit/s → only the demo listed
+  - *Status:* If a device is connected to a USB port that is too slow when DSView starts, the
+    message about the port speed now appears once the window is there.
 
-- **R194** `DSView/pv/sigsession.cpp:572` (open)
+- **R194** `DSView/pv/sigsession.cpp:572` (**fixed**)
   Opened recordings get the current time as capture time: nothing reads `SR_CONF_TRIGGER_TIME`.
   - *Fix:* use the file's value.
   - *Example:* Last month's .dsl, export CSV → 'sampled on' today
+  - *Status:* An opened recording keeps the time at which it was captured, for example in the
+    header of a CSV export; files that hold no time still get the time of opening.
 
-- **R196** `DSView/pv/sigsession.cpp:884` (open)
+- **R196** `DSView/pv/sigsession.cpp:884` (**fixed**)
   A scope waiting for a trigger keeps a CPU core busy: each paint requests the next via
   `check_update()` (`viewport.cpp:175`).
   - *Fix:* leave this to `feed_timeout()`.
   - *Example:* DSCope, trigger on channel 0, no signal
+  - *Status:* While the oscilloscope waits for a trigger, DSView repaints about 17 times a
+    second instead of without pause.
 
-- **R205** `DSView/pv/sigsession.cpp:2308` (open)
+- **R205** `DSView/pv/sigsession.cpp:2308` (**fixed**)
   In Single mode the trigger time in file, CSV header and file name is when Run was pressed:
   only buffer swaps set it.
   - *Fix:* set it for every triggered capture.
   - *Example:* Armed 09:00, triggered 14:37 → 09:00
+  - *Status:* In Single mode too, a file and its proposed name now carry the time of the
+    trigger instead of the time when Run was pressed.
 
-- **R240** `DSView/pv/sigsession.cpp:1727` (open)
+- **R240** `DSView/pv/sigsession.cpp:1727` (**fixed**)
   Options changed while a decoder works on a running capture never apply, though the dialog
   shows them.
   - *Fix:* decode again at its end if `options_changed()`.
   - *Example:* UART at 115200, set to 9600 in a stream capture
+  - *Status:* Decoder options that are changed during a capture are applied when it has ended,
+    also if it is stopped in the pause of Repeat.
 
-- **R242** `DSView/pv/sigsession.cpp:1907` (open)
+- **R242** `DSView/pv/sigsession.cpp:1907` (**fixed**)
   A decoder queued as the decode thread ends may stay at 0 %.
   - *Fix:* clear `_is_decoding` in `get_top_decode_task()`, under the queue's mutex.
   - *Example:* OK in a running decoder's settings: up to 7 % of cases
+  - *Status:* A decoder that is queued, or whose settings are confirmed, just as another one
+    ends now always runs and no longer stays at 0 %.
 
-- **R257** `DSView/pv/sigsession.cpp:1643` (open)
+- **R257** `DSView/pv/sigsession.cpp:1643` (**fixed**)
   Decoders loaded with a profile never run on the logic capture on screen, as no task is added
   for them, and their rows are missing.
   - *Fix:* add the tasks after `load_decoders()` if there is data.
   - *Example:* Capture I2C, load a .dsc with an I2C decoder
+  - *Status:* Decoders that are loaded with a profile now decode the capture on screen at once.
 
-- **R348** `DSView/pv/sigsession.cpp:343` (open)
+- **R348** `DSView/pv/sigsession.cpp:343` (**fixed**)
   Closing a file still being read does nothing, even once confirmed.
   - *Fix:* stop the capture first, or tell the user.
   - *Example:* Large .dsl, click x, Yes
+  - *Status:* Closing a recording that is still being read now stops the reading and closes it.
 
-- **R351** `DSView/pv/sigsession.cpp:1730` (open)
+- **R351** `DSView/pv/sigsession.cpp:1730` (**fixed**)
   Changing a running decoder's options can crash DSView: `clear()` sets `_snapshot` to NULL
   while `decode_data()` uses it.
   - *Fix:* first wait for the task to stop.
@@ -978,90 +1316,120 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       can crash DSView. `SigSession::rst_decoder()` (`sigsession.cpp:1729-1730`) only sets the
       stop flag and then calls `clear()` from the GUI thread, which makes `_snapshot` null
       while `decode_data()` may be between its loop test and `_snapshot->get_samples()`.
+  - *Status:* When the settings of a decoder are changed while it works, DSView waits until it
+    has stopped before it clears its results, and no longer crashes.
 
-- **R360** `DSView/pv/sigsession.cpp:2141` (not certain, open)
+- **R360** `DSView/pv/sigsession.cpp:2141` (not certain, **fixed**)
   Unplugging the device in the pause of a repeated capture runs `stop_capture()` on a libsigrok
   thread, touching GUI timers and widgets.
   - *Fix:* only post the detach message here; stop in the GUI thread.
   - *Example:* Linux → `QWidget::update()` on the wrong thread
+  - *Status:* If the device is unplugged in the pause of a repeated capture, the capture is now
+    stopped on the thread of the window, which alone may touch its timers and the display.
 
-- **R385** `DSView/pv/appcontrol.cpp:93` (not certain, open)
+- **R385** `DSView/pv/appcontrol.cpp:93` (not certain, **fixed**)
   If the capture library cannot be initialized, DSView silently crashes on Windows, or opens
   without any device.
   - *Fix:* check `_session->init()`, initialise the mutex first, show a message, keep the demo
     device.
   - *Example:* `libusb_init()` fails → all-zero mutex unlocked → access violation
+  - *Status:* If the USB library can't start, DSView says so and goes on with recordings and
+    the demo device, instead of crashing.
 
-- **R411** `DSView/pv/sigsession.cpp:580` (open)
+- **R411** `DSView/pv/sigsession.cpp:580` (**fixed**)
   The pause chosen for Repeat mode is silently replaced by 0.1 s once a repeated stream capture
   was started (`samplingbar.cpp:1089` too).
   - *Fix:* leave `_repeat_intvl` alone, and use 0.1 s for streams where the timer is started
     (2225-2239).
   - *Example:* 5 s in buffer mode, one stream capture, back → 0.1 s
+  - *Status:* The pause chosen for Repeat is kept when a stream capture, or one of the demo
+    device, was repeated in between.
 
-- **R466** `DSView/pv/sigsession.cpp:629` (not certain, open)
+- **R466** `DSView/pv/sigsession.cpp:629` (not certain, **fixed**)
   A capture failing at once can stay shown as running: the collect thread may clear
   `_is_working` before this line sets it.
   - *Fix:* set it before `exec_capture()`, undo on failure.
   - *Example:* Run a deleted .dsl with a decoder → Stop stays shown
+  - *Status:* A capture that fails at once is no longer shown as running.
 
-- **R503** `DSView/pv/sigsession.cpp:2198` (not certain, open)
+- **R503** `DSView/pv/sigsession.cpp:2198` (not certain, **fixed**)
   In Repeat mode a failed restart leaves DSView 'running' for ever.
   - *Fix:* end the repeat if `exec_capture()` returns false (line 2248 too).
   - *Example:* The repeat timer cannot open the device → no more captures, no message
+  - *Status:* If a repeated capture can't be started again, the repetition ends with a message
+    instead of seeming to run for ever.
 
-- **R547** `DSView/pv/sigsession.cpp:516` (not certain, open)
+- **R547** `DSView/pv/sigsession.cpp:516` (not certain, **fixed**)
   After a single scope capture ends by itself the view may repaint 20 times a second until the
   next Run.
   - *Fix:* on `DSV_MSG_COLLECT_END`, not only in `exit_capture()`, stop the timer and unlock
     the data.
   - *Example:* DSCope on Windows, channel 0 trigger
+  - *Status:* When an oscilloscope capture has ended by itself, its timers stop, and the view
+    is no longer repainted all the time.
 
-- **R548** `DSView/pv/sigsession.cpp:1693` (open)
+- **R548** `DSView/pv/sigsession.cpp:1693` (**fixed**)
   Removing a decoder can free it while the decode thread uses it, as its state is Stopped at
   once.
   - *Fix:* note the current task under `_decode_task_mutex`, check `_delete_flag` there.
   - *Example:* Slow decoder: change options, delete within a block
+  - *Status:* A decoder that is deleted while it still works is freed only after it has
+    stopped, so DSView no longer crashes.
 
-- **R553** `DSView/pv/sigsession.cpp:1236` (not certain, open)
+- **R553** `DSView/pv/sigsession.cpp:1236` (not certain, **fixed**)
   If a live-decoded capture's first packet precedes the decode task, blocks are freed while
   being read.
   - *Fix:* decide by whether there are decoders.
   - *Example:* GUI thread held up some ms after the start
+  - *Status:* While decoders follow a running capture, its samples are kept from the first
+    packet on, so none are freed under a decoder.
 
 ## Older bugs: Captured data and decode results (28)
 
-- **R17** `DSView/pv/data/decode/annotation.cpp:165` (security, open)
+- **R17** `DSView/pv/data/decode/annotation.cpp:165` (security, **fixed**)
   Decoder text is used as a printf format, so captured data such as SPI flash bytes
   (`spiflash/pd.py:520`) can crash DSView or overflow the heap.
   - *Fix:* insert the number with `QString::replace()` on a copy.
   - *Example:* '%s' in the flash, as ascii → sprintf follows garbage pointers
+  - *Status:* The number is put into a decoder's text as plain text, no longer with printf.
+    Captured data with a percent sign, such as firmware with '%s' in an SPI flash, can no
+    longer garble a text, crash DSView or overflow its memory.
 
-- **R18** `DSView/pv/data/logicsnapshot.cpp:433` (security, open)
+- **R18** `DSView/pv/data/logicsnapshot.cpp:433` (security, **fixed**)
   Samples beyond a .dsl's 'total samples' become a loop offset: they shift the view, and near a
   multiple of 2^30 corrupt the heap.
   - *Fix:* without `_is_loop`, cut at `_total_sample_count`.
   - *Example:* 'total samples = 1000' of 4096 → sample 150 shows 3246
+  - *Status:* Samples beyond the header's 'total samples' are cut off unless it is a loop
+    capture. So the view is no longer shifted, and nothing is written outside the tables. The
+    tables now grow with the data, because the header can't be trusted.
 
-- **R20** `DSView/pv/data/logicsnapshot.cpp:152` (security, open)
+- **R20** `DSView/pv/data/logicsnapshot.cpp:152` (security, **fixed**)
   A negative or huge 'total samples' in a logic .dsl ends DSView on opening: the root node
   count wraps to 0, or gigabytes are allocated per channel.
   - *Fix:* limit it on reading (`session_driver.c:1758`, `demo.c:2661`).
   - *Example:* -1 → access violation in the first packet
+  - *Status:* Recordings and demo pattern files with a negative, missing or enormous number of
+    samples are refused. The limit is 2^38 (274 billion) samples per channel, 16 times the
+    longest capture that any version could make.
 
-- **R21** `DSView/pv/data/logicsnapshot.cpp:383` (security, open)
+- **R21** `DSView/pv/data/logicsnapshot.cpp:383` (security, **fixed**)
   Logic captures of an exact multiple of 2^30 samples, such as Stream mode's longest (2^34),
   read and may write behind the root node table (413, 439 too).
   - *Fix:* one more node.
   - *Example:* Run one to its end, or open such a crafted .dsl → heap overflow
+  - *Status:* The next block is only looked up when there are samples for it. Captures of
+    exactly 2^30 samples, or a multiple of that, stay inside the table.
 
-- **R23** `DSView/pv/data/analogsnapshot.cpp:294` (security, open)
+- **R23** `DSView/pv/data/analogsnapshot.cpp:294` (security, **fixed**)
   Damaged DAQ recordings can overflow the level-0 envelope (heap) by 2 bytes: if the ring ends
   in an incomplete group, the next packet starts at `prev_length` == e0.count.
   - *Fix:* restart at the first entry then.
   - *Example:* 'total samples = 1000' but more data
+  - *Status:* The summary of DAQ data that is used for painting is now computed exactly for the
+    groups of 16 samples that are new. It is never written behind its end.
 
-- **R30** `DSView/pv/data/logicsnapshot.cpp:1441` (open)
+- **R30** `DSView/pv/data/logicsnapshot.cpp:1441` (**fixed**)
   Loop captures under 16.7 M samples cannot be saved: Linux and macOS abort
   (`storesession.cpp:353`), Visual Studio Release builds write a wrong file, as block 0 seems
   to reach its leaf's end.
@@ -1072,84 +1440,114 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       16,777,216 samples aborts DSView on Linux and macOS, and writes a damaged file on
       Windows. Once the capture has looped past the first block and its window lies inside one
       block, block 0 is said to reach to the end of that block instead of the end of the data.
+  - *Status:* The blocks of a loop capture are saved with the right length.
 
-- **R59** `DSView/pv/data/spectrumstack.cpp:166` (open)
+- **R59** `DSView/pv/data/spectrumstack.cpp:166` (**fixed**)
   An FFT source off during the capture crashes DSView: only 'enabled now' is checked.
   - *Fix:* return unless `data->has_data(_index)`.
   - *Example:* Demo scope: channel 1 off, run, stop, turn it on, FFT
+  - *Status:* An FFT of a channel that was off during the capture shows nothing instead of
+    crashing DSView.
 
-- **R102** `DSView/pv/data/decode/annotationrestable.cpp:89` (open)
+- **R102** `DSView/pv/data/decode/annotationrestable.cpp:89` (**fixed**)
   Decoded values from `0x80000000` on are wrong in decimal: the shift has 32 bits.
   - *Fix:* 1ULL &lt;&lt; dex, an unsigned sum, printed with %llu.
   - *Example:* SPI word `0x80000000` → -2147483648; `0x100000000` → 1
+  - *Status:* Decoded numbers of up to 64 bits are shown right in decimal, without a sign.
 
-- **R116** `DSView/pv/data/analogsnapshot.cpp:336` (open)
+- **R116** `DSView/pv/data/analogsnapshot.cpp:336` (**fixed**)
   Small DAQ recordings open as noise in a narrow window (256 samples per pixel or more): a
   packet that fills the buffer exactly leaves the ring position at 0, which counts as 'nothing
   new' for the upper envelope levels.
   - *Fix:* compute each level in full then.
   - *Example:* 250,880 samples from a DSCope, view under 980 pixels → noise instead of the
     waveform
+  - *Status:* The summary of DAQ data is complete after every packet, however large the packet
+    is.
 
-- **R126** `DSView/pv/data/decodermodel.cpp:75` (open)
+- **R126** `DSView/pv/data/decodermodel.cpp:75` (**fixed**)
   An annotation without text ends DSView in the decode list, as `at(0)` throws
   (`protocolexp.cpp:343` too); a leading line feed marks a text as removed.
   - *Fix:* handle empty lists, and mark removed texts otherwise.
   - *Example:* Amulet receives a line feed, show its 'Bits' row
+  - *Status:* An annotation without text is an empty cell in the list and an empty field in the
+    export. Texts that are or begin with a line feed are shown. Only a lone line feed that
+    comes together with a number is skipped, because that is how the library marks the number's
+    place.
 
-- **R149** `DSView/pv/data/logicsnapshot.cpp:387` (open)
+- **R149** `DSView/pv/data/logicsnapshot.cpp:387` (**fixed**)
   Out of memory, a logic capture silently loses data, and `capture_ended()` may write through
   NULL: `_memory_failed` is never set (292, 344, 417, 443).
   - *Fix:* set it, and skip null blocks.
   - *Example:* Windows, 16 channels in stream mode until malloc fails
+  - *Status:* If memory runs out during a logic capture, DSView now says 'Malloc Error' and
+    stops storing. What was stored before stays right, and the end of the capture skips missing
+    blocks.
 
-- **R198** `DSView/pv/data/logicsnapshot.cpp:1378` (open)
+- **R198** `DSView/pv/data/logicsnapshot.cpp:1378` (**fixed**)
   'Search previous' for levels stops one sample after the match, then never moves.
   - *Fix:* step back only for edge patterns.
   - *Example:* D0 = 1, 'previous' from 400 → always 310, where D0 is low
+  - *Status:* 'Previous' and 'Next' find patterns of levels at the right places.
 
-- **R206** `DSView/pv/data/decoderstack.cpp:652` (open)
+- **R206** `DSView/pv/data/decoderstack.cpp:652` (**fixed**)
   A decode range ending at sample 0 divides by zero, and one starting later shows wrong
   progress.
   - *Fix:* divide by its length.
   - *Example:* End cursor at sample 0 → 100 / 0, crash
+  - *Status:* The progress is measured against the length of the decoded range. A range that
+    ends at sample 0 no longer crashes DSView.
 
-- **R207** `DSView/pv/data/dsosnapshot.cpp:230` (open)
+- **R207** `DSView/pv/data/dsosnapshot.cpp:230` (**fixed**)
   Zooming out of a stopped scope capture can show an old frame: with the envelope off, new data
   leaves `_envelope_done` set (`mathstack.cpp:423` too).
   - *Fix:* reset it on append.
   - *Example:* Zoom in while running, signal changes, stop, zoom out
+  - *Status:* New data that arrive while the zoomed-out picture is not needed mark it as out of
+    date. So zooming out never shows an older frame, neither for the scope nor for the math
+    trace.
 
-- **R218** `DSView/pv/data/analogsnapshot.cpp:231` (open)
+- **R218** `DSView/pv/data/analogsnapshot.cpp:231` (**fixed**)
   DAQ recordings at 2 kHz and below take samples up to almost a period early, varying by
   packet: data does not advance over skipped samples.
   - *Fix:* advance it every round.
   - *Example:* 1 kHz → values repeat at packet borders
+  - *Status:* At low DAQ rates every stored sample is now the right one of those that the
+    hardware sent, wherever the packets begin.
 
-- **R219** `DSView/pv/data/logicsnapshot.cpp:237` (open)
+- **R219** `DSView/pv/data/logicsnapshot.cpp:237` (**fixed**)
   Long captures with 3, 5, 6, 12 and other channel counts lose up to 0.08 % at the end:
   packets' sample counts are rounded up.
   - *Fix:* count bytes.
   - *Example:* 3 channels, 50 kHz, 20 hours → 35 s missing
+  - *Status:* The samples are counted by their bytes, so nothing is missing at the end,
+    whatever the number of channels.
 
-- **R228** `DSView/pv/data/analogsnapshot.cpp:298` (open)
+- **R228** `DSView/pv/data/analogsnapshot.cpp:298` (**fixed**)
   Long DAQ captures at 500 Hz or less keep a core busy, and the longest cannot keep up: a
   packet that completes no group recomputes the whole envelope.
   - *Fix:* skip it then, unless the packet filled the whole buffer.
   - *Example:* 200 Hz, 100 M samples → 99 ms for each packet of 25.6 ms
+  - *Status:* A packet that completes no group of 16 samples costs next to nothing, and one
+    that does only computes the new groups.
 
-- **R231** `DSView/pv/data/decode/annotation.cpp:76` (open)
+- **R231** `DSView/pv/data/decode/annotation.cpp:76` (**fixed**)
   Two annotations can share a text entry and show the wrong one.
   - *Fix:* separate the texts and the hex value in its key, and mark numbers.
   - *Example:* SPI byte `0x41`, then ADXL345 text '41', format dec → 65
+  - *Status:* The key of the text table keeps the texts apart from each other and from the
+    number, so two different annotations no longer share an entry. Time and memory per
+    annotation stay the same.
 
-- **R256** `DSView/pv/data/spectrumstack.cpp:62` (open)
+- **R256** `DSView/pv/data/spectrumstack.cpp:62` (**fixed**)
   The FFT view keeps the last capture's or device's spectrum after the waveform is cleared:
   `init()` is empty.
   - *Fix:* set `_spectrum_state` = Init there, under the mutex, keeping the vector's size.
   - *Example:* Run, trigger does not fire
+  - *Status:* When a capture starts or another device is chosen, the old spectrum is dropped.
+    The buffers stay, so the next frame is computed as usual.
 
-- **R289** `DSView/pv/data/decode/annotationrestable.cpp:290` (open)
+- **R289** `DSView/pv/data/decode/annotationrestable.cpp:290` (**partly fixed**)
   Long decoder values stay in hex whatever the format: the text is limited to 150 characters
   (301, 317, `annotationrestable.h:30`).
   - *Fix:* use a `std::string` member.
@@ -1159,13 +1557,18 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       long data fields of a decoder are still shown in hex, and nothing says so. The library
       passes on up to 255 characters, but the converted text may have only 150; when it gets
       longer, `format_numberic()` returns the hex text.
+  - *Status:* The converted text of a transfer may have any length, so it follows the chosen
+    format up to 85 bytes. From 86 bytes on the decoder library still hands the bytes over as a
+    text and not as a number, so these stay in hex.
 
-- **R350** `DSView/pv/data/decode/rowdata.cpp:60` (open)
+- **R350** `DSView/pv/data/decode/rowdata.cpp:60` (**fixed**)
   After a second decode, rows can show unreadable slivers instead of 'Zoom in for details'.
   - *Fix:* reset `_max_annotation` in `clear()` too.
   - *Example:* A 1 ms annotation, then a much faster bus
+  - *Status:* Clearing a row also forgets the length of its longest annotation. So only the
+    annotations of the new decode decide whether the row says 'Zoom in for details'.
 
-- **R387** `DSView/pv/data/decode/annotationrestable.cpp:117` (open)
+- **R387** `DSView/pv/data/decode/annotationrestable.cpp:117` (**fixed**)
   The decode thread grows the annotation text table while the GUI thread reads it unlocked.
   - *Fix:* one mutex over `MakeIndex()`, `GetItem()`, `reset()` and all of
     `Annotation::annotations()`.
@@ -1175,55 +1578,73 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       while a decoder runs. The decode thread adds to `m_resourceTable`, a vector, without a
       lock, and the GUI thread reads it through `Annotation::annotations()` for painting,
       filtering and searching.
+  - *Status:* A mutex guards the text table while a decoder runs, and readers get copies of the
+    texts. The rows stay alive while they are painted, even if the decode thread clears them.
+    Painting waits for one annotation at most, never for a decode step.
 
-- **R412** `DSView/pv/data/decoderstack.cpp:571` (open)
+- **R412** `DSView/pv/data/decoderstack.cpp:571` (**fixed**)
   If a live-decoded capture is stopped by hand, the parallel, LIN, OOK or WS281x decoder can
   lose its last item: this exit skips `srd_session_end()`.
   - *Fix:* set bEndTime when i == `align_sample_count`.
   - *Example:* Stop once the decoder has caught up
+  - *Status:* If a live capture is stopped when the decoder has already seen all its samples,
+    the decoder's `end()` is still called, and its last item is shown.
 
-- **R508** `DSView/pv/data/spectrumstack.cpp:165` (open)
+- **R508** `DSView/pv/data/spectrumstack.cpp:165` (**fixed**)
   FFTs of long recordings show only DC at intervals from 65536, which are cut to 16 bits.
   - *Fix:* `uint64_t`.
   - *Example:* 2^27 samples, length 1024
+  - *Status:* FFT intervals of 65,536 and more work.
 
-- **R510** `DSView/pv/data/decoderstack.cpp:806` (open)
+- **R510** `DSView/pv/data/decoderstack.cpp:806` (**fixed**)
   A decode that runs out of memory ends DSView without 'Out of Memory': new throws through C
   and Python frames.
   - *Fix:* catch `std::bad_alloc` here, set `_no_memory`.
   - *Example:* Hundreds of millions of annotations → `std::terminate`, capture lost
+  - *Status:* When there is no memory for another annotation, the decode stops, and the
+    decoder's line in the decoder panel says 'Out of Memory'. Before, the program ended, and
+    the capture was lost.
 
-- **R551** `DSView/pv/data/decoderstack.cpp:832` (open)
+- **R551** `DSView/pv/data/decoderstack.cpp:832` (**fixed**)
   A decoder annotation class without a row aborts DSView on Linux and macOS, and leaks on
   Windows.
   - *Fix:* give it a row, or drop it.
   - *Example:* User's decoder, classes 0-5, rows for 0-4, puts class 5
+  - *Status:* An annotation of a class that is in none of the decoder's rows is logged and
+    dropped. It no longer ends DSView on Linux and macOS, does not leak, and is not counted as
+    a result.
 
-- **R591** `DSView/pv/data/decoderstack.h:159` (not certain, open)
+- **R591** `DSView/pv/data/decoderstack.h:159` (not certain, **fixed**)
   The GUI copies a decoder's error text while the decode thread may replace it.
   - *Fix:* guard every use with `_output_mutex`.
   - *Example:* Repeat mode, failing decoder → very rarely reads freed text
+  - *Status:* A mutex guards the error text of a decoder wherever it is set and read.
 
-- **R594** `DSView/pv/data/decoderstack.cpp:542` (open)
+- **R594** `DSView/pv/data/decoderstack.cpp:542` (**fixed**)
   Decoders with over 35 channels overrun a stack array.
   - *Fix:* a vector of `dec_num_channels`.
   - *Example:* User's 68000 bus decoder → crash
+  - *Status:* The number of channels of a decoder is no longer limited to 35.
 
 ## Older bugs: Waveform view (59)
 
-- **R22** `DSView/pv/view/viewstatus.cpp:296` (security, open)
+- **R22** `DSView/pv/view/viewstatus.cpp:296` (security, **fixed**)
   A bad measurement type in a scope .dsl or .dsc indexes far outside an array
   (`dsomeasure.cpp:139`, 152).
   - *Fix:* skip types out of range.
   - *Example:* 'type': 5000 in 'measure' → crash at the next paint
+  - *Status:* A measurement whose type is not in the list is skipped when a recording or
+    profile is loaded.
 
-- **R40** `DSView/pv/view/dsldial.cpp:102` (open)
+- **R40** `DSView/pv/view/dsldial.cpp:102` (**fixed**)
   In a scope recording or profile, volts/div times probe factor from 1000 V ends DSView on
   painting the channel panel: the list has no third unit.
   - *Fix:* stop at the last, and limit the factor.
   - *Example:* vDiv0 and vFactor0 1000 → assert, on Windows an exception
+  - *Status:* The dial stops at its last unit, so large values stay in volts: '1000V/div'. This
+    also cures the demo device when its settings file is missing.
 
-- **R41** `DSView/pv/view/dsldial.cpp:186` (open)
+- **R41** `DSView/pv/view/dsldial.cpp:186` (**fixed**)
   In a scope recording or profile, unknown volts/div or probe factor 0 aborts DSView on Linux
   and macOS and shows wrong voltages on Windows: `session_driver.c:1893` and
   `mainwindow.cpp:961` do not check.
@@ -1235,14 +1656,18 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       values are stored unchecked and `DsoSignal::load_settings()` hands them to
       `dslDial::set_value()`/`set_factor()`, which only assert (`view/dsldial.cpp:185` and
       191). In Windows Release the selection becomes -1 and `_value[-1]` is read.
+  - *Status:* Volts/div from a file or profile that the dial doesn't have select the nearest
+    value, and a probe factor of 0 counts as 1.
 
-- **R42** `DSView/pv/view/view.cpp:1069` (open)
+- **R42** `DSView/pv/view/view.cpp:1069` (**fixed**)
   Deleting a cursor that follows the mouse crashes DSView: `_grabbed_marker` keeps the freed
   pointer.
   - *Fix:* `rel_grabbed_cursor()` and end `CURS_MOVE` first.
   - *Example:* Click its line, delete it in the Measurement dock, move back
+  - *Status:* Deleting a cursor that follows the mouse first lets go of it, in the ruler and in
+    the waveform view. `clear_cursors()`, which has no caller, does the same.
 
-- **R51** `DSView/pv/view/header.cpp:429` (open)
+- **R51** `DSView/pv/view/header.cpp:429` (**fixed**)
   After a trace is removed, moving over the channel panel writes to freed memory:
   `_drag_traces` and `_context_trace` (500, 510) keep raw pointers.
   - *Fix:* drop them with the trace.
@@ -1252,8 +1677,12 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       deleted trace. `_context_trace` is set on a click and never cleared, although
       `init_signals`/reload delete all traces. `header_resize()` (line 510) also reads the
       deleted object on every later window resize.
+  - *Status:* The channel panel forgets a trace as soon as it is deleted, also if the decode
+    thread deletes it. If a name is being edited when its trace goes, the editor closes; if a
+    colour is being chosen, nothing is coloured. Labels of living traces still follow the mouse
+    until the next click.
 
-- **R54** `DSView/pv/view/decodetrace.cpp:693` (open)
+- **R54** `DSView/pv/view/decodetrace.cpp:693` (**fixed**)
   After a device change, OK crashes in decoder options, Lissajous (`trigbar.cpp:310`) and
   Export (`storeprogress.cpp:168`): unlike other dialogs they ignore `device_updated()`.
   - *Fix:* connect it to `reject()`, and call `set_saving(true)` in `on_export()`.
@@ -1276,58 +1705,85 @@ Every finding of a review of all C, C++ and Python sources and build files at co
     - `DSView/pv/view/decodetrace.cpp:693` Pressing OK in a decoder's options crashes if the
       device was unplugged or switched while the dialog was open. The switch deletes all decode
       traces, including the one this function runs on, and the dialog stays open.
+  - *Status:*
+    - `DSView/pv/dialogs/storeprogress.cpp:168` fixed: The Export dialog keeps to the kind of
+      data it was opened for, and holds back a change of the device until it is closed, as the
+      Save dialog does. It does not close when the device goes away, so the data can still be
+      exported.
+    - `DSView/pv/toolbars/trigbar.cpp:310` fixed: The Lissajous options close when the device
+      changes, like the other dialogs. Before, they stayed open, and OK crashed DSView.
+    - `DSView/pv/view/decodetrace.cpp:693` fixed: The decoder options close when the device
+      changes, as other dialogs do, also while a decoder is just being added. Nothing touches
+      the deleted decoder afterwards.
 
-- **R62** `DSView/pv/view/analogsignal.cpp:433` (open)
+- **R62** `DSView/pv/view/analogsignal.cpp:433` (**fixed**)
   On x86 and x64 DAQ views with channels but no samples crash with a division by zero.
   - *Fix:* return if `cur_sample_count` is 0.
   - *Example:* Damaged DAQ file, 'Packet Error', zoom
+  - *Status:* The DAQ trace is not painted while there are no samples.
 
-- **R72** `DSView/pv/view/spectrumtrace.cpp:464` (open)
+- **R72** `DSView/pv/view/spectrumtrace.cpp:464` (**fixed**)
   A shorter FFT with an old hover marker reads far outside the spectrum.
   - *Fix:* check the index, and clear the hover on mouse leave.
   - *Example:* 16384 points, hover right, choose 1024 → samples\[6000\] of 513
+  - *Status:* The hover marker of the FFT is drawn only if its position is inside the present
+    spectrum and the mouse is still over the view.
 
-- **R82** `DSView/pv/view/dsosignal.cpp:1533` (open)
+- **R82** `DSView/pv/view/dsosignal.cpp:1533` (**fixed**)
   After a stop, a new volts/div makes voltages wrong by the settings' ratio: the data's factor
   does not follow.
   - *Fix:* update `set_measure_voltage_factor` and `set_data_scale` together.
   - *Example:* 1 V/div, stop, 200 mV/div → a 1 V step reads 5 V
+  - *Status:* The voltage of a sample follows from the volts/div it was taken with, and a
+    distance on the screen follows from the dial. So hover, cursors, Vpp and all other
+    measurements and the trigger label stay right when the dial is turned after a capture, the
+    window is resized, or a profile is loaded.
 
-- **R91** `DSView/pv/view/lissajoustrace.cpp:138` (security, open)
+- **R91** `DSView/pv/view/lissajoustrace.cpp:138` (security, **fixed**)
   For three or four scope channels the Lissajous figure writes past a two-entry stack array
   indexed by channel.
   - *Fix:* one pointer each for X and Y.
   - *Example:* Crafted .dsl, X = 2, Y = 3
+  - *Status:* The XY figure has one pointer for X and one for Y, so every pair of channels
+    works.
 
-- **R99** `DSView/pv/view/dsosignal.cpp:1293` (open)
+- **R99** `DSView/pv/view/dsosignal.cpp:1293` (**fixed**)
   In scope mode a cursor's voltage is never drawn: `has_data()` gets its sample index, not the
   channel.
   - *Fix:* `has_data`(`get_index()`).
   - *Example:* Cursor at sample 5000
+  - *Status:* The voltage at each vertical cursor is now drawn on the scope traces.
 
-- **R105** `DSView/pv/view/viewport.cpp:1360` (open)
+- **R105** `DSView/pv/view/viewport.cpp:1360` (**fixed**)
   Touchpads and hi-res wheels zoom far too fast, and empty scroll events zoom out: delta / 80
   is an integer division, and up to 80 counts as 1.5 steps.
   - *Fix:* ignore 0 and add up small deltas.
   - *Example:* One notch as 8 events of 15 → 130 times, not 1.5
+  - *Status:* One zoom step is one notch of 120 units. Smaller movements are added up until
+    they make a notch, and events without a movement do nothing. This holds for the time view,
+    the oscilloscope's time base and the FFT view.
 
-- **R110** `DSView/pv/view/analogsignal.cpp:674` (open)
+- **R110** `DSView/pv/view/analogsignal.cpp:674` (**fixed**)
   DAQ hover, cursor and exported values (`csv.c:380`) ignore the middle of an asymmetric value
   map.
   - *Fix:* add (mapMin + mapMax) / 2.
   - *Example:* Map 0 to 100, signal in the middle → 0, not 50
+  - *Status:* Hover and cursor values of data acquisition traces, and exported values, include
+    the middle of an asymmetric value map, as the ruler does.
 
-- **R122** `DSView/pv/view/dsosignal.cpp:858` (open)
+- **R122** `DSView/pv/view/dsosignal.cpp:858` (**fixed**)
   Burst width on scope channel 1 is wrong: flen was written for tlen.
   - *Fix:* status.`ch1_cyc_tlen`.
   - *Example:* Same burst on both → channel 1 shows only the edge time
+  - *Status:* The burst width of channel 1 uses the total length, as on channel 0.
 
-- **R141** `DSView/pv/view/viewport.cpp:1838` (open)
+- **R141** `DSView/pv/view/viewport.cpp:1838` (**fixed**)
   Each repaint of the scope's width and period measurement leaks six QLineF.
   - *Fix:* use a local array.
   - *Example:* 20 repaints a second → over 10 MB an hour
+  - *Status:* The six lines are in a local array.
 
-- **R175** `DSView/pv/view/decodetrace.cpp:697` (open)
+- **R175** `DSView/pv/view/decodetrace.cpp:697` (**fixed**)
   Cancel after the 'required channels' message keeps the incomplete list, already stored (708).
   - *Fix:* check before `set_probes()`, or restore it.
   - *Example:* I2C: SCL to '-', OK, Cancel → next capture not decoded
@@ -1335,31 +1791,40 @@ Every finding of a review of all C, C++ and Python sources and build files at co
     - `DSView/pv/view/decodetrace.cpp:708` Cancelling after the 'required channels' message
       leaves the decoder without its channel. The new settings are committed before this check,
       so Cancel in the reopened dialog cannot bring the old ones back.
+  - *Status:* The dialog itself checks the required channels when OK is pressed, and stays open
+    if one is missing. Nothing is stored before the selection is complete, so Cancel leaves the
+    decoder as it was.
 
-- **R187** `DSView/pv/view/view.cpp:654` (open)
+- **R187** `DSView/pv/view/view.cpp:654` (**fixed**)
   Resizing the window or a dock, or choosing the time base (347), makes the scope waveform
   jump: the scale changes, the pixel offset does not.
   - *Fix:* rescale `_offset`.
   - *Example:* Stopped at 4.5 ms, open the Measurement dock → 6.4 ms
+  - *Status:* In oscilloscope mode the left edge of the waveform stays at its time when the
+    view gets another width and when a time base is chosen in the box.
 
-- **R188** `DSView/pv/view/viewport.cpp:2082` (open)
+- **R188** `DSView/pv/view/viewport.cpp:2082` (**fixed**)
   After a quick scroll runs out, measurements stop and the next click is ignored: the action
   stays `LOGIC_MOVE`.
   - *Fix:* `NO_ACTION` at strength 0.
   - *Example:* Flick the waveform, wait about 10 s
+  - *Status:* When a quick scroll has run out, the view is ready again.
 
-- **R199** `DSView/pv/view/viewport.cpp:698` (open)
+- **R199** `DSView/pv/view/viewport.cpp:698` (**fixed**)
   Clicks in the FFT view act on the time view's cursors, and after the first it ignores clicks
   (1445, 2120 and the double click too).
   - *Fix:* return early for `FFT_VIEW`.
   - *Example:* Press at a cursor's x position → it sticks to the mouse
+  - *Status:* Clicks, double clicks, pinches and the right button in the FFT view no longer act
+    on the time view. Panning and zooming the spectrum work as before.
 
-- **R208** `DSView/pv/view/lissajoustrace.cpp:145` (open)
+- **R208** `DSView/pv/view/lissajoustrace.cpp:145` (**fixed**)
   The XY figure is rotated by 180 degrees: higher voltages have smaller codes.
   - *Fix:* right - dx\*scale and top + dy\*scale.
   - *Example:* Diode curve → knee at the lower left
+  - *Status:* The XY figure is the right way round: higher voltages are to the right and up.
 
-- **R209** `DSView/pv/view/logicsignal.cpp:336` (open)
+- **R209** `DSView/pv/view/logicsignal.cpp:336` (**fixed**)
   A logic capture's first and last pulse get an invented width, period and duty cycle: the
   data's ends count as edges (308, 315, 326 too).
   - *Fix:* show these as unknown.
@@ -1368,63 +1833,90 @@ Every finding of a review of all C, C++ and Python sources and build files at co
     - `DSView/pv/view/logicsignal.cpp:315` For the first pulse of a logic capture the hover box
       shows an invented width, period, frequency and duty cycle. When there is no edge before
       the mouse, the start of the capture is taken as one (also line 308).
+  - *Status:* The hover box shows ######## for what the capture can't tell: everything for the
+    levels before the first and after the last edge, and period, frequency and duty cycle for
+    the last pulse.
 
-- **R217** `DSView/pv/view/view.cpp:534` (open)
+- **R217** `DSView/pv/view/view.cpp:534` (**fixed**)
   In Repeat mode each demo capture returns the view to the start and shows a trigger mark at 0:
   `is_virtual()` is true for it too.
   - *Fix:* test `is_file()`.
   - *Example:* Scroll to a later place
+  - *Status:* After a repeated capture the demo device no longer moves the view and shows no
+    trigger mark. This also holds if a trigger is set, because the demo device never triggers.
+    For recordings and real devices the condition is the same as before.
 
-- **R243** `DSView/pv/view/dsosignal.cpp:771` (open)
+- **R243** `DSView/pv/view/dsosignal.cpp:771` (**fixed**)
   The measurement bar freezes with Lissajous on.
   - *Fix:* update its values outside `DsoSignal::paint_mid()`, too.
   - *Example:* Running scope, Vpp in the bar
+  - *Status:* The measurement bar takes its values from the device status itself, so it goes on
+    while the XY figure is shown.
 
-- **R244** `DSView/pv/view/dsosignal.cpp:1008` (open)
+- **R244** `DSView/pv/view/dsosignal.cpp:1008` (**fixed**)
   At 100 to 256 samples per pixel the scope trace drifts sideways: x adds up a float
   (`mathtrace.cpp:305` too).
   - *Fix:* compute x from the index, in double.
   - *Example:* 200 per pixel, 3800 px wide → 39 px off at the right
+  - *Status:* The scope and math traces compute each position from the number of the sample, so
+    they no longer drift.
 
-- **R245** `DSView/pv/view/mathtrace.cpp:104` (open)
+- **R245** `DSView/pv/view/mathtrace.cpp:104` (**fixed**)
   Clicking x1, x10 or x100 while stopped spoils math trace and FFT: stored values keep the old
   factors.
   - *Fix:* recompute them.
   - *Example:* CH1+CH2, CH1 to x10 → 10\*(V1+V2)
+  - *Status:* Another probe factor, from a click or a profile, computes the math trace and the
+    FFT again at once, also while stopped.
 
-- **R262** `DSView/pv/view/view.cpp:957` (open)
+- **R262** `DSView/pv/view/view.cpp:957` (**fixed**)
   Zoomed far in, the scroll bar's left arrow moves the view right.
   - *Fix:* subtract the width from the length when converting the slider back, too.
   - *Example:* 16M samples at 100 px each → +467 px
+  - *Status:* The scroll bar is converted back with the same length as forth, so its left arrow
+    moves left.
 
-- **R263** `DSView/pv/view/view.cpp:1456` (open)
+- **R263** `DSView/pv/view/view.cpp:1456` (**fixed**)
   On x86, positions left of the data become sample 2^64: the scope's period reads 'INF', its
   frequency is read behind a table.
   - *Fix:* clamp to 0 before converting.
   - *Example:* Third measuring point left of the view
+  - *Status:* A position left of the data gives sample 0. In logic and data acquisition mode a
+    position at the far end gives at most the last sample. Both limits are in the one function
+    that converts positions to samples.
 
-- **R264** `DSView/pv/view/viewport.cpp:827` (open)
+- **R264** `DSView/pv/view/viewport.cpp:827` (**fixed**)
   In logic and DAQ mode a cursor can be dragged past the data.
   - *Fix:* clamp curX in all modes.
   - *Example:* Export from there → no samples, no message
+  - *Status:* A dragged cursor stays in the visible area in all modes, in the waveform view and
+    on the ruler, and does not go behind the last sample. If a capture was stopped early, a
+    cursor can still be put into the empty part of the view, as by a double click.
 
-- **R265** `DSView/pv/view/decodetrace.cpp:620` (open)
+- **R265** `DSView/pv/view/decodetrace.cpp:620` (**fixed**)
   A decoder's channel list can name wrong channels.
   - *Fix:* build it from each range's ends, not by replacing digits in the whole text.
   - *Example:* CLK on 12, D0-D7 on 0-7 → '7-0,77'
+  - *Status:* The channel list beside a decoder's name is put together from the ends of each
+    range.
 
-- **R276** `DSView/pv/view/ruler.cpp:299` (open)
+- **R276** `DSView/pv/view/ruler.cpp:299` (**fixed**)
   Where cursor labels overlap, a click deletes or picks up the hidden one.
   - *Fix:* hit-test from the end, not in painting order.
   - *Example:* Cursors at x = 500 and 530, click label 2 at 538 → 1 is deleted
+  - *Status:* Where labels overlap, a click goes to the one on top. Also, the ruler never holds
+    two cursors at once any more.
 
-- **R290** `DSView/pv/view/viewport.cpp:1566` (open)
+- **R290** `DSView/pv/view/viewport.cpp:1566` (**fixed**)
   After a new scope or DAQ capture the old voltage stays beside the mouse, even outside the
   view.
   - *Fix:* reset the traces' hover state in `clear_measure()`.
   - *Example:* Press I for another signal, mouse at rest → old '1.20V'
+  - *Status:* The marker and its voltage go away when a capture starts and when the mouse
+    leaves the view, for scope, data acquisition, math and FFT traces. A math trace is no
+    longer measured while the scope runs, so stopping it does not bring up an old value.
 
-- **R291** `DSView/pv/view/dsosignal.cpp:1201` (open)
+- **R291** `DSView/pv/view/dsosignal.cpp:1201` (**fixed**)
   The volts/div dials ignore most touchpad and high-resolution wheel steps.
   - *Fix:* pass double, not int, in all overrides (`header.cpp:371`, `trace.h:282`,
     `mathtrace.cpp:378`), and add up small deltas.
@@ -1434,67 +1926,91 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       with a touchpad or a high-resolution wheel. shift = delta / 80.0 is a double, but
       `Trace::mouse_wheel` takes 'const int shift' (`trace.h:282`), so every delta below 80
       becomes 0.
+  - *Status:* The volts/div dials of the scope and math traces add up the small steps of
+    touchpads and fine wheels. A full notch of a mouse wheel is one step, as before.
 
-- **R292** `DSView/pv/view/spectrumtrace.cpp:309` (open)
+- **R292** `DSView/pv/view/spectrumtrace.cpp:309` (**fixed**)
   Zoomed in, FFT peaks are up to 2 % off the ruler.
   - *Fix:* keep the visible bin count as double, not int.
   - *Example:* 2048 points, 7 wheel steps → 19 px off at the right
+  - *Status:* The number of visible FFT lines is no longer rounded, so the peaks and the hover
+    marker are where the ruler says.
 
-- **R310** `DSView/pv/view/viewport.cpp:1293` (open)
+- **R310** `DSView/pv/view/viewport.cpp:1293` (**fixed**)
   Double-clicking within 10 px of a cursor to add another also picks up the first, which
   follows the mouse (DAQ at 1323 too).
   - *Fix:* release it and set `NO_ACTION` first.
   - *Example:* Cursor at 500, double-click at 507, move
+  - *Status:* A double click near a cursor adds a new one, and the old one stays where it was,
+    also if the hand moved by a pixel during the first click. The same for the search cursor.
 
-- **R312** `DSView/pv/view/header.cpp:196` (open)
+- **R312** `DSView/pv/view/header.cpp:196` (**fixed**)
   When several scope or DAQ channels are dragged, those selected before jump.
   - *Fix:* store `get_zero_vpos()`, not `get_v_offset()`, as their start (162 too).
   - *Example:* Select label 1, Ctrl+drag label 0 → 1 jumps to mid-slot
+  - *Status:* All selected channels start a drag from their own zero line.
 
-- **R313** `DSView/pv/view/view.cpp:362` (open)
+- **R313** `DSView/pv/view/view.cpp:362` (**fixed**)
   The pulse box keeps the old width and period when keyboard or auto-scroll moves the view.
   - *Fix:* call `measure()` after scale or offset changes.
   - *Example:* Mouse on a pulse, PageDown
+  - *Status:* If the view moves while the mouse rests, the values under the mouse are measured
+    again before the next paint. This covers keys, auto scroll and all other causes. A mouse
+    move is still measured only once.
 
-- **R314** `DSView/pv/view/viewport.cpp:703` (open)
+- **R314** `DSView/pv/view/viewport.cpp:703` (**fixed**)
   On a triggered scope running at short time bases, cursors cannot be grabbed where drawn: the
   hit test adds the trigger offset (254, `ruler.cpp:298` too).
   - *Fix:* use `has_hoff` like painting, in `pixel2index()` too.
   - *Example:* 10 ns/div → up to 40 px off
+  - *Status:* While the scope runs, cursors and their labels are grabbed where they are drawn,
+    and a dragged cursor stays under the mouse. The points of the width and period measurement
+    follow the same rule.
 
-- **R329** `DSView/pv/view/viewport.cpp:302` (open)
+- **R329** `DSView/pv/view/viewport.cpp:302` (**fixed**)
   High-DPI screens show coarse scope, DAQ and FFT waveforms.
   - *Fix:* scale their cached pixmap by `devicePixelRatioF()`.
   - *Example:* 4K at 200 % → half the texts' resolution
+  - *Status:* Scope, data acquisition, FFT and XY waveforms are drawn with all the pixels of a
+    high-resolution screen. There the lines are drawn one by one: Qt's polyline took 1.4 s for
+    a noisy trace of 17,000 points at 200 %, single lines 20 ms.
 
-- **R332** `DSView/pv/view/header.cpp:178` (open)
+- **R332** `DSView/pv/view/header.cpp:178` (**fixed**)
   After 'No channels enabled!' the wheel no longer zooms.
   - *Fix:* ask `QApplication::mouseButtons()`, as `_mouse_is_down` misses the release in the
     modal box.
   - *Example:* Running scope, one channel, click its 'EN', OK
+  - *Status:* The channel panel forgets the pressed button when a message box takes the
+    release.
 
-- **R333** `DSView/pv/view/ruler.cpp:271` (open)
+- **R333** `DSView/pv/view/ruler.cpp:271` (**fixed**)
   After moving the search cursor on the ruler, the next search starts from the old place.
   - *Fix:* call `set_search_pos()` here, as the viewport does.
   - *Example:* Drop 'S' at 5 ms, press Next
+  - *Status:* Moving the search cursor on the ruler also moves the place where the next search
+    starts.
 
-- **R334** `DSView/pv/view/ruler.cpp:379` (open)
+- **R334** `DSView/pv/view/ruler.cpp:379` (**fixed**)
   A waveform cursor dropped on the ruler leaves the view in `CURS_MOVE`: no measurements, next
   click ignored.
   - *Fix:* make the viewport end the action.
   - *Example:* Click a cursor, then the ruler
+  - *Status:* Whoever drops a cursor, the ruler or the waveform view, ends its move for both.
 
-- **R335** `DSView/pv/view/dsosignal.cpp:1423` (open)
+- **R335** `DSView/pv/view/dsosignal.cpp:1423` (**fixed**)
   A second AUTO within ten seconds is cut off by the first one's timer.
   - *Fix:* restart and stop one timer.
   - *Example:* AUTO on channel 0, 8 s later on 1 → ends after 2 s
+  - *Status:* Each channel has one timer for AUTO. It starts again with each AUTO, stops when
+    AUTO has ended, and ends only its own channel's AUTO.
 
-- **R336** `DSView/pv/view/spectrumtrace.cpp:429` (open)
+- **R336** `DSView/pv/view/spectrumtrace.cpp:429` (**fixed**)
   The FFT ruler shows random numbers before the first spectrum.
   - *Fix:* initialise `_vmin` and `_vmax`; no ruler without data.
   - *Example:* FFT on, no capture yet
+  - *Status:* The FFT has no vertical ruler as long as there is no spectrum.
 
-- **R337** `DSView/pv/view/trace.cpp:141` (open)
+- **R337** `DSView/pv/view/trace.cpp:141` (**fixed**)
   Resizing gets slower and slower: every layout pass connects each trace again.
   - *Fix:* `Qt::UniqueConnection`.
   - *Example:* 1000 resizes, 16 channels → 16000 slot calls per event
@@ -1502,111 +2018,144 @@ Every finding of a review of all C, C++ and Python sources and build files at co
     - `DSView/pv/view/view.cpp:812` Resizing the window gets slower and uses more memory over
       time. Every `signals_changed()` calls `set_view()` for each trace, and `Trace::set_view`
       (`trace.cpp:141`) connects `View::resize` again each time.
+  - *Status:* Each trace is connected to the view's resize signal only once.
 
-- **R352** `DSView/pv/view/viewport.cpp:797` (open)
+- **R352** `DSView/pv/view/viewport.cpp:797` (**fixed**)
   Turning the wheel while dragging the waveform makes the view jump: `_mouse_down_offset` is in
   pixels of the old scale.
   - *Fix:* renew it after a zoom.
   - *Example:* One notch, move → two thirds of the time position
+  - *Status:* If the view is zoomed during a drag, by wheel, key or pinch, the drag goes on
+    from there.
 
-- **R353** `DSView/pv/view/viewport.cpp:1636` (open)
+- **R353** `DSView/pv/view/viewport.cpp:1636` (**fixed**)
   After a zoom with the mouse on an edge, edge-to-edge measuring starts at a wrong pixel.
   - *Fix:* update `_cur_preX` before this test.
   - *Example:* On an edge of the first channel
+  - *Status:* The start of an edge-to-edge measurement is placed anew at each measurement.
 
-- **R354** `DSView/pv/view/viewport.cpp:1881` (open)
+- **R354** `DSView/pv/view/viewport.cpp:1881` (**fixed**)
   Three scope measuring points on one sample show 'D=nan%'.
   - *Fix:* show 'unknown' for a zero period.
   - *Example:* 10 ns/div, three close clicks
+  - *Status:* With all points on one sample the duty cycle shows ########, like the frequency.
 
-- **R364** `DSView/pv/view/ruler.cpp:137` (open)
+- **R364** `DSView/pv/view/ruler.cpp:137` (**fixed**)
   Periods above 1e9 s read behind the unit table (452 too).
   - *Fix:* limit the prefix to its last entry.
   - *Example:* 1e12 samples at 1 Hz, zoomed out
+  - *Status:* Very long times and periods use the last unit of the table, in both places.
 
-- **R365** `DSView/pv/view/viewport.cpp:1946` (open)
+- **R365** `DSView/pv/view/viewport.cpp:1946` (**fixed**)
   A new edge count first shows the previous numbers.
   - *Fix:* clear the three texts at its start.
   - *Example:* End a count at 57, click elsewhere → 'Edges: 57'
+  - *Status:* A new edge count starts with empty numbers and with the arrow at the click.
 
-- **R366** `DSView/pv/view/analogsignal.cpp:436` (open)
+- **R366** `DSView/pv/view/analogsignal.cpp:436` (**fixed**)
   Zoomed far in, a DAQ trace can end up to one sample short of the right border.
   - *Fix:* count one more.
   - *Example:* 1000 px, 100 px per sample → last 50 px empty
+  - *Status:* One more sample is drawn, so a DAQ trace reaches the right border at every zoom.
 
-- **R367** `DSView/pv/view/decodetrace.cpp:402` (open)
+- **R367** `DSView/pv/view/decodetrace.cpp:402` (**fixed**)
   Bits beginning outside the view get their sample mark at the left border.
   - *Fix:* pass the unclipped start to `paint_mark()`.
   - *Example:* SPI bit half outside
+  - *Status:* The marks on the logic traces are placed by the real start of a bit, not by the
+    edge of the view.
 
-- **R368** `DSView/pv/view/logicsignal.cpp:429` (open)
+- **R368** `DSView/pv/view/logicsignal.cpp:429` (**fixed**)
   Edge-to-edge measuring does not snap to the first or last edge from outside.
   - *Fix:* use the only edge, as `is_by_edge()` does.
   - *Example:* 3 px right of the last edge
+  - *Status:* Measuring from edge to edge also snaps to the first edge from its left side and
+    to the last edge from its right side.
 
-- **R388** `DSView/pv/view/mathtrace.cpp:370` (open)
+- **R388** `DSView/pv/view/mathtrace.cpp:370` (**fixed**)
   The math dial's +/- arrows do nothing when clicked.
   - *Fix:* implement `mouse_press()` as DsoSignal does.
   - *Example:* Hover, click
+  - *Status:* Clicking the arrows of the math dial changes its volts/div, as on the scope
+    channels.
 
-- **R511** `DSView/pv/view/cursor.h:85` (open)
+- **R511** `DSView/pv/view/cursor.h:85` (**fixed**)
   A decoder's range can silently follow another cursor: its key, the cursor's address, is
   reused in about 1 of 20 cases.
   - *Fix:* unique cursor numbers.
   - *Example:* Start at cursor 1, delete it, add another, options, OK
+  - *Status:* Each cursor gets a number that is never used again. It is kept in memory only: no
+    file holds it.
 
-- **R512** `DSView/pv/view/dsosignal.cpp:822` (not certain, open)
+- **R512** `DSView/pv/view/dsosignal.cpp:822` (not certain, **fixed**)
   Scope measurements may show uninitialized or old values.
   - *Fix:* set `_mValid` only with `measure_valid`, and initialise the members.
   - *Example:* First DSCope frames after Start
+  - *Status:* Measured values are shown only if the device marks them as valid, otherwise '--'.
+    All of them have a defined start value, and AUTO doesn't set a trigger level from values
+    that were never measured.
 
-- **R554** `DSView/pv/view/devmode.cpp:240` (open)
+- **R554** `DSView/pv/view/devmode.cpp:240` (**fixed**)
   Confirming 'close the device?' can remove a newly attached analyzer, not the file.
   - *Fix:* read the handle before asking.
   - *Example:* Leave it open, plug in a device, switch to it, answer Yes
+  - *Status:* The question closes the file that it was asked about. The device list is renewed
+    then, too.
 
-- **R592** `DSView/pv/view/spectrumtrace.cpp:96` (open)
+- **R592** `DSView/pv/view/spectrumtrace.cpp:96` (**fixed**)
   The FFT trace ignores its channel's colour.
   - *Fix:* paint with the signal's, unless the user chose one for the FFT.
   - *Example:* Own colour for channel 0, restart, FFT on → default colour
+  - *Status:* The FFT trace has its channel's colour, also when that is changed later. A colour
+    that the user gives the FFT itself stays.
 
-- **R596** `DSView/pv/view/dsosignal.cpp:676` (not certain, open)
+- **R596** `DSView/pv/view/dsosignal.cpp:676` (not certain, **fixed**)
   A trigger at sample 0 reads the byte before the buffer, and the trace may shift by up to two
   samples.
   - *Fix:* stop at i0 &lt; 0.
   - *Example:* First triggered frame, GUI late with the trigger event
+  - *Status:* The search for the trigger crossing stops at the first sample.
 
-- **R597** `DSView/pv/view/dsosignal.cpp:978` (not certain, open)
+- **R597** `DSView/pv/view/dsosignal.cpp:978` (not certain, **fixed**)
   On Linux and macOS a shorter scope frame between two locked calls can abort the repaint
   (`lissajoustrace.cpp:138` too).
   - *Fix:* fetch count and pointer in one locked call.
   - *Example:* Scroll the running demo scope's time base at a bad moment
+  - *Status:* A shorter frame that arrives during a repaint no longer ends DSView. The older
+    samples behind it are still in the buffer, so they can be read.
 
 ## Older bugs: Main window, program start and settings (25)
 
-- **R27** `DSView/pv/winnativewidget.cpp:270` (open)
+- **R27** `DSView/pv/winnativewidget.cpp:270` (**fixed**)
   On Windows Ctrl+S can start a capture and erase the one on screen: keys are forwarded without
   modifiers.
   - *Fix:* pass on Ctrl, Shift and Alt.
   - *Example:* Ctrl, S 300 ms later → `start_capture()`
+  - *Status:* Keys reach the view together with Ctrl, Shift and Alt, so Ctrl+S no longer starts
+    a capture.
 
-- **R37** `DSView/pv/mainwindow.cpp:2064` (open)
+- **R37** `DSView/pv/mainwindow.cpp:2064` (**fixed**)
   Unplugging during 'Save captured data?' loses the capture.
   - *Fix:* return while `_is_save_confirm_msg` is set, like the attach handler.
   - *Example:* Click X, unplug, Yes → nothing saved
+  - *Status:* If a device is unplugged or plugged in while 'Save captured data?' is open,
+    DSView waits for the answer and keeps the capture until then.
 
-- **R38** `DSView/pv/winnativewidget.cpp:271` (open)
+- **R38** `DSView/pv/winnativewidget.cpp:271` (**fixed**)
   On Windows shortcuts work behind modal dialogs, so S can start a capture during a save and
   free its data.
   - *Fix:* ignore keys while one is open.
   - *Example:* Large save, click the main window, S → crash or damaged .dsl
+  - *Status:* Shortcuts do nothing while a dialog or a menu is open.
 
-- **R74** `DSView/pv/winnativewidget.cpp:335` (open)
+- **R74** `DSView/pv/winnativewidget.cpp:335` (**fixed**)
   Closing from the taskbar gets past a modal 'Save captured data?' and loses the data.
   - *Fix:* ignore `WM_CLOSE` during modal dialogs.
   - *Example:* File > Open, 'Close window'
+  - *Status:* On Windows, DSView does not close while a dialog is open, such as the question
+    whether to save.
 
-- **R86** `DSView/pv/mainwindow.cpp:262` (open)
+- **R86** `DSView/pv/mainwindow.cpp:262` (**fixed**)
   When a scope or DAQ capture ends, the collect thread calls `QWidget::update()`, as
   `frame_ended` uses `Qt::DirectConnection` (263 too).
   - *Fix:* drop it.
@@ -1616,124 +2165,164 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       oscilloscope or data acquisition capture. MainWindow connects `frame_ended` with
       `Qt::DirectConnection` (`mainwindow.cpp:262`), so `receive_end()` runs on the collect
       thread and calls `QWidget::update()` while the GUI thread may be painting.
+  - *Status:* The end of a capture and the start of its data are handled in the main thread.
 
-- **R92** `DSView/pv/mainwindow.cpp:1154` (security, open)
+- **R92** `DSView/pv/mainwindow.cpp:1154` (security, **fixed**)
   Too few `view_index` entries in a .dsl, .dsc or .demo read past a vector's end (2235 too).
   - *Fix:* match by channel index.
   - *Example:* 16 channels, one entry → random order, rarely a crash
+  - *Status:* Each channel gets the place that the file gives for its own number, and a channel
+    without one keeps its place.
 
-- **R103** `DSView/pv/mainwindow.cpp:657` (open)
+- **R103** `DSView/pv/mainwindow.cpp:657` (**fixed**)
   Loading a bad profile silently removes all decoders (Config > Default too), and line 688 even
   shows its name.
   - *Fix:* read and check it first.
   - *Example:* Truncated .dsc → three decoders gone
+  - *Status:* A profile is read and checked before anything changes; if it can't be used,
+    DSView says so and keeps the decoders.
 
-- **R106** `DSView/pv/mainwindow.cpp:1845` (open)
+- **R106** `DSView/pv/mainwindow.cpp:1845` (**fixed**)
   The measurement dock's Edges rows are not recounted after a logic capture.
   - *Fix:* call `_measure_widget->reCalc()` on `DSV_MSG_COLLECT_END`.
   - *Example:* Start again → -/-/-, or the old count
+  - *Status:* The edge counts in the measurement panel are counted again when a capture is
+    done.
 
-- **R120** `DSView/pv/mainwindow.cpp:1014` (open)
+- **R120** `DSView/pv/mainwindow.cpp:1014` (**fixed**)
   A DSLogic U3Pro32 starts with channels 16 to 31 off: the default profile lists 16, and
   missing ones count as off.
   - *Fix:* list 32 in `DSLogic0.def.dsc`, and save off channels too.
   - *Example:* First start, or after a 16-channel model
+  - *Status:* A DSLogic U3Pro32 starts with all 32 channels on, also after a model with 16
+    channels was used.
 
-- **R129** `DSView/pv/mainwindow.cpp:1164` (open)
+- **R129** `DSView/pv/mainwindow.cpp:1164` (**fixed**)
   A failed profile save gives no message and may empty an existing one.
   - *Fix:* check open and write in `save_config_to_file()`, and tell the user.
   - *Example:* Store to a full disk → empty profile
+  - *Status:* If a profile can't be written, DSView says 'Failed to save' with the name of the
+    file, and the earlier profile stays as it was.
 
-- **R134** `DSView/pv/mainwindow.cpp:640` (open)
+- **R134** `DSView/pv/mainwindow.cpp:640` (**fixed**)
   A device change during the Export dialog discards its data.
   - *Fix:* `set_saving(true)`, as `on_save()` does.
   - *Example:* Unplug, answer No, OK → 'No data to save'
+  - *Status:* A change of the device waits until the Export dialog is closed.
 
-- **R150** `DSView/pv/mainwindow.cpp:848` (open)
+- **R150** `DSView/pv/mainwindow.cpp:848` (**fixed**)
   A refused profile still changes the capture mode, so a DSCope may restart captures by itself.
   - *Fix:* check compatibility first, accept only 0 to 2, and update the Mode icon.
   - *Example:* DSLogic profile saved in Repetitive mode
+  - *Status:* The capture mode in a profile counts only if the profile is accepted and the mode
+    exists, and the Mode button shows it.
 
-- **R158** `DSView/pv/mainframe.cpp:205` (open)
+- **R158** `DSView/pv/mainframe.cpp:205` (**fixed**)
   On Wayland the window cannot be moved, and its left and top borders resize the wrong side.
   - *Fix:* `startSystemMove()` and `startSystemResize()`.
   - *Example:* KDE, drag the title bar
+  - *Status:* On Wayland, the title bar moves the window and each border resizes its own side
+    (needs Qt 5.15 or later).
 
-- **R166** `DSView/pv/mainwindow.cpp:1255` (open)
+- **R166** `DSView/pv/mainwindow.cpp:1255` (**fixed**)
   A held shortcut acts every 200 ms: S starts, stops and restarts a capture, clearing the data.
   - *Fix:* ignore repeats except to scroll or zoom, and pass them on in WinNativeWidget.
   - *Example:* Hold S for 0.8 s
+  - *Status:* A key that is held down acts once; only the arrows and Page Up/Down repeat.
 
-- **R183** `DSView/main.cpp:184` (open)
+- **R183** `DSView/main.cpp:184` (**fixed**)
   An exception in an event handler ends DSView, although `DSApplication::notify()` is there to
   catch it: since 6f630248 a plain QApplication is created.
   - *Fix:* create a DSApplication here, and only log exceptions from paint events.
   - *Example:* Exporting a row without text rethrows in a slot → DSView closes, the capture is
     lost
+  - *Status:* An error in an event handler is logged and shown in a box, and DSView goes on; an
+    error while painting is only logged.
 
-- **R200** `DSView/pv/mainwindow.cpp:596` (open)
+- **R200** `DSView/pv/mainwindow.cpp:596` (**fixed**)
   An unwritable screenshot is silently lost, the root folder is proposed first, and on Wayland
   the picture is empty.
   - *Fix:* check `save()`, start in the home folder, use `grab()`.
   - *Example:* Linux, first use, Save in '/'
+  - *Status:* DSView says when a screenshot can't be written, proposes the home folder first,
+    and on Wayland takes the picture from the window itself.
 
-- **R210** `DSView/pv/mainframe.cpp:953` (open)
+- **R210** `DSView/pv/mainframe.cpp:953` (**fixed**)
   If DSView was always closed maximized, Restore gives a tiny window: the stored size is 0 x 0.
   - *Fix:* use the default size.
   - *Example:* First run, maximize, close, start, Restore
+  - *Status:* If DSView was always closed maximized, Restore gives a window of two thirds of
+    the screen.
 
-- **R220** `DSView/pv/mainframe.cpp:238` (open)
+- **R220** `DSView/pv/mainframe.cpp:238` (**fixed**)
   On macOS the window cannot move to a monitor above the main one: y &lt; 0 is invalid, and
   `setY(0)` shrinks it (653 too).
   - *Fix:* use the screen's geometry, and `moveTop()`.
   - *Example:* Drag an 800x600 window to y = -400 → y = 0, 200 px high
+  - *Status:* On macOS the window can stay on a monitor above the main one, and everywhere a
+    window dropped above the top edge keeps its height.
 
-- **R277** `DSView/pv/winnativewidget.cpp:239` (open)
+- **R277** `DSView/pv/winnativewidget.cpp:239` (**fixed**)
   Display changes reopen a minimized window.
   - *Fix:* `ReShowWindow()` must not send `SC_RESTORE` if minimized.
   - *Example:* Minimize, unplug a monitor
+  - *Status:* A minimized window stays minimized when the display setup changes.
 
-- **R293** `DSView/pv/winnativewidget.cpp:262` (open)
+- **R293** `DSView/pv/winnativewidget.cpp:262` (**fixed**)
   The Alt+Space window menu does nothing, then a second one opens: the choice arrives as
   `WM_COMMAND`.
   - *Fix:* remove this case.
   - *Example:* Alt+Space, C → window stays
+  - *Status:* Alt+Space opens one window menu, and its commands work.
 
-- **R347** `DSView/pv/mainwindow.cpp:1095` (open)
+- **R347** `DSView/pv/mainwindow.cpp:1095` (**fixed**)
   After loading a profile, the measurement dock's Edges rows still offer the old channels.
   - *Fix:* call `_measure_widget->reload()` here.
   - *Example:* Profile with channels 0 to 3 → 0 to 15
+  - *Status:* After a profile is loaded, the edge rows of the measurement panel offer the
+    channels that are on now.
 
-- **R472** `DSView/pv/mainframe.cpp:730` (open)
+- **R472** `DSView/pv/mainframe.cpp:730` (**fixed**)
   A window within 100 pixels of the screen's width reopens at two thirds.
   - *Fix:* reset only unusable regions.
   - *Example:* 1850 of 1920 pixels → 1280
+  - *Status:* A window nearly as wide as the screen opens in its own size again; one that is
+    more than 100 pixels larger than all screens together, or hardly visible, is still reset.
 
-- **R473** `DSView/pv/mainwindow.cpp:1829` (not certain, open)
+- **R473** `DSView/pv/mainwindow.cpp:1829` (not certain, **fixed**)
   A logic trigger can stay armed: `ds_trigger_reset()` runs only in logic mode.
   - *Fix:* call `try_commit_trigger()` in all modes.
   - *Example:* Trigger set on the demo, then DAQ on a DSCope → armed with it
+  - *Status:* A trigger set in logic mode no longer stays armed for an oscilloscope or data
+    acquisition capture.
 
-- **R505** `DSView/main.cpp:219` (open)
+- **R505** `DSView/main.cpp:219` (**fixed**)
   Without 'Save To File' a restart ignores the stored log level.
   - *Fix:* apply it outside this block, unless -l asks for more.
   - *Example:* Linux or macOS, level 5 → default level printed
+  - *Status:* The stored log level counts from the start also without a log file, unless -l or
+    -s is given.
 
 - **R545** `DSView/pv/mainframe.cpp:1026` (open)
   Windows builds with Qt 5 show no taskbar progress, as QWinTaskbarButton gets a child of the
   native window.
   - *Fix:* use the new class there too.
   - *Example:* MinGW build, capture of several seconds
+  - *Status:* Windows builds with Qt 5 still show no progress on the taskbar button; no such
+    build could be made here to try a change.
 
 ## Older bugs: Toolbars and docks (42)
 
-- **R66** `DSView/pv/dock/dsotriggerdock.cpp:414` (open)
+- **R66** `DSView/pv/dock/dsotriggerdock.cpp:414` (**fixed**)
   An unknown trigger source or slope in a profile crashes DSView: `button(id)` is NULL (442
   too).
   - *Fix:* check it.
   - *Example:* 'Trigger slope': 5 on a DSCope
+  - *Status:* A settings file with a trigger source or slope that does not exist no longer
+    crashes DSView. The default takes its place (Auto, rising edge), in the dock and in the
+    device.
 
-- **R94** `DSView/pv/toolbars/samplingbar.cpp:321` (open)
+- **R94** `DSView/pv/toolbars/samplingbar.cpp:321` (**fixed**)
   Auto Calibration leaves all channels on, or on a DSCope U2B100 or U3P100 only channel 0
   (`waitingdialog.cpp:190`).
   - *Fix:* restore each channel's state.
@@ -1743,56 +2332,80 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       U3P100, the second channel is switched off. The calibration's single-channel stage
       disables channel 1 here, and nothing enables it again: `SamplingBar::zero_adj()` doesn't
       keep the channels' state.
+  - *Status:* After an automatic calibration each channel is on or off as before, after Save
+    and after Abort.
 
-- **R100** `DSView/pv/ui/xspinbox.cpp:55` (open)
+- **R100** `DSView/pv/ui/xspinbox.cpp:55` (**fixed**)
   In decimal-comma locales decimal boxes misread typing: they print a point but parse by the
   locale.
   - *Fix:* override `valueFromText()` and `validate()` too.
   - *Example:* German Windows, 5.00 to 5.05 → 505
+  - *Status:* Decimal boxes read the point that they show, in every country. In countries with
+    a decimal comma the comma can be typed as well; it becomes a point at once. Where the point
+    is the decimal separator, nothing changes.
 
-- **R104** `DSView/pv/toolbars/logobar.cpp:302` (open)
+- **R104** `DSView/pv/toolbars/logobar.cpp:302` (**fixed**)
   'Save To File' erases the old log even with 'Append mode' ticked: the append flag is always
   false.
   - *Fix:* pass appendLogMode.
   - *Example:* Tick both → `DSView.log` truncated
+  - *Status:* 'Save To File' in the log options keeps the old log if 'Append mode' is ticked.
 
-- **R111** `DSView/pv/toolbars/samplingbar.cpp:799` (open)
+- **R111** `DSView/pv/toolbars/samplingbar.cpp:799` (**fixed**)
   Start rounds an opened recording's length to 1024 samples, and sometimes cuts it.
   - *Fix:* leave files alone, like demo patterns.
   - *Example:* 49216 samples at 100 MHz → 20480
+  - *Status:* Start leaves the length of an opened recording alone.
 
-- **R123** `DSView/pv/toolbars/samplingbar.cpp:269` (open)
+- **R123** `DSView/pv/toolbars/samplingbar.cpp:269` (**fixed**)
   Alt+F4 leaves Device Options half applied: modes are set at once, signals and rate lists
   rebuilt only on OK.
   - *Fix:* always rebuild them.
   - *Example:* Demo, 3 channels → signals keep freed channels; hardware → rates the mode cannot
     do
+  - *Status:* If a mode was changed in Device Options, the traces and the lists of rates and
+    durations are rebuilt also when the dialog is closed with Alt+F4. The new mode itself
+    stays.
 
-- **R127** `DSView/pv/dock/protocoldock.cpp:987` (open)
+- **R127** `DSView/pv/dock/protocoldock.cpp:987` (**partly fixed**)
   'JTAG / STM32' and 'JTAG / EJTAG' fail on ordinary four-wire JTAG: the dock always stacks
   them on cJTAG, by name the first with a 'jtag' output.
   - *Fix:* prefer the decoder with that id, and let users choose the base (TPIU and QSPI can
     never be one).
   - *Example:* IDCODE scan → 'IR: UNKNOWN'
+  - *Status:* 'JTAG / STM32' and 'JTAG / EJTAG' are now put on the JTAG decoder: the decoder
+    that has the name of the wanted protocol comes first. Users still can't choose the base, so
+    ARM TPIU, QSPI and Smart QSPI can't be one. That needs a new control in the dialog, which
+    is a decision about the product.
 
-- **R130** `DSView/pv/toolbars/samplingbar.cpp:504` (open)
+- **R130** `DSView/pv/toolbars/samplingbar.cpp:504` (**fixed**)
   On ARM64 the duration list in stream and RLE mode is wrong, as `sw_depth` is never set.
   - *Fix:* default to the 64-bit value.
   - *Example:* M1 Mac, DSLogic Plus → it ends at 100 M samples; unoptimized builds abort
+  - *Status:* The longest duration in Stream Mode and with RLE depends on whether the program
+    has 64 bits, no longer on the kind of processor. ARM gets the same list as other computers.
 
-- **R135** `DSView/pv/dock/keywordlineedit.cpp:88` (open)
+- **R135** `DSView/pv/dock/keywordlineedit.cpp:88` (**fixed**)
   Backspace, Delete and paste change the trigger position or hold-off shown, but not the one
   used.
   - *Fix:* use textEdited, and skip empty texts.
   - *Example:* 50, Backspace → shows 5, triggers at 50 %
+  - *Status:* Every change by the user counts now: digits, Backspace, Delete, cut, paste and
+    undo. The slider and the device follow at once. An empty field, or a number below the range
+    on the way to another one, waits; when the editing ends or a capture starts, the field
+    shows the number that is used. On Windows, an emptied field keeps its last number (before:
+    the lowest).
 
-- **R142** `DSView/pv/dock/triggerdock.cpp:337` (open)
+- **R142** `DSView/pv/dock/triggerdock.cpp:337` (**fixed**)
   An unconfirmed trigger value is armed as typed: lower-case r, f, c and x mean low, a blank
   shifts the lower channels (331-351, 374).
   - *Fix:* normalise it in `commit_trigger()`.
   - *Example:* Type r, Start → waits for low, not an edge
+  - *Status:* When a capture starts or the settings are saved, unconfirmed trigger values are
+    completed in the field: lower-case letters become upper-case, blank channels become X. This
+    also covers a hex value for the serial trigger that was typed but not confirmed.
 
-- **R156** `DSView/pv/dock/measuredock.cpp:434` (open)
+- **R156** `DSView/pv/dock/measuredock.cpp:434` (**fixed**)
   Measurement dock rows change what they measure: edge rows store a channel's list place, all
   rows a cursor's number (651, 659, 692, 699).
   - *Fix:* store channel number and cursor key.
@@ -1806,19 +2419,31 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       measure other cursors. A row keeps the cursor's number, the remaining cursors are
       renumbered, and a row is only cleared when its number no longer exists (also 659, 692,
       699).
+  - *Status:*
+    - `DSView/pv/dock/measuredock.cpp:434` fixed: An edge row keeps the number of its channel.
+      While that channel is switched off, the row shows no channel and no count; when the
+      channel is switched on again, the row is back.
+    - `DSView/pv/dock/measuredock.cpp:651` fixed: A row keeps its cursors, not their numbers.
+      If one of its cursors is deleted, that place becomes empty; if another cursor is deleted,
+      the row shows the new numbers of its own cursors.
 
-- **R167** `DSView/pv/toolbars/samplingbar.cpp:618` (open)
+- **R167** `DSView/pv/toolbars/samplingbar.cpp:618` (**fixed**)
   Choosing a sample rate drops a duration chosen just before: the device's old limit is read
   back.
   - *Fix:* only for a new device or mode.
   - *Example:* 1 MHz, 1 s: choose 10 s, then 10 MHz → 1 s
+  - *Status:* A new sample rate keeps the duration that was chosen last. If a rate doesn't
+    allow so much, the duration comes back with the next rate that does.
 
-- **R168** `DSView/pv/dock/protocoldock.cpp:833` (open)
+- **R168** `DSView/pv/dock/protocoldock.cpp:833` (**fixed**)
   Searching over 100,000 rows uses widgets and the proxy model in a worker thread.
   - *Fix:* do that in the GUI thread, and block model updates.
   - *Example:* Next during another decode → crash
+  - *Status:* The search in the decode list runs in the GUI thread, where its widgets and its
+    model belong. It also became quicker, so the window is blocked only briefly: about 0.7 s
+    for a million rows.
 
-- **R169** `DSView/pv/dock/triggerdock.cpp:488` (open)
+- **R169** `DSView/pv/dock/triggerdock.cpp:488` (**fixed**)
   Missing or short trigger texts in a profile arm a trigger on low levels nobody set: blanks
   count as 0 (`trigger.c:114`).
   - *Fix:* fill with X on loading.
@@ -1828,19 +2453,23 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       its end, and the device then waits for a pattern nobody set. The function takes 2 \*
       probes - 1 characters for granted, but the `text()` of the line edits leaves out blank
       positions, for example after loading a .dsc file with missing or short values.
+  - *Status:* Trigger values that are missing or too short in a settings file are filled with X
+    when it is loaded. Complete values are untouched.
 
-- **R176** `DSView/pv/dock/searchdock.cpp:260` (open)
+- **R176** `DSView/pv/dock/searchdock.cpp:260` (**fixed**)
   Cancelling a pattern search can write into a dead stack frame or report a false hit: nothing
   waits for the worker (197 too).
   - *Fix:* `waitForFinished()`, and clear the cancel flag before it starts.
   - *Example:* Long search, busy machine
+  - *Status:* DSView waits for the end of a search before it goes on.
 
-- **R189** `DSView/pv/dock/triggerdock.cpp:989` (open)
+- **R189** `DSView/pv/dock/triggerdock.cpp:989` (**fixed**)
   'Clear Trig' leaves the trigger on, with every condition X.
   - *Fix:* `ds_trigger_set_en(false)` after the loop.
   - *Example:* Two triggers, Start, 'Clear Trig' → armed, with a trigger mark
+  - *Status:* 'Clear Trig' switches the trigger off.
 
-- **R211** `DSView/pv/dock/searchdock.cpp:233` (open)
+- **R211** `DSView/pv/dock/searchdock.cpp:233` (**fixed**)
   Searching for either edge misses one right after a hit (`logicsnapshot.cpp:1319`).
   - *Fix:* start at the hit itself for this pattern.
   - *Example:* 0 0 1 0 0 → edge at 3 skipped
@@ -1849,170 +2478,234 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       on the sample directly after the current hit, so pulses of one sample lose an edge.
       SearchDock already starts one sample after the hit, and this moves on once more before
       the first comparison.
+  - *Status:* A search for either edge finds both kinds.
 
-- **R221** `DSView/pv/dock/measuredock.cpp:617` (open)
+- **R221** `DSView/pv/dock/measuredock.cpp:617` (**fixed**)
   After a device change the cursor window uses freed buttons and a NULL row.
   - *Fix:* return if no row matches; clear `_sel_btn` on rebuild.
   - *Example:* Plug in a DSLogic, click a number → crash
+  - *Status:* If the rows are built anew while the small cursor window is open, a click on a
+    number does nothing.
 
-- **R232** `DSView/pv/dock/protocoldock.cpp:484` (open)
+- **R232** `DSView/pv/dock/protocoldock.cpp:484` (**fixed**)
   Search fails after switching to a decoder with fewer columns.
   - *Fix:* reset the key column (516 too).
   - *Example:* Click in column 3, then a one-column decoder → 0 matches
+  - *Status:* If the list changes to a decoder that does not have the column clicked last, the
+    search uses the first column.
 
-- **R233** `DSView/pv/dock/protocoldock.cpp:636` (open)
+- **R233** `DSView/pv/dock/protocoldock.cpp:636` (**fixed**)
   With a search text set, jumping from waveform to decode list fails: a source row is used as
   proxy row.
   - *Fix:* index the model directly, with the key column.
   - *Example:* 'AA', 40 matches, view at annotation 5000
+  - *Status:* The button that jumps from the waveform to the list goes to the right row,
+    whatever the search text is.
 
-- **R246** `DSView/pv/toolbars/samplingbar.cpp:1165` (open)
+- **R246** `DSView/pv/toolbars/samplingbar.cpp:1165` (**fixed**)
   The device list cuts names off: `setFixedWidth()` with `maximumWidth()` only shrinks the box.
   - *Fix:* use ComboBoxMaxWidth.
   - *Example:* DSLogic U3Pro16 after 'Demo Device'
+  - *Status:* The box with the devices is as wide as its longest name needs, up to 200 pixels.
 
-- **R266** `DSView/pv/dock/keywordlineedit.cpp:232` (open)
+- **R266** `DSView/pv/dock/keywordlineedit.cpp:232` (**fixed**)
   Esc in the Windows popup editor keeps what was typed.
   - *Fix:* restore the old text and value.
   - *Example:* Rename a channel, Esc
+  - *Status:* Esc in the popup editor restores the old text. In number fields the old number is
+    used again as well.
 
-- **R267** `DSView/pv/dock/protocoldock.cpp:585` (open)
+- **R267** `DSView/pv/dock/protocoldock.cpp:585` (**fixed**)
   After a click between two matches, Previous and Next skip one.
   - *Fix:* store position x.5 as double again, not int.
   - *Example:* Matches 10, 20, 30, click 25, Previous → 10
+  - *Status:* The position between two matches is stored as a fraction again, so Previous and
+    Next no longer skip a match.
 
-- **R294** `DSView/pv/dock/protocoldock.cpp:852` (open)
+- **R294** `DSView/pv/dock/protocoldock.cpp:852` (**fixed**)
   After a new search text, Next goes on from the old match number.
   - *Fix:* look up the current row again.
   - *Example:* Match 300 of 'A', type 'B', Next → 301 of 'B'
+  - *Status:* After a new search text, Next and Previous go on from the selected row.
 
-- **R315** `DSView/pv/dock/keywordlineedit.cpp:105` (open)
+- **R315** `DSView/pv/dock/keywordlineedit.cpp:105` (**fixed**)
   Digits typed inside a number get out of order: `setText()` moves the cursor to the end (171
   too).
   - *Fix:* set only changed text, and restore the cursor.
   - *Example:* 15, type 23 after the 1 → 1253
+  - *Status:* Digits typed into the middle of a number stay in order. The text is only set
+    again when it has to change, and the cursor keeps its place.
 
-- **R316** `DSView/pv/dock/keywordlineedit.cpp:142` (open)
+- **R316** `DSView/pv/dock/keywordlineedit.cpp:142` (**fixed**)
   Scrolling sideways over a number field lowers it.
   - *Fix:* ignore a zero delta.
   - *Example:* Trigger position 50 → 49, 48, 47
+  - *Status:* Scrolling sideways over a number field changes nothing. For Qt 5 the code asks
+    for the direction, as the neighbouring files do; that branch was not compiled.
 
-- **R317** `DSView/pv/dock/keywordlineedit.cpp:320` (open)
+- **R317** `DSView/pv/dock/keywordlineedit.cpp:320` (**fixed**)
   On Windows the popup editor ignores read-only, so 'Input hex' has no effect.
   - *Fix:* do not open it then.
   - *Example:* Box unticked, type FF → the serial value changes
+  - *Status:* A read-only field opens no popup editor, so the hex field can only be changed
+    when 'Input hex' is ticked.
 
-- **R318** `DSView/pv/ui/xtoolbutton.cpp:62` (open)
+- **R318** `DSView/pv/ui/xtoolbutton.cpp:62` (**fixed**)
   On Windows a toolbar menu can need two clicks.
   - *Fix:* count only left clicks, not right ones, and reset the count on Esc.
   - *Example:* Right-click File, then left-click
+  - *Status:* Only left clicks count, and only a click on the button itself keeps the menu
+    closed.
 
-- **R355** `DSView/pv/dock/protocoldock.cpp:481` (open)
+- **R355** `DSView/pv/dock/protocoldock.cpp:481` (**fixed**)
   Each click on the decode list's gear button leaks the whole dialog.
   - *Fix:* make it a local variable.
   - *Example:* 100 clicks → 100 hidden dialogs, still updated
+  - *Status:* The dialog behind the gear button of the decode list is deleted when it is
+    closed.
 
-- **R356** `DSView/pv/dock/searchdock.cpp:244` (open)
+- **R356** `DSView/pv/dock/searchdock.cpp:244` (**fixed**)
   Without a usable pattern, Next and Previous hit every sample (181 too).
   - *Fix:* tell the user.
   - *Example:* Open the search bar, Next → 0, 1, 2
+  - *Status:* DSView asks for a pattern first.
 
-- **R386** `DSView/pv/toolbars/samplingbar.cpp:1158` (open)
+- **R386** `DSView/pv/toolbars/samplingbar.cpp:1158` (**fixed**)
   After a failed switch away from the demo the toolbar shows its old mode's lists: only a new
   handle rebuilds them.
   - *Fix:* always rebuild.
   - *Example:* Demo scope, choose a busy DSLogic
+  - *Status:* The lists of rates and durations are rebuilt whenever a device was opened, also
+    if it is the same one again.
 
-- **R408** `DSView/pv/dock/dsotriggerdock.cpp:465` (open)
+- **R408** `DSView/pv/dock/dsotriggerdock.cpp:465` (**fixed**)
   The first key press can shrink the scope's hold-off.
   - *Fix:* set the field's range as well as the slider's in `update_view()` (463 too).
   - *Example:* Unit S, profile with 500 ms, a digit → 10 ms
+  - *Status:* Loading a hold-off time sets the range of the number field as well as that of the
+    slider.
 
-- **R409** `DSView/pv/dock/triggerdock.cpp:282` (open)
+- **R409** `DSView/pv/dock/triggerdock.cpp:282` (**fixed**)
   With RLE the highest trigger position is up to 1 % too low, or 0.
   - *Fix:* divide as double before `ceil()`.
   - *Example:* Duration above 90 times the memory → every digit typed becomes 0
+  - *Status:* The highest trigger position is computed without rounding down first, and is
+    never below 1 %.
 
-- **R469** `DSView/pv/toolbars/samplingbar.cpp:690` (open)
+- **R469** `DSView/pv/toolbars/samplingbar.cpp:690` (**fixed**)
   The trigger position slider keeps the old duration's range: the dock asks the device, updated
   only at Start.
   - *Fix:* pass the dock the new count.
   - *Example:* RLE, tenfold duration, 50 % → driver silently moves the trigger
+  - *Status:* The dock gets the number of samples chosen in the toolbar at once. The range of
+    the position follows the duration and the rate, and no longer jumps back when the capture
+    mode changes.
 
-- **R474** `DSView/pv/dock/triggerdock.cpp:388` (not certain, open)
+- **R474** `DSView/pv/dock/triggerdock.cpp:388` (not certain, **fixed**)
   A serial trigger also sends the stage tab's hidden Inv, And/Or and Contiguous settings.
   - *Fix:* send the defaults.
   - *Example:* '!=' in stage 0, Serial tab → start flag sent inverted
+  - *Status:* A serial trigger sends the defaults for Inv, And/Or, Contiguous and the second
+    values, which its tab does not show.
 
-- **R475** `DSView/pv/dock/triggerdock.cpp:598` (open)
+- **R475** `DSView/pv/dock/triggerdock.cpp:598` (**fixed**)
   A blank stage counter is sent and saved as 0, out of range.
   - *Fix:* start at 1, clamp `value()`.
   - *Example:* Empty it, Start
+  - *Status:* A stage counter starts at 1, the lowest value of its range, and never sends less.
+    A blank one shows its last number again when a capture starts. Files with 0, which DSView
+    has written since April 2024 for untouched counters, load as 1.
 
-- **R476** `DSView/pv/dock/triggerdock.cpp:955` (not certain, open)
+- **R476** `DSView/pv/dock/triggerdock.cpp:955` (not certain, **fixed**)
   In loop mode the trigger looks disabled but stays armed.
   - *Fix:* return here in that mode too.
   - *Example:* Rising edge on channel 0, Start
+  - *Status:* In loop mode no trigger is armed any more, as the grey icons and the disabled
+    dock say. The trigger position is sent as in a capture without a trigger.
 
-- **R513** `DSView/pv/dock/keywordlineedit.cpp:289` (open)
+- **R513** `DSView/pv/dock/keywordlineedit.cpp:289` (**fixed**)
   On Windows a click on a number field can crash after an edit was deleted with its popup open:
   the static timer pointer dangles.
   - *Fix:* QPointer.
   - *Example:* Swap a 16- for a 32-channel DSLogic
+  - *Status:* The popup editor's timer belongs to the popup and goes with it. There is no
+    shared pointer any more.
 
-- **R514** `DSView/pv/dock/protocoldock.cpp:941` (open)
+- **R514** `DSView/pv/dock/protocoldock.cpp:941` (**fixed**)
   Equal decoder names break the sort: they compare true both ways.
   - *Fix:* return false.
   - *Example:* Copied decoder folder → Windows Debug build aborts at start
+  - *Status:* Decoders with equal names compare as equal, as the sorting of the decoder list
+    requires.
 
-- **R546** `DSView/pv/toolbars/logobar.cpp:314` (open)
+- **R546** `DSView/pv/toolbars/logobar.cpp:314` (**fixed**)
   'Open' in the log options fails for paths with '#' or a percent code (`mainwindow.cpp:1473`
   for the manual too).
   - *Fix:* `QUrl::fromLocalFile()`.
   - *Example:* User folder c#dev
+  - *Status:* The log file and the manual can be opened if there is a '#' or a percent code in
+    the path.
 
-- **R555** `DSView/pv/dock/protocoldock.cpp:564` (open)
+- **R555** `DSView/pv/dock/protocoldock.cpp:564` (**fixed**)
   Clicking a row of the empty decode list aborts a Debug build.
   - *Fix:* set the proxy's source model in the constructor.
   - *Example:* DSLogic connected, no capture yet
+  - *Status:* The search knows the list's model from the start, so a click on a row of the
+    still empty list no longer stops a Debug build.
 
-- **R598** `DSView/pv/toolbars/samplingbar.cpp:813` (not certain, open)
+- **R598** `DSView/pv/toolbars/samplingbar.cpp:813` (not certain, **fixed**)
   Floating-point rounding can let the longest duration exceed the memory by 1024 samples.
   - *Fix:* limit it to `SR_CONF_HW_DEPTH`.
   - *Example:* DSLogic Basic, 9 channels, 100 MHz → 29696 of 28672
+  - *Status:* A rounding error no longer adds 1024 samples to the longest duration. The same
+    error also made the longest duration jump to a shorter one when the lists were rebuilt, for
+    example after Device Options; that is gone too.
 
 ## Older bugs: Dialogs (19)
 
-- **R44** `DSView/pv/dialogs/deviceoptions.cpp:445` (open)
+- **R44** `DSView/pv/dialogs/deviceoptions.cpp:445` (**fixed**)
   'Enable All' can hang DSView in Stream Mode: the count of ticked boxes serves as the next
   box's index.
   - *Fix:* a separate index.
   - *Example:* DSLogic, 16 channels, channel 0 unticked
+  - *Status:* 'Enable All' in Stream Mode goes through all channel boxes and stops when as many
+    are ticked as the mode allows. It no longer hangs when a channel in the middle is off.
 
-- **R65** `DSView/pv/dialogs/fftoptions.cpp:127` (open)
+- **R65** `DSView/pv/dialogs/fftoptions.cpp:127` (**fixed**)
   The FFT options crash for scope recordings under about 2048 samples: no length fits, and 0
   becomes a divisor.
   - *Fix:* say so instead.
   - *Example:* Demo scope at 1 s/div, stop early, save, reopen, Function > FFT
+  - *Status:* If the capture is too short for any FFT length, DSView says 'Too few samples for
+    an FFT!' (in Chinese, too) and doesn't open the options.
 
-- **R67** `DSView/pv/dialogs/calibration.cpp:306` (open)
+- **R67** `DSView/pv/dialogs/calibration.cpp:306` (**fixed**)
   Escape or Alt+F4 closes the uncancellable 'It can take a while' dialogs while the worker
   still uses the device (333, `waitingdialog.cpp:119`, 148, `protocoldock.cpp:842` too).
   - *Fix:* wait for the future after `exec()`.
   - *Example:* Auto Calibration, Save, Escape → capture stopped during the EEPROM write
+  - *Status:* The boxes that say 'It can take a while' stay until the work is done. Escape and
+    Alt+F4 do nothing there, and the program waits for the work in any case.
 
-- **R70** `DSView/pv/dialogs/calibration.cpp:312` (open)
+- **R70** `DSView/pv/dialogs/calibration.cpp:312` (**fixed**)
   A device or mode change while a manual calibration is saved or reloaded deletes the dialog in
   its own function.
   - *Fix:* check a QPointer after `exec()`, and delay `hide_calibration()`.
   - *Example:* Linux, mode switch during Save → heap corruption
+  - *Status:* If the device or its mode changes while a manual calibration is saved or
+    reloaded, DSView waits for that work before it closes the device. The calibration window
+    can be deleted meanwhile without harm.
 
-- **R79** `DSView/pv/dialogs/deviceoptions.cpp:267` (open)
+- **R79** `DSView/pv/dialogs/deviceoptions.cpp:267` (**fixed**)
   A new demo pattern or channel mode in Device Options frees channels the view still uses.
   - *Fix:* rebuild the signals right after.
   - *Example:* 'protocol' to 'random', repaint → reads a freed `sr_channel`
+  - *Status:* When the demo's pattern or its number of channels is changed in Device Options,
+    the traces behind the dialog are rebuilt at once. Two more ways into the same error are
+    closed: OK with no channel ticked applies nothing now, and the capture mode 'Single' does
+    not load the pattern 'protocol' again if it is active already.
 
-- **R112** `DSView/pv/dialogs/decoderoptionsdlg.cpp:470` (open)
+- **R112** `DSView/pv/dialogs/decoderoptionsdlg.cpp:470` (**fixed**)
   Cancelled decoder option edits still apply at the next capture: they go to `_options_back` at
   once (`decoder.cpp:65`).
   - *Fix:* restore them on reject.
@@ -2029,58 +2722,81 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       Reopening the dialog shows the old value meanwhile, and OK then applies the hidden one;
       ticking the box that translates the parameter names reloads the dialog with the same
       effect.
+  - *Status:* The dialog keeps changed options, the decode range and the channels to itself
+    until OK. Cancel, the box that translates the names, and a capture that ends while the
+    dialog is open no longer bring half-made changes into effect. Only options that were really
+    changed are written.
 
-- **R146** `DSView/pv/dialogs/calibration.cpp:323` (open)
+- **R146** `DSView/pv/dialogs/calibration.cpp:323` (**fixed**)
   Abort in the manual calibration moves sliders in a worker thread, and their queued signals
   write to the device.
   - *Fix:* only `SR_CONF_ZERO_LOAD` in the worker, `reload_value()` after `exec()`.
   - *Example:* First DSCope, slider moved → calibration up to 0.1 division off
+  - *Status:* 'Abort' in the manual calibration only reloads the calibration in the second
+    thread. The sliders are set afterwards in the main thread, and write nothing back to the
+    scope.
 
-- **R177** `DSView/pv/prop/binding/decoderoptions.cpp:91` (open)
+- **R177** `DSView/pv/prop/binding/decoderoptions.cpp:91` (**fixed**)
   Decimal decoder options are limited to 0 to 99.99, as no range is set.
   - *Fix:* set a wide one.
   - *Example:* Stepper motor, 'Steps per mm' 200
+  - *Status:* Decimal decoder options can be set from -999999.99 to 999999.99, still with two
+    decimals.
 
-- **R178** `DSView/pv/dialogs/deviceoptions.cpp:574` (open)
+- **R178** `DSView/pv/dialogs/deviceoptions.cpp:574` (**fixed**)
   'Map Default' discards all entries in the channel tabs.
   - *Fix:* commit them first, or only enable the map rows.
   - *Example:* DAQ: choose AC and 2 V, untick it → both revert
+  - *Status:* A click on 'Map Default' updates only the map fields, and makes them editable or
+    grey. Everything else that was entered for the channels stays.
 
-- **R190** `DSView/pv/prop/binding/binding.cpp:67` (open)
+- **R190** `DSView/pv/prop/binding/binding.cpp:67` (**fixed**)
   The 'Data format' row is hidden by displayed label: in English SPI flash and 93xx EEPROM lose
   it, in Chinese UART shows a useless one.
   - *Fix:* hide it only for the two UART decoders.
   - *Example:* SPI flash → always hex
+  - *Status:* The row 'Data format' is left out only for the two UART decoders, which don't use
+    it, in every language.
 
-- **R268** `DSView/pv/dialogs/deviceoptions.cpp:730` (open)
+- **R268** `DSView/pv/dialogs/deviceoptions.cpp:730` (**fixed**)
   DAQ recordings always grey out Map Unit, Min and Max: `map_default` stays true if the query
   fails.
   - *Fix:* start with false.
   - *Example:* DAQ .dsl, Options
+  - *Status:* For a data acquisition recording, unit, minimum and maximum can be edited in
+    Device Options at once.
 
-- **R274** `DSView/pv/dialogs/dsdialog.cpp:56` (open)
+- **R274** `DSView/pv/dialogs/dsdialog.cpp:56` (**fixed**)
   On Linux, closing the main window with Manual Calibration open leaves DSView running without
   a window, the scope claimed.
   - *Fix:* hide the dialog before deleting it, or call `qApp->quit()`.
   - *Example:* DSCope → a new DSView cannot open it
+  - *Status:* On Linux a dialog no longer counts as a main window. Closing the main window ends
+    DSView, also if the manual calibration is still open.
 
-- **R295** `DSView/pv/dialogs/applicationpardlg.cpp:103` (open)
+- **R295** `DSView/pv/dialogs/applicationpardlg.cpp:103` (**fixed**)
   On Windows, OK in the display options also turns the font from 9.5 to 9.
   - *Fix:* select the nearest size, and change it only if the user did.
   - *Example:* First start, tick 'Quick scroll', OK
+  - *Status:* The display options list a size like 9.5 too, if it is in use. So OK no longer
+    changes the font.
 
-- **R319** `DSView/pv/dialogs/decoderoptionsdlg.cpp:82` (open)
+- **R319** `DSView/pv/dialogs/decoderoptionsdlg.cpp:82` (**fixed**)
   In Chinese, options of most stacked decoders stay English.
   - *Fix:* check the whole stack for new translations, not only the bottom decoder.
   - *Example:* I2C, then 24xx EEPROM
+  - *Status:* The translations are loaded when any decoder of the stack is new, not only the
+    bottom one.
 
-- **R357** `DSView/pv/dialogs/deviceoptions.cpp:729` (open)
+- **R357** `DSView/pv/dialogs/deviceoptions.cpp:729` (**fixed**)
   Enabling a channel in the options unlocks its map fields despite Map Default, and hardware
   ignores them.
   - *Fix:* name the rows whatever the channel's state.
   - *Example:* Channel 1 off, Enable, Map Max 50, OK
+  - *Status:* The map fields of a channel that is enabled in the dialog stay grey while 'Map
+    Default' is ticked.
 
-- **R363** `DSView/pv/dialogs/fftoptions.cpp:247` (open)
+- **R363** `DSView/pv/dialogs/fftoptions.cpp:247` (**fixed**)
   Choosing a longer FFT on a running scope can corrupt the heap.
   - *Fix:* one lock for the GUI thread's buffer resize and the collect thread's `calc_fft()`.
   - *Example:* 1024 to 16384 points at the wrong moment
@@ -2089,8 +2805,10 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       oscilloscope runs can corrupt the heap. The GUI thread resizes the vectors and replaces
       the plan while the collect thread may be inside `calc_fft()`; the class inherits a mutex
       but never takes it.
+  - *Status:* The FFT and the math trace each have a lock now. It is held while their buffers
+    are resized, filled or copied, so changing the options of a running scope is safe.
 
-- **R369** `DSView/pv/dialogs/decoderoptionsdlg.cpp:70` (open)
+- **R369** `DSView/pv/dialogs/decoderoptionsdlg.cpp:70` (**fixed**)
   Opening decoder or device options leaks every property: Binding has no destructor
   (`deviceoptions.cpp:709`).
   - *Fix:* delete them after copying `map_unit` in the drivers (`dsl.c:1748`, `demo.c:1189`,
@@ -2099,33 +2817,44 @@ Every finding of a review of all C, C++ and Python sources and build files at co
   - *Reported here:*
     - `DSView/pv/prop/binding/binding.h:44` Binding never deletes its properties, so each
       opening of the decoder or device options leaves some memory behind.
+  - *Status:* The options dialogs delete all the objects they make for their rows, with the
+    values in them.
 
-- **R389** `DSView/pv/dialogs/fftoptions.cpp:191` (open)
+- **R389** `DSView/pv/dialogs/fftoptions.cpp:191` (**fixed**)
   In Chinese the FFT options show no window picture.
   - *Fix:* build its file name from the index, not the translated text (274 too).
   - *Example:* Function > FFT → empty hint area
+  - *Status:* The picture of the FFT window is chosen by the window's number, so it appears in
+    every language.
 
-- **R506** `DSView/pv/dialogs/deviceoptions.cpp:721` (open)
+- **R506** `DSView/pv/dialogs/deviceoptions.cpp:721` (**fixed**)
   Device Options crashes if a DAQ recording lacks 'mapUnitN': the driver makes a string variant
   from NULL (`session_driver.c:998`).
   - *Fix:* load V by default, skip properties without a widget.
   - *Example:* Crafted or damaged .dsl
+  - *Status:* Device Options leave out a row for which the device has no value, instead of
+    crashing.
 
 ## Older bugs: Decoder library (libsigrokdecode4DSL) (15)
 
-- **R34** `libsigrokdecode4DSL/instance.c:974` (open)
+- **R34** `libsigrokdecode4DSL/instance.c:974` (**fixed**)
   If `wait()` matched on a chunk's last sample, decoders lose the next one, so edges one sample
   wide vanish.
   - *Fix:* clear `abs_cur_matched` after the step.
   - *Example:* SPI, two samples per clock → bytes wrong from 1023 on
+  - *Status:* If `wait()` ended on the last sample of a block, the first sample of the next
+    block was skipped. It is now looked at, so results no longer depend on where the blocks of
+    16384 samples begin.
 
-- **R61** `libsigrokdecode4DSL/instance.c:1373` (open)
+- **R61** `libsigrokdecode4DSL/instance.c:1373` (**fixed**)
   Each decode leaks every stacked decoder and its data: `srd_inst_free()` frees only the list
   `next_di`.
   - *Fix:* free its entries first.
   - *Example:* Modbus on UART, Repeat mode → about 35 KB per small decode
+  - *Status:* Decoders on top of another one are now freed after each decode, with all that
+    they have collected.
 
-- **R118** `libsigrokdecode4DSL/type_decoder.c:1129` (open)
+- **R118** `libsigrokdecode4DSL/type_decoder.c:1129` (**fixed**)
   Decoders that keep one `wait()`'s pins for the next (always PJDL, `ir_sirc/pd.py:118` too)
   die with a SystemError: the tuple is reused.
   - *Fix:* build a new one while the old is shared.
@@ -2135,30 +2864,43 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       decoder: it then stops with a SystemError at the first bit. '\_' keeps the pins tuple of
       this `wait()` while `read_pulse()` calls the next one, which the library refuses
       (`type_decoder.c:1129`).
+  - *Status:* If a decoder still holds the pins of the last `wait()`, the next one now returns
+    a new tuple instead of failing. PJDL and PJON decode whole frames now, and the Sony IR
+    decoder gets past its start code.
 
-- **R148** `libsigrokdecode4DSL/type_decoder.c:545` (open)
+- **R148** `libsigrokdecode4DSL/type_decoder.c:545` (**fixed**)
   A stacked decoder's failure is only logged: `put()` swallows its exception.
   - *Fix:* keep the first error in the session, and return it from `srd_session_end()`.
   - *Example:* Exception above SPI, I2C or UART → empty rows, 'finished'
+  - *Status:* If a decoder on top of another one fails, the program now shows its first error
+    in red, as it does for the bottom decoder. The other decoders still run to the end, and
+    their rows are the same as before.
 
-- **R186** `libsigrokdecode4DSL/instance.c:902` (open)
+- **R186** `libsigrokdecode4DSL/instance.c:902` (**fixed**)
   After a match on a chunk's last sample wait({'skip': 0}) returns the next one; on the
   capture's last it never returns.
   - *Fix:* handle zero skips before stepping, along with `gpib/pd.py:178`.
   - *Example:* CAN at about one sample per bit → results vary with the 16384-sample chunks
+  - *Status:* A skip of zero samples now always stays at the current sample, also at the end of
+    a block and at the end of the capture.
 
-- **R241** `libsigrokdecode4DSL/decoder.c:916` (open)
+- **R241** `libsigrokdecode4DSL/decoder.c:916` (**fixed**)
   On some Linux and macOS systems the list lacks one decoder.
   - *Fix:* `PyErr_Clear()` the AttributeError for folder 'common', which fails the next import.
   - *Example:* 'common' read before any decoder importing it
+  - *Status:* The error that the folder 'common' leaves behind is now cleared, so it can no
+    longer stop the next decoder from loading.
 
-- **R261** `libsigrokdecode4DSL/util.c:466` (open)
+- **R261** `libsigrokdecode4DSL/util.c:466` (**fixed**)
   A negative skip ends the decode with 'returned a result with an exception set', hiding the
   overflow (`type_decoder.c:101` too).
   - *Fix:* check `PyErr_Occurred()` and name the error.
   - *Example:* 1 Mbit/s CAN at 200 kHz
+  - *Status:* A skip that is negative or too large now ends the decode with '`wait()`: cannot
+    skip -1 samples, the sample rate may be too low for this signal'. Numbers from 2^63 on are
+    shown in an annotation instead of ending the decode.
 
-- **R445** `libsigrokdecode4DSL/instance.c:144` (open)
+- **R445** `libsigrokdecode4DSL/instance.c:144` (**fixed**)
   Each decode leaks about 1 KB per decoder: options dictionary, values and key list (267), in
   the GUI the channel table, its GVariants and the status (`decoder.cpp:64`, 169,
   `decoderstack.cpp:424`).
@@ -2172,19 +2914,29 @@ Every finding of a review of all C, C++ and Python sources and build files at co
     - `libsigrokdecode4DSL/instance.c:144` Each decode leaks a little memory for every decoder
       instance. The new options dictionary, and every option value but the last, keep a
       reference that is never dropped.
+  - *Status:*
+    - `DSView/pv/data/decode/decoder.cpp:169` fixed: The program's part of the leak is gone:
+      the channel table, the option values and the status of a decode are released.
+    - `libsigrokdecode4DSL/instance.c:144` fixed: The dictionary of the options, their values
+      and the tables of the channels are released, in the library and in the program. An option
+      without a default is None for the decoder, no longer the value of the option before it.
 
-- **R471** `libsigrokdecode4DSL/instance.c:988` (open)
+- **R471** `libsigrokdecode4DSL/instance.c:988` (**fixed**)
   self.matched is wrong beyond 31 conditions, as 1 &lt;&lt; j has 32 bits.
   - *Fix:* 1ULL &lt;&lt; j.
   - *Example:* Waiting on 36 inputs: condition 35 reads as 3
+  - *Status:* self.matched is now right for all 64 conditions.
 
-- **R487** `libsigrokdecode4DSL/session.c:140` (open)
+- **R487** `libsigrokdecode4DSL/session.c:140` (**fixed**)
   A baud or bit rate of 0 ends the decode with an unhelpful SystemError: the `metadata()`
   exception stays pending.
   - *Fix:* report it here, check the result in `decoderstack.cpp:744`.
   - *Example:* 1:UART at 0 baud
+  - *Status:* A baud or bit rate of 0 now gives 'Protocol decoder instance 1:uart-1 cannot use
+    this sample rate with its options:ZeroDivisionError:float division by zero', and the
+    decoder does not start.
 
-- **R525** `libsigrokdecode4DSL/type_decoder.c:134` (open)
+- **R525** `libsigrokdecode4DSL/type_decoder.c:134` (**fixed**)
   From 256 hex digits on, decoder texts show the raw placeholder '{$}' for the dropped number.
   - *Fix:* cut the number, or replace the placeholder.
   - *Example:* ST25R39xx FIFO load of 86 bytes → 'FIFO Write: {$}'
@@ -2193,37 +2945,47 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       list and in the export, without the data. The library accepts numeric text of up to 255
       characters only; a longer one becomes a second plain text, and the placeholder in the
       first is never replaced.
+  - *Status:* A number of 256 and more digits is now filled in for '{$}' in the texts of the
+    annotation.
 
-- **R552** `libsigrokdecode4DSL/instance.c:171` (open)
+- **R552** `libsigrokdecode4DSL/instance.c:171` (**fixed**)
   On Windows integer decoder options from 2^31 arrive changed, as `PyLong_FromLong()` takes a
   32-bit long.
   - *Fix:* `PyLong_FromLongLong()`.
   - *Example:* User's decoder: default `0xFFFFFFFF` → -1
+  - *Status:* Integer options of decoders now arrive unchanged, up to 64 bits.
 
-- **R585** `libsigrokdecode4DSL/type_decoder.c:401` (open)
+- **R585** `libsigrokdecode4DSL/type_decoder.c:401` (**fixed**)
   A user's decoder that calls `register()` or `put()` in `__init__()` crashes DSView.
   - *Fix:* test `di_list`, still NULL then.
   - *Example:* At the bottom of a stack
+  - *Status:* `register()` and `put()` in the constructor of a decoder now raise 'decoder
+    instance not found'.
 
-- **R586** `libsigrokdecode4DSL/type_decoder.c:833` (open)
+- **R586** `libsigrokdecode4DSL/type_decoder.c:833` (**fixed**)
   A user's decoder waiting on a channel it lacks reads outside arrays.
   - *Fix:* compare with `dec_num_channels`, raise an error.
   - *Example:* self.wait({100000000: 'r'}) → access violation
+  - *Status:* `wait()` for a channel that the decoder does not have now raises '`wait()`:
+    invalid channel index 5'.
 
-- **R595** `libsigrokdecode4DSL/type_decoder.c:86` (open)
+- **R595** `libsigrokdecode4DSL/type_decoder.c:86` (**fixed**)
   Annotations with over ten texts overrun a stack array.
   - *Fix:* limit the loop, or size the array by the list.
   - *Example:* User's decoder puts 11 strings → crash
+  - *Status:* An annotation can now have any number of texts.
 
 ## Older bugs: Log and zip library (3)
 
-- **R13** `common/log/xlog.c:106` (security, open)
+- **R13** `common/log/xlog.c:106` (security, **fixed**)
   With 'Save To File' on, log messages over about 990 characters overrun a stack buffer, as
   `vsnprintf()` returns the full length (line 137 too).
   - *Fix:* clamp it to the space left.
   - *Example:* Long Python traceback, or a 5000-character unknown decoder id in a .dsl
+  - *Status:* Log messages of any length are written whole, straight to the file. The buffer of
+    1,000 characters is gone, for the callback too.
 
-- **R77** `common/log/xlog.c:324` (open)
+- **R77** `common/log/xlog.c:324` (**fixed**)
   'Clear' in the log options reads before the receiver table if the log file did not open:
   DSView passes index -1, as `log.cpp:64` sets its flag too early.
   - *Fix:* refuse negative indexes, and set it only on success.
@@ -2233,43 +2995,55 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       `b_logfile` is set before the attempt and stays set when it fails, with `log_file_index`
       at -1; `dsv_clear_log_file()` then passes -1 to `xlog_reset_log_file()`, which closes the
       FILE\* it finds in front of the array.
+  - *Status:* 'Clear' does nothing harmful if the log file could not be opened. DSView only
+    takes the log file for open when it is, and the library refuses negative indexes.
 
-- **R85** `common/minizip/miniunz.c:366` (security, open)
+- **R85** `common/minizip/miniunz.c:366` (security, **fixed**)
   `miniunz.exe`, built by `DSView.sln`, writes outside the target folder for names such as
   '../../x' and leaves names of 256 characters unterminated (253, 328).
   - *Fix:* refuse them, or do not build it.
   - *Example:* miniunz -x evil.zip -d out
+  - *Status:* miniunz refuses absolute names, drives, names with '..' that lead out, and names
+    of 256 characters or more. It says so and goes on with the other files.
 
 ## Older bugs: Build, language files, unused import modules and tests (5)
 
-- **R46** `CMakeLists.txt:22` (open)
+- **R46** `CMakeLists.txt:22` (**fixed**)
   The documented 'cmake .' fails at once with CMake 4.x, which refuses a minimum below 3.5.
   - *Fix:* `cmake_minimum_required`(VERSION 3.12...3.31).
   - *Example:* 'Compatibility with CMake &lt; 3.5 has been removed'
+  - *Status:* CMake 3.12 to 4 is accepted. Tried with 3.25 and 4.5.
 
-- **R173** `lang/en/msg.json:104` (open)
+- **R173** `lang/en/msg.json:104` (**fixed**)
   The question before a calibration reset says the opposite: 'will be saved as default'
   (`cn/msg.json:103` too).
   - *Fix:* say that the defaults come back.
   - *Example:* Yes, to keep adjusted values → lost
+  - *Status:* The question before a calibration reset says that the settings will become the
+    default values, in both languages.
 
-- **R230** `CMakeLists.txt:602` (open)
+- **R230** `CMakeLists.txt:602` (**fixed**)
   The user's build type and CXXFLAGS are ignored: this line forces Release, 601 replaces the
   flags, switches 62-66 are plain `set()`.
   - *Fix:* drop these lines and -std=c++11 (580), and use `option()`.
   - *Example:* cmake -`DCMAKE_BUILD_TYPE`=Debug . → -O3, no debug info
+  - *Status:* The build type, the C++ flags and the two switches that do something are the
+    user's. Without them the compiler gets the same options as before.
 
-- **R331** `CMake/Findlibusb-1.0.cmake:48` (open)
+- **R331** `CMake/Findlibusb-1.0.cmake:48` (**fixed**)
   With `LIBUSB_1_LIBRARIES` and `LIBUSB_1_INCLUDE_DIRS` set, CMake stops with 'Please install
   libusb!': the module sets `LIBUSB_FOUND`, `CMakeLists.txt` tests `LIBUSB_1_FOUND`.
   - *Fix:* set the latter.
   - *Example:* cmake with both
+  - *Status:* CMake accepts a libusb whose library and header folder are given by hand.
 
-- **R615** `CMakeLists.txt:703` (open)
+- **R615** `CMakeLists.txt:703` (**fixed**)
   'make `package_source`' gives an empty archive after an in-source build or below a folder
   named git: the ignore patterns match every file.
   - *Fix:* escape and anchor them.
   - *Example:* cmake . first → empty .tar.gz
+  - *Status:* The archive has all sources and nothing that was generated, whatever the folders
+    are called.
 
 ## Older bugs: Protocol decoders (274)
 
@@ -2277,28 +3051,34 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
 
 ### 1-i2c
 
-- **R29** `1-i2c/pd.py:210` (open)
+- **R29** `1-i2c/pd.py:210` (**fixed**)
   By default, decoders on 1:i2c get shifted addresses and ignore their device: the display
   option 'unshifted' affects them too.
   - *Fix:* always pass d >> 1 to `putp()`.
   - *Example:* DS1307 at `0x68` → 'Ignoring non-DS1307 data (slave `0xD0`)'; HDCP, LM75, EDID,
     i2cfilter too
+  - *Status:* Decoders on top of 1:I2C now always get the 7-bit address. The option 'Displayed
+    slave address format' only changes what 1:I2C itself shows. DS1307, LM75, HDCP, EDID,
+    TCA6408A, PCA9571 and the I2C filter now find their device with the default options.
 
-- **R565** `1-i2c/pd.py:214` (open)
+- **R565** `1-i2c/pd.py:214` (**fixed**)
   The decode list shows each 1:I2C byte's bits backwards: self.bits has the last bit first.
   - *Fix:* iterate over `reversed(self.bits)`.
   - *Example:* `0xD0`, column 'Bits' ticked → 0 0 0 0 1 0 1 1
+  - *Status:* The bits of a byte now come in the order of time, so the list shows them in the
+    right order.
 
 ### 1-spi
 
-- **R502** `1-spi/pd.py:109` (open)
+- **R502** `1-spi/pd.py:109` (**fixed**)
   1:SPI, the only one that takes decoders on top, lacks the 4-bit words of 0:SPI.
   - *Fix:* start the range at 4.
   - *Example:* 4-bit device
+  - *Status:* 1:SPI now offers 4-bit words, as 0:SPI does.
 
 ### 1-uart
 
-- **R225** `1-uart/pd.py:99` (open)
+- **R225** `1-uart/pd.py:99` (**fixed**)
   Options never read: 'Check parity?' in both UARTs (`0-uart/pd.py:71`), 'Channels per frame'
   (`tdm_audio/pd.py:47`), resolution (`lm75/pd.py:54`), channels (`amulet_ascii/pd.py:57`, 59),
   'Signalling' (`usb_packet/pd.py:186`).
@@ -2314,56 +3094,73 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
       self.channels is always `MAX_CHANNELS` and `start()` does not read the option.
     - `usb_packet/pd.py:186` The 'Signalling' option of the USB packet decoder has no effect.
       Nothing reads it; the speed comes from the USB signalling decoder below.
+  - *Status:* With 'Check parity?' = no, 0:UART and 1:UART no longer report parity errors, and
+    decoders on top get the frame as a valid one. The options of the other decoders are used
+    now, or are gone.
 
-- **R396** `1-uart/pd.py:333` (open)
+- **R396** `1-uart/pd.py:333` (**partly fixed**)
   With 0 or 0.5 stop bits, back-to-back UART bytes are misread.
   - *Fix:* for 0.5 sample at a quarter bit, not in the middle of a full stop bit
     (`0-uart/pd.py:251` too), and drop 0.
   - *Example:* 55 A3 0F at 0.5 → 55 D4, frame errors
+  - *Status:* With 0.5 stop bits both UART decoders now look at the middle of the half bit, so
+    bytes without a pause between them are right. With 0 stop bits such bytes are still
+    misread: after a byte that ends in 0, the next start bit has no edge. The value 0 stays in
+    the list because saved files can contain it.
 
-- **R523** `1-uart/pd.py:315` (open)
+- **R523** `1-uart/pd.py:315` (**fixed**)
   A UART break beginning in a byte is drawn and passed on from that byte's start.
   - *Fix:* use self.`break_start` (313 too).
   - *Example:* Low from sample 140 → drawn from 100
+  - *Status:* A break is now drawn, and passed on, from the falling edge.
 
 ### a7105
 
-- **R425** `a7105/pd.py:196` (open)
+- **R425** `a7105/pd.py:196` (**fixed**)
   A7105 packets are cut at 32 bytes, another chip's limit, and flagged as excess (198 too).
   - *Fix:* allow at least 64.
   - *Example:* FlySky AFHDS 2A, 38 bytes
+  - *Status:* The limit is 64 bytes now, the size of the A7105's FIFO by its data sheet.
 
 ### ad5626
 
-- **R483** `ad5626/pd.py:54` (open)
+- **R483** `ad5626/pd.py:54` (**fixed**)
   With the default SPI word size of 8 the AD5626 voltage is silently 16 times too low.
   - *Fix:* count the bits, warn below 12.
   - *Example:* 2.048 V → '0.128V'
+  - *Status:* If fewer than 12 bits arrive, the decoder says so and asks for the word size 12,
+    instead of showing a wrong voltage.
 
 ### ad79x0
 
-- **R426** `ad79x0/pd.py:101` (open)
+- **R426** `ad79x0/pd.py:101` (**fixed**)
   A full-scale AD7920 reading shows as 'Power Up Mode'.
   - *Fix:* require a power-down in `previous_state`, never read now, and reset it after each
     conversion.
   - *Example:* `0xFFF`
+  - *Status:* Only the first conversion after a power-down can be 'Power Up Mode'. A full-scale
+    reading is shown with its voltage.
 
-- **R453** `ad79x0/pd.py:99` (open)
+- **R453** `ad79x0/pd.py:99` (**fixed**)
   Complete AD79x0 conversions read 'Incomplete' or get no label: clocks are guessed from the
   time to CS# high.
   - *Fix:* count bits too.
   - *Example:* CS# rises right after the last edge
+  - *Status:* The bits that arrived are counted. The time is used only for conversions that
+    were cut off.
 
 ### ade77xx
 
-- **R171** `ade77xx/pd.py:134` (open)
+- **R171** `ade77xx/pd.py:134` (**fixed**)
   The ADE77xx decoder shows the master's bytes, 00, for every register read.
   - *Fix:* vali in this line.
   - *Example:* AWATTHR = `0x1234` → '00'
+  - *Status:* A register read shows the chip's answer from MISO instead of the bytes that the
+    master sent.
 
 ### adf435x
 
-- **R160** `adf435x/pd.py:220` (open)
+- **R160** `adf435x/pd.py:220` (**fixed**)
   The ADF435x decoder shows nothing unless SPI's 'Frame Decoder' is on: only then are TRANSFER
   packets sent (`1-spi/pd.py:294`, 307).
   - *Fix:* always send them to stacked decoders.
@@ -2373,42 +3170,51 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
       option 'Frame Decoder' and sets it to yes. DSView made the TRANSFER packet for stacked
       decoders depend on that display option, whose default is no, and `adf435x/pd.py:220` only
       works on TRANSFER. It also keeps every bit in memory until the end.
+  - *Status:* The SPI decoder now always passes on the packet that the ADF435x decoder needs.
 
-- **R397** `adf435x/pd.py:98` (open)
+- **R397** `adf435x/pd.py:98` (**fixed**)
   The ADF4350's auxiliary output shows as disabled when on.
   - *Fix:* swap bits 8 and 9 (100 too).
   - *Example:* Register 4, bit 8 set
+  - *Status:* Bit 8 is the enable and bit 9 the select of the auxiliary output, as in Linux's
+    `adf4350.h`.
 
 ### adns5020
 
-- **R484** `adns5020/pd.py:106` (open)
+- **R484** `adns5020/pd.py:106` (**fixed**)
   ADNS-5020 motion bursts read as invented register accesses.
   - *Fix:* collect the bytes after `0x63` until CS# rises.
   - *Example:* 63 05 FE 20 ... → 'Read `Revision_ID`'
+  - *Status:* After the command `0x63` each byte is shown with the register that it belongs to,
+    from `Delta_X` to `Pixel_Sum`.
 
 ### adxl345
 
-- **R374** `adxl345/pd.py:163` (open)
+- **R374** `adxl345/pd.py:163` (**fixed**)
   Zoomed out, ADXL345 accelerations are wrong: the short text has only the shifted high byte.
   - *Fix:* print self.data, signed.
   - *Example:* X = 10 → '0'
+  - *Status:* The short text of an axis is the whole 16 bit value as a signed number.
 
 ### am230x
 
-- **R375** `am230x/pd.py:192` (open)
+- **R375** `am230x/pd.py:192` (**fixed**)
   After an unanswered AM230x request the next answer is lost too, its falling edge used up
   (208, 223 too).
   - *Fix:* take it as the start of a new request.
   - *Example:* One failed poll, then a good one
+  - *Status:* The falling edge that ends an unanswered or incomplete request is taken as the
+    start of the next one.
 
-- **R454** `am230x/pd.py:112` (open)
+- **R454** `am230x/pd.py:112` (**fixed**)
   DHT11 temperatures lose tenths and sign.
   - *Fix:* use the second byte, its top bit as the sign.
   - *Example:* -10.1 C → 10.0 C
+  - *Status:* With the device type dht11 the second byte gives the tenths and the sign.
 
 ### amulet_ascii
 
-- **R260** `amulet_ascii/pd.py:297` (open)
+- **R260** `amulet_ascii/pd.py:297` (**fixed**)
   Most Amulet commands never decode: handlers use missing names, methods and attributes, and
   miscount digits, in reads (125, 202-243), page (176-194), arrays (297-338, 554-652), drawing
   (356-399, 509-527), replies (415-462).
@@ -2436,95 +3242,129 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
       RPC buffer' are never decoded by the Amulet decoder. They call methods that don't exist:
       `emit_add_bytes` here and on line 430, and `handle_addr` on line 452. The word reply also
       counts its digits from the wrong state (432).
+  - *Status:*
+    - `amulet_ascii/pd.py:176` fixed: Page changes are decoded with their checksum and no
+      longer end the decoding. The page is shown as a 16 bit number, because the maker's guide
+      says that this message is not sent as hex digits.
+    - `amulet_ascii/pd.py:202` fixed: The commands that read a variable or call an RPC are
+      decoded with their address.
+    - `amulet_ascii/pd.py:297` fixed: The array commands and their replies are decoded. By the
+      maker's guide the replies to 'set array' hold an address and the number of values, and
+      they are shown like that.
+    - `amulet_ascii/pd.py:379` fixed: Drawing commands and their replies show their four
+      coordinates. Color and line weight, which the decoder doesn't know, are skipped.
+    - `amulet_ascii/pd.py:415` fixed: The replies to 'get byte variable', 'get word variable'
+      and 'get RPC buffer' show their address or flag and their values.
 
-- **R427** `amulet_ascii/pd.py:486` (open)
+- **R427** `amulet_ascii/pd.py:486` (**fixed**)
   Amulet 'set word variable' replies misread the digits A to F: `0x30` is subtracted (488, 491,
   493).
   - *Fix:* int(`chr(pdata)`, 16).
   - *Example:* 3F4A → `0x4651`
+  - *Status:* The digits A to F are converted correctly.
 
-- **R455** `amulet_ascii/pd.py:221` (open)
+- **R455** `amulet_ascii/pd.py:221` (**fixed**)
   The Amulet command 'get RPC buffer' never ends.
   - *Fix:* add 1 to cmdstate.
   - *Example:* D4 '0' '5', then D5 → 'aborted'
+  - *Status:* The flag is shown, and the command ends after it.
 
-- **R485** `amulet_ascii/pd.py:109` (open)
+- **R485** `amulet_ascii/pd.py:109` (**fixed**)
   A bad address digit in an Amulet string command stops the decoder, as `int()` raises for each
   byte.
   - *Fix:* catch it, warn, reset the state.
   - *Example:* D7 'x' '2'
+  - *Status:* A byte that is no hex digit is shown as 'Invalid hex digit: 0x..', and the next
+    command is decoded. What is left of the damaged command shows as unknown commands.
 
 ### arm_etmv3
 
-- **R341** `arm_etmv3/pd.py:65` (open)
+- **R341** `arm_etmv3/pd.py:65` (**fixed**)
   ETM exceptions from 16 on are misnamed.
   - *Fix:* take the number's upper bits as (excv >> 3) & `0x1F0`.
   - *Example:* HardFault → 'IRQ3'
+  - *Status:* Exception numbers from 16 on are read correctly, and those below 16 also if the
+    packet has a resume count.
 
-- **R456** `arm_etmv3/pd.py:113` (open)
+- **R456** `arm_etmv3/pd.py:113` (**fixed**)
   Full ETM branch addresses to ARM code keep the marker bit as an extra leading 1 (118 for
   Jazelle).
   - *Fix:* mask with `0x7FFFFFFE`, there `0x1FFFFFFFE`.
   - *Example:* `0x08000100` → `0x108000100`
+  - *Status:* The marker bit is masked off, for ARM and for Jazelle code.
 
-- **R566** `arm_etmv3/pd.py:28` (open)
+- **R566** `arm_etmv3/pd.py:28` (**fixed**)
   Three missing ETM exception names would mislabel IRQ8 and above, HardFault and BusFault.
   - *Fix:* insert them, together with line 65.
   - *Example:* `exc_names[24]` is 'IRQ11'
+  - *Status:* The three missing names are in the table, which now has 512 entries.
 
 ### arm_itm
 
-- **R138** `arm_itm/pd.py:327` (open)
+- **R138** `arm_itm/pd.py:327` (**fixed**)
   With printf text only, the ITM decoder shows nothing: after a pause it compares the last
   byte's end with itself.
   - *Fix:* use the new byte's start, and add an `end()`.
   - *Example:* Five printf lines with pauses
+  - *Status:* Text printed with printf is shown now. A text ends at the next pause, and the
+    last one at the end of the capture.
 
-- **R301** `arm_itm/pd.py:230` (open)
+- **R301** `arm_itm/pd.py:230` (**fixed**)
   The one-byte sleep packet, read as four bytes, stops ITM decoding.
   - *Fix:* show it as 'sleeping', and check lengths.
   - *Example:* PC sampling, 15 00 → IndexError until the next sync
+  - *Status:* The sleep packet is shown as 'PC: sleeping', and decoding goes on. Packets of a
+    wrong length are shown as unhandled.
 
-- **R342** `arm_itm/pd.py:111` (open)
+- **R342** `arm_itm/pd.py:111` (**fixed**)
   With an .elf file set but objdump missing, nothing is decoded, not even UART bytes
   (`arm_etmv3/pd.py:210` too).
   - *Fix:* catch OSError, and skip the lookup.
   - *Example:* No arm-none-eabi-objdump in the path
+  - *Status:* If objdump is missing, both ARM decoders work without source lines and function
+    names instead of not starting.
 
 ### arm_tpiu
 
-- **R567** `arm_tpiu/pd.py:116` (open)
+- **R567** `arm_tpiu/pd.py:116` (**fixed**)
   TPIU's 'Initial sync offset' skips one byte too few.
   - *Fix:* &lt;=.
   - *Example:* Two stray bytes need the value 3
+  - *Status:* The option skips as many bytes as entered.
 
 ### atsha204a
 
-- **R249** `atsha204a/pd.py:313` (open)
+- **R249** `atsha204a/pd.py:313` (**fixed**)
   Polled ATSHA204A responses are lost.
   - *Fix:* clear waddr only after received bytes, not at each NACK; decode 4-byte status
     answers alone.
   - *Example:* Random, two polls, response → only 'Count'
+  - *Status:* The command is remembered while the host polls the busy chip, so the response is
+    decoded. The four bytes that the chip sends after a wake-up are shown as a status.
 
-- **R428** `atsha204a/pd.py:205` (open)
+- **R428** `atsha204a/pd.py:205` (**fixed**)
   Locking the ATSHA204A's configuration zone without CRC check shows as DATA/OTP.
   - *Fix:* take the zone from s\[2\] & 3, not bit 7.
   - *Example:* param1 `0x80`
+  - *Status:* The zone is taken from the two lowest bits of the parameter.
 
-- **R486** `atsha204a/pd.py:159` (open)
+- **R486** `atsha204a/pd.py:159` (**fixed**)
   After a Reset (word address 0) the ATSHA204A decoder takes any answer for a status and may
   stop.
   - *Fix:* go by the count byte.
   - *Example:* Random, `0x00`, response 23 20 21 22 → 'Data: 20'
+  - *Status:* After a Reset the count byte decides, as it does after a command.
 
-- **R524** `atsha204a/pd.py:272` (open)
+- **R524** `atsha204a/pd.py:272` (**fixed**)
   An ATSHA204A Write with MAC lists all bytes as 'Value' and as 'MAC' (257, 258 too).
   - *Fix:* s\[:-32\] and s\[-32:\].
   - *Example:* Encrypted 32-byte write
+  - *Status:* 'Value' and 'MAC' list their own bytes and cover exactly these, for Write and for
+    PrivWrite.
 
 ### avr_isp
 
-- **R185** `avr_isp/pd.py:126` (open)
+- **R185** `avr_isp/pd.py:126` (**fixed**)
   Table lookups without a default stop or derail seven decoders at the first unknown code: AVR
   ISP (92 too), `atsha204a/pd.py:182`, 188, 202-213, 283, `ltc26x7/pd.py:126`,
   `st7735/pd.py:111`, `usb_power_delivery/pd.py:449-456`, `mxc6225xu/pd.py:190`, 209 and
@@ -2558,71 +3398,109 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     - `usb_power_delivery/pd.py:449` A single odd or corrupted packet ends the USB PD decode
       with a KeyError. The tables for EPR mode (also line 452) and extended control messages
       (line 456) are read without a default, and before the CRC is checked.
+  - *Status:*
+    - `atsha204a/pd.py:182` fixed: Unknown word addresses, opcodes, zones and status codes are
+      shown as 'Unknown (0x..)', and decoding goes on. Transfers that are too short for a
+      command or a response no longer raise an error either. A count byte that the host reads
+      alone is kept on purpose now, not by way of an error.
+    - `avr_isp/pd.py:126` fixed: An unknown chip is shown as 'Device: Unknown (`0x950f`)', an
+      unknown vendor code as 'Unknown', and the next commands are decoded. The four bytes of a
+      command are now cleared before it is handled.
+    - `ltc26x7/pd.py:126` fixed: LTC26x7: unknown codes are shown as 'Unknown command (`0x2`)'
+      and 'Unknown address (`0x2`)', and the bytes behind them stay data. For an unknown DAC no
+      voltage is shown.
+    - `mxc6225xu/pd.py:209` fixed: MXC6225XU: registers without a decoding are shown with
+      number and value, and decoding goes on.
+    - `sdcard_spi/pd.py:498` fixed: Application commands without special treatment are shown
+      with their bytes, and decoding goes on. A repeated CMD55 stays CMD55, and CMD41 without
+      CMD55 is shown too.
+    - `st7735/pd.py:111` fixed: The ST7735 decoder shows a command that is not in its table as
+      'Unknown command' with its data, and goes on.
+    - `usb_power_delivery/pd.py:449` fixed: Reserved values in EPR mode and extended control
+      messages are shown as 'Unknown (0x..)'. A message that is cut off gets the warning
+      'Truncated'. The decoder goes on in both cases.
 
-- **R235** `avr_isp/pd.py:215` (open)
+- **R235** `avr_isp/pd.py:215` (**fixed**)
   AVR fuse and lock bit writes show as 'Chip erase': only bit 7 is tested.
   - *Fix:* (cmd\[1\] & `0xe0`) == `0x80`, and add the write commands.
   - *Example:* AC A0 00 E2
+  - *Status:* Only AC 80 is shown as 'Chip erase'. Writes of the low, high and extended fuse
+    bits and of the lock bits have their own texts. The codes agree with avrdude's list of
+    parts.
 
-- **R323** `avr_isp/pd.py:233` (open)
+- **R323** `avr_isp/pd.py:233` (**fixed**)
   AVR flash accesses above 8 KB are 'Unknown command'.
   - *Fix:* allow upper address bits other than 0 (237 too).
   - *Example:* ATmega168, 20 11 23 00
+  - *Status:* Flash reads, page loads and page writes above 8 KB are decoded with their full
+    address.
 
-- **R376** `avr_isp/pd.py:200` (open)
+- **R376** `avr_isp/pd.py:200` (**fixed**)
   AVR addresses are cut to 5 bits for the word in a page, 9 for the EEPROM (176).
   - *Fix:* use all bits.
   - *Example:* 40 00 25 77 → `0x005`, not `0x025`
+  - *Status:* Addresses use all bits of the command.
 
-- **R429** `avr_isp/pd.py:209` (open)
+- **R429** `avr_isp/pd.py:209` (**fixed**)
   'Write program memory page' shows nonsense: the low byte is shifted up.
   - *Fix:* show (cmd\[1\] &lt;&lt; 8) + cmd\[2\], the word address.
   - *Example:* 4C 00 60 00 → `0xc00`
+  - *Status:* The text shows the word address of the page.
 
 ### avr_pdi
 
-- **R202** `avr_pdi/pd.py:382` (open)
+- **R202** `avr_pdi/pd.py:382` (**fixed**)
   The AVR PDI decoder takes KEY's eight bytes, sent in every session, for instructions.
   - *Fix:* `insn_write_counts` = 1 here.
   - *Example:* E0 and the NVM key → five invented instructions
+  - *Status:* The eight key bytes belong to the KEY instruction again.
 
-- **R283** `avr_pdi/pd.py:282` (open)
+- **R283** `avr_pdi/pd.py:282` (**fixed**)
   After a PDI REPEAT the last item decodes as an instruction: N items are read, not N+1 (317
   too).
   - *Fix:* `insn_rep_count` + 1.
   - *Example:* REPEAT 3, LD, four bytes → 'STS'
+  - *Status:* After REPEAT N, N + 1 items belong to the instruction.
 
 ### c2
 
-- **R324** `c2/pd.py:153` (open)
+- **R324** `c2/pd.py:153` (**fixed**)
   Since 462b4fa1 wait states garble C2 frames.
   - *Fix:* stay in WAIT until c2d is 1, not one clock (212 for writes).
   - *Example:* Read `0x34`, two wait states → `0xD2`, then garbage
+  - *Status:* The decoder waits until the chip is ready, however long that takes.
 
 ### can
 
-- **R179** `can/pd.py:158` (open)
+- **R179** `can/pd.py:158` (**fixed**)
   The CAN decoders go on decoding an error frame and misread the next ones (`can-fd/pd.py:205`
   too).
   - *Fix:* give up at six equal bits, and wait for almost 11 recessive ones.
   - *Example:* One broken frame at 1 Mbit/s → IDs never sent
+  - *Status:* After six equal bits both CAN decoders report one stuff error, give the frame up,
+    and go on after 10.5 recessive bits. The repeated frame and all later ones are decoded.
 
-- **R430** `can/pd.py:260` (open)
+- **R430** `can/pd.py:260` (**fixed**)
   CAN remote frames falsely warn that their DLC must be 0 (`can-fd/pd.py:392` too).
   - *Fix:* drop the warning, as for extended frames.
   - *Example:* Standard frame, DLC 8
+  - *Status:* The false warning about the DLC of remote frames is gone in both CAN decoders.
 
 ### can-fd
 
-- **R343** `can-fd/pd.py:538` (open)
+- **R343** `can-fd/pd.py:538` (**partly fixed**)
   CAN FD frames with ESI = 1 and bit rate switching are misread: the first fast bit is sampled
   0.7 bit late.
   - *Fix:* correct `dom_edge_snum` by the real sample point, best with an option per phase.
   - *Example:* 8 bytes → 'Data length code: 0'
+  - *Status:* CAN FD frames with ESI = 1 are now right if the fast bit rate is at most four
+    times the nominal one. Above that, the decoder learns the timing of the bus from the first
+    good frame with ESI = 0. Frames with ESI = 1 before that one are read as badly as before:
+    for those it would need the real sample point of the bus, as a new option.
 
 ### cc1101
 
-- **R362** `cc1101/pd.py:269` (open)
+- **R362** `cc1101/pd.py:269` (**fixed**)
   A transfer cut short also spoils the next, as an exception skips the reset: CC1101, ST25R39xx
   (`st25r39xx_spi/pd.py:315`), nRF905 (`nrf905/pd.py:294`), USB packet
   (`usb_packet/pd.py:346`), USB request (`usb_request/pd.py:230`), OOK VIS
@@ -2651,24 +3529,41 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
       request decoder takes the next transfer's data for a control request. `struct.unpack()`
       raises an error because there are no 8 bytes, so the state is not reset and the next
       token is dropped.
+  - *Status:*
+    - `cc1101/pd.py:269` fixed: A transfer that ends too early gets the warning 'missing data
+      bytes', and the next one is decoded normally.
+    - `nrf905/pd.py:294` fixed: nRF905: a transfer that ends after the command byte shows the
+      command and the status, and the next one is decoded normally.
+    - `ook_vis/pd.py:117` fixed: A packet that ends before the end of its preamble plus the
+      offset is passed over and doesn't spoil those after it.
+    - `usb_packet/pd.py:346` fixed: A USB data packet with less than 32 bits is reported as
+      'Invalid packet (shorter than 32 bits)', and the next packet is read normally.
+    - `usb_request/pd.py:230` fixed: A SETUP with less than 8 bytes is reported as an error and
+      dropped, so it no longer takes the next transfer's data.
 
-- **R377** `cc1101/pd.py:291` (open)
+- **R377** `cc1101/pd.py:291` (**fixed**)
   Only the first CC1101 command under one CS# is decoded, and status reads swallow the rest
   (162).
   - *Fix:* take a new header after each command.
   - *Example:* SIDLE, SFRX, SRX → two warnings
+  - *Status:* After a strobe, a single access or a status read, the next byte under the same
+    CS# is taken as a new command. Only a burst goes on until CS# rises.
 
-- **R488** `cc1101/pd.py:209` (open)
+- **R488** `cc1101/pd.py:209` (**fixed**)
   CC1101 single reads name the wrong FIFO in the status.
   - *Fix:* go by header bit 7, not the command name 'Read'.
   - *Example:* 8D, status 1F → 'bytes free in TX FIFO'
+  - *Status:* The read bit of the header decides which FIFO the status is about, as the data
+    sheet (SWRS061) says.
 
-- **R568** `cc1101/pd.py:164` (open)
+- **R568** `cc1101/pd.py:164` (**fixed**)
   An invalid CC1101 header raises a NameError, not the intended warning.
   - *Fix:* return None there.
   - *Example:* 75 01
+  - *Status:* An invalid header gets the warning 'unknown command', and its status byte is
+    shown.
 
-- **R593** `cc1101/lists.py:114` (open)
+- **R593** `cc1101/lists.py:114` (**fixed**)
   Wrong names in tables: CC1101 state 7 (an underflow), DALI C1h and A6h (`dali/lists.py:82`,
   84), MIDI drum kit 25 (`midi/lists.py:633`), ST25R3916 register 19h
   (`st25r39xx_spi/lists.py:133`), SD ACMD6 and ACMD13 (`sdcard_sd/pd.py:297`, 303), USB PD BIST
@@ -2691,58 +3586,83 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     - `usb_power_delivery/pd.py:212` The 'BIST Test Data' message is shown as 'mode INVALID'.
       It has mode 8, one of the two BIST modes that USB PD 3.x still uses, and the table ends
       at 7.
+  - *Status:*
+    - `cc1101/lists.py:114` fixed: State 7 is called `TXFIFO_UNDERFLOW`, as in the data sheet
+      (SWRS061).
+    - `dali/lists.py:84` fixed: C1h is 'Query Groups 8-15' and A6h is 'Query Manufacturer
+      Specific Mode'.
+    - `midi/lists.py:633` fixed: MIDI drum kit 25 is 'GS Electronic Kit'.
+    - `sdcard_sd/pd.py:297` fixed: ACMD6 is explained as 'Set the data bus width' and ACMD13 as
+      'Send SD status'.
+    - `st25r39xx_spi/lists.py:133` fixed: ST25R3916 register 19h is called MSKTARGIRQ.
+    - `usb_power_delivery/pd.py:212` fixed: The USB PD BIST modes 8, 9 and 10 are named 'Test
+      Data', 'Shared Test Mode Entry' and 'Shared Test Mode Exit'.
 
 ### cec
 
-- **R226** `cec/pd.py:196` (open)
+- **R226** `cec/pd.py:196` (**fixed**)
   Two start pulses without bits between them end the CEC decode with a TypeError.
   - *Fix:* call `handle_frame()` only with bytes.
   - *Example:* Resend after a 3.5 ms error notification
+  - *Status:* A start pulse that follows another one without bits in between no longer ends the
+    decoding.
 
-- **R431** `cec/pd.py:138` (open)
+- **R431** `cec/pd.py:138` (**fixed**)
   CEC audio return channel messages show as 'Invalid'.
   - *Fix:* add the missing C0h to C5h, A3h, A4h and F8h.
   - *Example:* 50:C0, Initiate ARC
+  - *Status:* The messages C0h to C5h, A3h to A8h and F8h have their names, which agree with
+    Linux's `cec.h`. Other unknown opcodes are shown with their number.
 
 ### cfp
 
-- **R489** `cfp/pd.py:86` (open)
+- **R489** `cfp/pd.py:86` (**fixed**)
   On a shared MDIO bus reads from ordinary PHYs are labelled as CFP registers.
   - *Fix:* skip packets whose clause45 is False.
   - *Example:* Clause 22 read after a CFP address
+  - *Status:* Frames of ordinary PHYs (clause 22) are skipped.
 
 ### cjtag
 
-- **R378** `cjtag/pd.py:241` (open)
+- **R378** `cjtag/pd.py:241` (**fixed**)
   A paused cJTAG shift shows one bit too many.
   - *Fix:* on entering PAUSE drop the bit taken in EXIT1.
   - *Example:* A5h, pause after four bits → `0x145`
+  - *Status:* A paused scan has the right number of bits and the right value, and the row of
+    single bits shows each bit once.
 
-- **R490** `cjtag/pd.py:266` (open)
+- **R490** `cjtag/pd.py:266` (**fixed**)
   Scans without a captured cJTAG activation before them show invented `0x0` values (276 too).
   - *Fix:* show nothing while the bits are None.
   - *Example:* Link already in cJTAG mode
+  - *Status:* No bits and values are shown as long as they are not known. The states are still
+    shown.
 
-- **R602** `cjtag/pd.py:298` (not certain, open)
+- **R602** `cjtag/pd.py:298` (not certain, **fixed**)
   After a cJTAG selection escape with 7 edges the rest is decoded in the wrong mode.
   - *Fix:* accept 6 and 7 (`cjtag-oscan0/pd.py:348` too).
   - *Example:* Probe using 7 edges
+  - *Status:* Six and seven edges both count as a selection, in both cJTAG decoders. SEGGER's
+    description of the J-Link shows a selection with seven edges.
 
 ### common
 
-- **R526** `common/plugtrx/mod.py:141` (open)
+- **R526** `common/plugtrx/mod.py:141` (**fixed**)
   XFP transmitter types run together or are missing.
   - *Fix:* add the two missing commas in `XMIT_TECH` after 141 and 142.
   - *Example:* 1550 nm EML → no type
+  - *Status:* The three transmitter types are separate entries again.
 
 ### dcf77
 
-- **R358** `dcf77/pd.py:305` (open)
+- **R358** `dcf77/pd.py:305` (**fixed**)
   One DCF77 pulse of odd length spoils the rest of the minute: it is not counted.
   - *Fix:* derive the bit number from the time.
   - *Example:* Second 18 of 280 ms → 'Minutes: 49'
+  - *Status:* After a minute mark the time decides which second a pulse belongs to, so a pulse
+    of odd length does not move the bits after it. A field with a missing bit is not shown.
 
-- **R398** `dcf77/pd.py:268` (open)
+- **R398** `dcf77/pd.py:268` (**fixed**)
   Decoding only a region shows boxes or events before it: dcf77, `usb_signalling` (152, a false
   Reset), parallel (209), t55xx (264), em4305 (336), em4100 (224), counter (133).
   - *Fix:* measure the first interval from the first `wait()`, not sample 0.
@@ -2755,52 +3675,68 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
       sample 0 to the start of the region. The position of the last edge starts at 0, so the
       first sample looks like the end of a long SE0. `t55xx/pd.py:264` shows a 'Start gap' from
       0 in the same way.
+  - *Status:* The first interval is measured from the start of the region, also in the counter,
+    EM4100 and EM4305 decoders.
 
-- **R399** `dcf77/pd.py:277` (open)
+- **R399** `dcf77/pd.py:277` (**fixed**)
   One lost DCF77 pulse starts a false minute midway.
   - *Fix:* accept the mark only after 59 or 60 bits.
   - *Example:* Second 5 missing → 'Minutes: 24', parity OK
+  - *Status:* Once the position is known, a gap counts as the minute mark only in second 59, or
+    60 with a leap second. If a gap comes elsewhere while only one mark was seen, that mark may
+    have been the false one, so nothing more is shown until the next mark.
 
-- **R491** `dcf77/pd.py:278` (open)
+- **R491** `dcf77/pd.py:278` (**fixed**)
   After an interrupted minute the next DCF77 date parity can fail.
   - *Fix:* clear datebits with bitcount, not only at bit 58.
   - *Example:* Pulse missing at bit 45
+  - *Status:* The date bits are cleared at every new minute.
 
-- **R569** `dcf77/pd.py:215` (open)
+- **R569** `dcf77/pd.py:215` (**fixed**)
   DCF77 weekday 0 reads Sunday and month 0 has no name (231), without a warning.
   - *Fix:* test for 0 first.
   - *Example:* Weekday bits 000
+  - *Status:* Weekdays other than 1 to 7 and months other than 1 to 12 are shown as invalid, in
+    the row of the warnings.
 
 ### dmx512
 
-- **R236** `dmx512/pd.py:182` (open)
+- **R236** `dmx512/pd.py:182` (**fixed**)
   DMX packets without pauses are cut off if slightly fast.
   - *Fix:* align to the next start edge after the second stop bit.
   - *Example:* 0.5 % fast → 8 of 513 slots
+  - *Status:* Each DMX512 slot now starts at its real start edge, so a slightly fast sender no
+    longer loses the rest of the packet.
 
-- **R270** `dmx512/pd.py:107` (open)
+- **R270** `dmx512/pd.py:107` (**fixed**)
   A low level of one second or more stops the DMX512 decoder for good.
   - *Fix:* renew `run_start` at the next low level.
   - *Example:* Controller switched on during the capture
+  - *Status:* After a low level of a second or more DMX512 goes on with the next break. The
+    error is shown once.
 
-- **R302** `dmx512/pd.py:101` (open)
+- **R302** `dmx512/pd.py:101` (**fixed**)
   DMX with the minimum break of 88 us is not decoded at all: 88 itself is excluded.
   - *Fix:* accept from about 80 us.
   - *Example:* At 1 MS/s
+  - *Status:* DMX512 breaks count from 80 us on.
 
-- **R465** `dmx512/pd.py:144` (open)
+- **R465** `dmx512/pd.py:144` (**fixed**)
   A framing error silently drops the DMX512 slot and the rest of the packet.
   - *Fix:* show the stored bits with 'Invalid stop bit'.
   - *Example:* Channel 5 stop bits both low
+  - *Status:* A damaged DMX512 slot shows its bits and "Invalid stop bit" again. The rest of
+    that packet is still left out, as in v1.2.1.
 
-- **R492** `dmx512/pd.py:165` (open)
+- **R492** `dmx512/pd.py:165` (**fixed**)
   DMX512 bits can read True and False.
   - *Fix:* `int()`.
   - *Example:* Inverted signal, 'Invert Signal?' on
+  - *Status:* With an inverted DMX512 signal the bits are shown as 0 and 1.
 
 ### ds1307
 
-- **R237** `ds1307/pd.py:234` (open)
+- **R237** `ds1307/pd.py:234` (**fixed**)
   DS1307 and RTC-8564 (`rtc8564/pd.py:196`) reads are lost if a STOP follows the register
   pointer, as in Arduino libraries.
   - *Fix:* accept ADDRESS READ at the start too.
@@ -2809,8 +3745,10 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     - `rtc8564/pd.py:196` Reading the clock is not decoded if the master sends STOP between the
       register address and the read, instead of a repeated START. After the STOP this state
       accepts only another ADDRESS WRITE.
+  - *Status:* A DS1307 read without a register address goes on at the last register. If that
+    register is not known yet, the decoder says so in a warning.
 
-- **R303** `ds1307/pd.py:255` (open)
+- **R303** `ds1307/pd.py:255` (**fixed**)
   DS1307 and RTC-8564 (`rtc8564/pd.py:221`) show a nonsense date at every STOP.
   - *Fix:* only after all date registers.
   - *Example:* Control register write → 'Friday, -1.-1.'
@@ -2818,169 +3756,216 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     - `rtc8564/pd.py:221` A transfer that doesn't write the date is still followed by 'Write
       date/time', with -1.-1.-1 -1:-1:-1 or an old date. The text is output at every STOP, also
       if only the register address or a control register was written.
+  - *Status:* The DS1307 shows a date only if all seven clock registers were transferred.
 
-- **R432** `ds1307/pd.py:190` (open)
+- **R432** `ds1307/pd.py:190` (**fixed**)
   In 12-hour mode the DS1307's date line omits AM and PM.
   - *Fix:* use the PM bit.
   - *Example:* 7 PM reads 07:15:30
+  - *Status:* In 12-hour mode the DS1307's date line ends with AM or PM.
 
-- **R603** `ds1307/pd.py:182` (open)
+- **R603** `ds1307/pd.py:182` (**fixed**)
   The DS1307's short square wave rate text shows the enable bit.
   - *Fix:* b & `0x03`.
   - *Example:* 93h → 'RS: 1'
+  - *Status:* The short text for the DS1307's square wave rate shows the rate bits.
 
 ### ds2408
 
-- **R400** `ds2408/pd.py:91` (open)
+- **R400** `ds2408/pd.py:91` (**fixed**)
   DS2408 Channel Access Read lacks its first sample, Reset Activity Latches its first
   confirmation (122).
   - *Fix:* output from the second byte on.
   - *Example:* F5 11 22 33 → 22 33
+  - *Status:* All PIO samples of a DS2408 are shown, also the first. After 32 samples the CRC
+    is shown as such. The first confirmation of "Reset Activity Latches" counts.
 
-- **R457** `ds2408/pd.py:109` (open)
+- **R457** `ds2408/pd.py:109` (**fixed**)
   DS2408 writes that switch all outputs off count as failed due to the returned FFh.
   - *Fix:* read bytes in groups of four.
   - *Example:* 5A FF 00 AA FF
+  - *Status:* DS2408 writes are read in groups of data, inverted data, confirmation and pin
+    state. An FFh as pin state is no error any more.
 
 ### ds243x
 
-- **R401** `ds243x/pd.py:137` (open)
+- **R401** `ds243x/pd.py:137` (**fixed**)
   DS2433 scratchpads show 8 data bytes and a false CRC error: the DS2432 layout is used (161,
   203-215 too).
   - *Fix:* choose lengths by family.
   - *Example:* Family 23h, 32 bytes
+  - *Status:* The DS2433 is decoded with its 32-byte scratchpad and without a MAC. Writes and
+    reads that stop early show their bytes, without a CRC.
 
-- **R570** `ds243x/pd.py:114` (open)
+- **R570** `ds243x/pd.py:114` (**fixed**)
   Other 1-Wire chips on the bus are labelled as the last DS243x.
   - *Fix:* clear the family, skip other families' commands.
   - *Example:* DS2432, then DS18B20
+  - *Status:* Other chips on the 1-Wire bus are labelled with their own family code, and their
+    commands are left out. DS2431 (2Dh) and DS28EC20 (43h) have the same commands and were
+    decoded until now, so they are in the list of known chips.
 
 ### ds28ea00
 
-- **R344** `ds28ea00/pd.py:81` (open)
+- **R344** `ds28ea00/pd.py:81` (**fixed**)
   A single DS28EA00 after SKIP ROM shows no commands: state 'ROM' waits for a ROM packet.
   - *Fix:* take DATA as a command there.
   - *Example:* CCh, 44h
+  - *Status:* DS28EA00 commands are decoded after "Skip ROM" and "Resume" as well.
 
 ### edid
 
-- **R203** `edid/pd.py:665` (open)
+- **R203** `edid/pd.py:665` (**fixed**)
   A 31-byte data block hangs the EDID decoder and DSView: the length wraps to 0 (with 'shifted'
   in 1:i2c).
   - *Fix:* 1 + (cache\[offset\] & `0x1f`).
   - *Example:* Full Video Data Block, header 5Fh
+  - *Status:* A data block of 31 bytes is decoded like any other, and the decode ends.
 
-- **R379** `edid/pd.py:227` (open)
+- **R379** `edid/pd.py:227` (**fixed**)
   Reading all 256 EDID bytes at once raises an IndexError per extension byte.
   - *Fix:* set extension = 1 and cnt = 0, and empty its caches.
   - *Example:* A single read
+  - *Status:* After the base block of an EDID the decoder goes on with the extension in the
+    same read. After the extension, or if there is none, it waits for a new base block.
 
-- **R433** `edid/pd.py:257` (open)
+- **R433** `edid/pd.py:257` (**fixed**)
   Most detailed timings in an EDID extension show as 'Padding': the native count is used (262
   too).
   - *Fix:* go on until a block starts with 00 00.
   - *Example:* Three timings, native count 1
+  - *Status:* All timings of an EDID extension are shown, up to the first block of zeros. The
+    number in byte 3 is now called "Native DTDs".
 
-- **R458** `edid/pd.py:129` (open)
+- **R458** `edid/pd.py:129` (**fixed**)
   Only the first piece of a split EDID read is decoded (with 1:i2c's 'shifted' format).
   - *Fix:* do not reset 'edid' to 'header' at each read if the cache begins with the header.
   - *Example:* Four 32-byte reads
+  - *Status:* An EDID that is read in pieces is decoded completely. If bytes before a piece are
+    missing, that piece is left out rather than decoded with zeros.
 
-- **R493** `edid/pd.py:142` (open)
+- **R493** `edid/pd.py:142` (**fixed**)
   Repeated EDID extension reads show the values of the first.
   - *Fix:* assign the truncated lists to `ext_sn[ext]` and `ext_cache[ext]` (143 too).
   - *Example:* Extension read twice
+  - *Status:* Each read of an EDID extension shows its own values and boxes.
 
-- **R494** `edid/pd.py:237` (open)
+- **R494** `edid/pd.py:237` (**fixed**)
   Non-CEA EDID extensions are marked 'Bad Tag' but decoded as CEA.
   - *Fix:* stop after an unknown tag.
   - *Example:* DisplayID, tag 70h → invented modes
+  - *Status:* An EDID extension of an unknown type shows "Bad Tag" and its checksum, nothing
+    else.
 
-- **R495** `edid/pd.py:614` (open)
+- **R495** `edid/pd.py:614` (**fixed**)
   Only the first EDID audio format is shown.
   - *Fix:* loop in steps of 3.
   - *Example:* LPCM and AC-3 → LPCM
+  - *Status:* Each audio format of a display has its own box.
 
-- **R527** `edid/pd.py:376` (open)
+- **R527** `edid/pd.py:376` (**fixed**)
   EDID extension timings can raise an AttributeError.
   - *Fix:* set `have_preferred_timing` in `reset()`.
   - *Example:* Region without the base block
+  - *Status:* EDID extension timings are decoded without the base block, too.
 
-- **R528** `edid/pd.py:634` (open)
+- **R528** `edid/pd.py:634` (**fixed**)
   HDMI 2.x displays show a second, false physical address, and blocks under 5 bytes raise an
   IndexError.
   - *Fix:* decode it only for OUI 00-0C-03.
   - *Example:* OUI C4-5D-D8
+  - *Status:* A physical address is shown only for the HDMI block 00-0C-03. Other vendors' data
+    is shown as bytes. Short blocks no longer raise errors.
 
-- **R571** `edid/pd.py:325` (open)
+- **R571** `edid/pd.py:325` (**fixed**)
   Every digital display reads 'VESA DFP 1.' compatible.
   - *Fix:* evaluate the bits by EDID version.
   - *Example:* Video input byte 80h
+  - *Status:* A digital display shows "Digital" and, by EDID version, the colour depth and
+    interface or the DFP 1.x bit.
 
-- **R572** `edid/pd.py:328` (open)
+- **R572** `edid/pd.py:328` (**fixed**)
   Two of four EDID signal level standards are wrong.
   - *Fix:* mask with `0x60`, not 60.
   - *Example:* 4Eh → '00'
+  - *Status:* All four signal levels of analog displays are shown.
 
-- **R573** `edid/pd.py:590` (open)
+- **R573** `edid/pd.py:590` (**fixed**)
   EDID extension timings are called 'Preferred'.
   - *Fix:* also require extension == 0.
   - *Example:* Usual monitor with such a timing
+  - *Status:* Only the first timing of the base block is called preferred.
 
-- **R574** `edid/pd.py:643` (open)
+- **R574** `edid/pd.py:643` (**fixed**)
   EDID height and top speakers are never listed: only 8 of 11 bits are read.
   - *Fix:* range(0, `len(speakers)`).
   - *Example:* FF 07 00
+  - *Status:* All eleven speaker positions are listed.
 
-- **R604** `edid/pd.py:399` (open)
+- **R604** `edid/pd.py:399` (**fixed**)
   Green and white EDID coordinates lose their two lowest bits (399, 400, 409, 410).
   - *Fix:* shift x by 2, y by 0.
   - *Example:* Green 0.303 → 0.301
+  - *Status:* Green and white EDID coordinates have all their bits.
 
 ### eeprom24xx
 
-- **R284** `eeprom24xx/pd.py:282` (open)
+- **R284** `eeprom24xx/pd.py:282` (**fixed**)
   24xx EEPROM reads of two or more bytes from the current address show only the control word:
   'RESTART' is awaited but never sent.
   - *Fix:* read on to the NACK, and add class 14 to `put_operation()`.
   - *Example:* S A1 11 22 33 P
+  - *Status:* Reads of several bytes from the current address of a 24xx EEPROM are shown as
+    "Sequential current address read", with all bytes. A write of the address alone is labelled
+    too, so the bytes that follow get their right addresses.
 
-- **R325** `eeprom24xx/pd.py:350` (open)
+- **R325** `eeprom24xx/pd.py:350` (**fixed**)
   With two address bytes, operations are misnamed, and setting only the address raises an
   IndexError (185, 188, 346 too).
   - *Fix:* compare with `addr_bytes`.
   - *Example:* 24LC64: byte write → 'Page write'
+  - *Status:* The names of the operations now depend on how many address bytes the chip has.
+    Setting only the address no longer raises an error.
 
-- **R575** `eeprom24xx/lists.py:145` (open)
+- **R575** `eeprom24xx/lists.py:145` (**fixed**)
   CAT24M01 control bits are mislabelled and the upper 64 KB look like the lower: bit 1 is A16.
   - *Fix:* a pin offset, A16 in the address.
   - *Example:* A2h, 0110h → 'addr=0110'
+  - *Status:* For the CAT24M01 bit 1 of the control byte is shown as address bit 16, and pins
+    A1 and A2 are in their places.
 
 ### eeprom93xx
 
-- **R434** `eeprom93xx/pd.py:71` (open)
+- **R434** `eeprom93xx/pd.py:71` (**fixed**)
   93xx EEPROM data above FFh is not shown: `bytes([a])` raises a ValueError.
   - *Fix:* `a.to_bytes()`.
   - *Example:* 93C66, x8, read at 112h
+  - *Status:* 93xx addresses above FFh no longer stop the data. The binary output has two bytes
+    for addresses of more than 8 bits.
 
-- **R605** `eeprom93xx/pd.py:128` (open)
+- **R605** `eeprom93xx/pd.py:128` (**fixed**)
   A 93xx write cut off after the address raises an IndexError, not a warning (159 too).
   - *Fix:* without data use the last bit's end.
   - *Example:* WRITE without data
+  - *Status:* A 93xx write that breaks off after the address gives the warning. Its box now
+    ends with the last bit.
 
 ### em4305
 
-- **R380** `em4305/pd.py:98` (open)
+- **R380** `em4305/pd.py:98` (**fixed**)
   The EM4305 configuration word shows a wrong data rate and last word (112).
   - *Fix:* reverse their bits.
   - *Example:* RF/32 → 'Unused'
+  - *Status:* The data rate and the last default read word of the EM4305 are read with the
+    lowest bit first.
 
-- **R402** `em4305/pd.py:188` (open)
+- **R402** `em4305/pd.py:188` (**fixed**)
   EM4305 passwords and data (227) show each byte's bits reversed.
   - *Fix:* put the first bit at bit 0.
   - *Example:* 51243648h → 8A246C12
+  - *Status:* EM4305 passwords and data bytes are shown with their bits in the right order.
 
-- **R435** `em4305/pd.py:157` (open)
+- **R435** `em4305/pd.py:157` (**fixed**)
   The fifth digit of an EM4100 ID written to an EM4305 or T55xx (`t55xx/pd.py:161`) is 'Partial
   nibble' if 0 or 1.
   - *Fix:* use None for 'not seen'.
@@ -2989,82 +3974,102 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     - `t55xx/pd.py:161` One digit of an EM4100 ID is missing, shown as 'Partial nibble',
       whenever it is 0 or 1. The three bits from block 1 are then 0, which this line takes for
       'no block 1 seen'.
+  - *Status:* The fifth digit of an EM4100 ID is shown, also if it is 0 or 1, in the T55xx and
+    in the EM4305 decoder.
 
 ### enc28j60
 
-- **R529** `enc28j60/pd.py:123` (open)
+- **R529** `enc28j60/pd.py:123` (**fixed**)
   ENC28J60 registers 1Bh to 1Fh, equal in all banks, read 'Bank ?' until the bank is known.
   - *Fix:* always name them.
   - *Example:* First write to ECON1
+  - *Status:* The five ENC28J60 registers that are the same in all banks are always named.
 
-- **R576** `enc28j60/pd.py:143` (open)
+- **R576** `enc28j60/pd.py:143` (**fixed**)
   Invalid ENC28J60 registers give no warning.
   - *Fix:* compare with the table's long dash, not a hyphen.
   - *Example:* Read of 05h in bank 2
+  - *Status:* Access to an ENC28J60 register that doesn't exist gives the warning.
 
-- **R577** `enc28j60/pd.py:157` (open)
+- **R577** `enc28j60/pd.py:157` (**fixed**)
   Narrow ENC28J60 boxes show '{S}', not the data byte.
   - *Fix:* '{$}'.
   - *Example:* Any access, zoomed out
+  - *Status:* Narrow boxes of the ENC28J60 show the data byte.
 
 ### eth_an
 
-- **R250** `eth_an/pd.py:94` (open)
+- **R250** `eth_an/pd.py:94` (**fixed**)
   Standard 100 ns Ethernet link pulses are ignored: only 1 to 10 us pass (99 and 107 are too
   narrow as well).
   - *Fix:* accept from about 50 ns.
   - *Example:* Clean 10 MS/s capture
+  - *Status:* Link pulses from 50 ns on are accepted, at the distances that the standard
+    allows. Pulses that follow another one within 50 us are ignored, so ringing and link
+    traffic do no harm.
 
-- **R530** `eth_an/pd.py:188` (open)
+- **R530** `eth_an/pd.py:188` (**fixed**)
   1000BASE-T next pages get wrong labels, as MP=1 marks a message page.
   - *Fix:* show its code, order the two pages after it.
   - *Example:* A008h, 8808h, 02A5h
+  - *Status:* 1000BASE-T next pages are labelled by their order: message code, abilities, seed.
 
 ### flexray
 
-- **R459** `flexray/pd.py:154` (open)
+- **R459** `flexray/pd.py:154` (**fixed**)
   FlexRay frames with 120 bytes lose their CRC and the next frame: placeholder 999 is a real
   bit number.
   - *Fix:* 1 &lt;&lt; 30, also on line 385.
   - *Example:* Payload length 60
+  - *Status:* FlexRay frames of every length get their CRC.
 
 ### fsi
 
-- **R436** `fsi/pd.py:463` (open)
+- **R436** `fsi/pd.py:463` (**fixed**)
   FSI captures beginning with `D_POLL` and ACK die with an AttributeError.
   - *Fix:* set direction and `data_size` in `reset()`.
   - *Example:* Polling a busy slave
+  - *Status:* FSI captures may begin with a poll. As long as no direction is known, the answer
+    00 counts as a plain ACK.
 
-- **R496** `fsi/pd.py:273` (open)
+- **R496** `fsi/pd.py:273` (**fixed**)
   FSI relative addresses are too high.
   - *Fix:* clear the stored address's size code, the low two bits (271 too).
   - *Example:* 1000h, then +5 → `0x1006`
+  - *Status:* FSI relative addresses are right. They count from the last word address, as the
+    OpenFSI specification says.
 
-- **R606** `fsi/pd.py:160` (not certain, open)
+- **R606** `fsi/pd.py:160` (not certain, **fixed**)
   FSI slave IDs 1 and 2 are probably swapped: the first bit is taken as the lowest (441 too).
   - *Fix:* shift left.
   - *Example:* Slave 1 → `0x2`
+  - *Status:* FSI slave IDs 1 and 2 are no longer swapped. The OpenFSI specification 1.0.0
+    settles it: bit 0 is sent first and is the most significant, and slave 1 is "01".
 
 ### gpib
 
-- **R117** `gpib/pd.py:178` (open)
+- **R117** `gpib/pd.py:178` (**fixed**)
   GPIB with a 'Total number of samples' below the capture length decodes for ever and freezes
   DSView on stop: the skip becomes 0.
   - *Fix:* drop the condition, or stop there.
   - *Example:* `sample_total` 1000 of 2000
+  - *Status:* The decode now ends for every 'Total number of samples'. Once that sample is
+    reached, the decoder no longer waits for it, only for the next edge of DAV.
 
 ### hdcp
 
-- **R531** `hdcp/pd.py:172` (open)
+- **R531** `hdcp/pd.py:172` (**fixed**)
   HDCP message IDs above 17, used as class, land in wrong rows or are dropped (176 too).
   - *Fix:* check the range, warn.
   - *Example:* First byte 200
+  - *Status:* HDCP messages with an unknown ID above 17 appear as a warning with their number.
 
-- **R578** `hdcp/pd.py:153` (open)
+- **R578** `hdcp/pd.py:153` (**fixed**)
   One-byte reads of HDCP RxStatus or Bstatus show nothing, as the second `pop()` fails (161
   too).
   - *Fix:* check the length.
   - *Example:* Offset 70h
+  - *Status:* A single byte of RxStatus or Bstatus is shown as it is.
 
 ### i2cfilter
 
@@ -3072,78 +4077,100 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
   The I2C filter and demux have no effect: DSView stacks nothing on them.
   - *Fix:* hide them, or let users insert them.
   - *Example:* 'I2C filter' → unfiltered rows
+  - *Status:* This needs a decision about the program: hide the I2C filter and the I2C demux,
+    or let the user put them into a stack. Files that name them must still open. The filter
+    itself works now.
 
-- **R607** `i2cfilter/pd.py:71` (open)
+- **R607** `i2cfilter/pd.py:71` (**fixed**)
   With a direction set the I2C filter breaks repeated-start transfers.
   - *Fix:* let START REPEAT begin the next part.
   - *Example:* EEPROM decoder above, random read
+  - *Status:* A repeated start now begins the next part. If only one of the two parts passes
+    the filter, decoders on top get a start before it or a stop after it, so they see a whole
+    transfer.
 
 ### i2s
 
-- **R437** `i2s/pd.py:141` (open)
+- **R437** `i2s/pd.py:141` (**fixed**)
   I2S words above 32 bits end the decode with a struct.error: the WAV output packs 32.
   - *Fix:* scale them, or skip the output.
   - *Example:* Word size 40, FFFFFFFFFFh
+  - *Status:* I2S words of more than 32 bits no longer end the decode. The WAV output gets
+    their upper 32 bits.
 
 ### ieee488
 
-- **R438** `ieee488/pd.py:745` (open)
+- **R438** `ieee488/pd.py:745` (**fixed**)
   With unassigned data lines the GPIB decode dies with an OverflowError.
   - *Fix:* check a list of `has_channel()` results, not `bool()` of a generator.
   - *Example:* No DIO7 and DIO8
+  - *Status:* If a GPIB data line is not assigned, the decoder says which channels it needs.
 
-- **R579** `ieee488/pd.py:374` (open)
+- **R579** `ieee488/pd.py:374` (**fixed**)
   GPIB text starting with '@' is taken for a number.
   - *Fix:* prefix 'Text: '.
   - *Example:* '@10' → decimal 16
+  - *Status:* GPIB texts that begin with "@" are shown as text, with "Text: " in front. Other
+    texts stay as they are, because a longer text needs a wider box.
 
-- **R608** `ieee488/pd.py:178` (open)
+- **R608** `ieee488/pd.py:178` (**fixed**)
   IEC open and close commands get a random letter as short text.
   - *Fix:* use the low four bits.
   - *Example:* F2h with ATN
+  - *Status:* Open, close and reopen on a Commodore IEC bus have the channel number in their
+    short text.
 
 ### ir_irmp
 
-- **R439** `ir_irmp/pd.py:113` (open)
+- **R439** `ir_irmp/pd.py:113` (**fixed**)
   On Linux and macOS IR IRMP always fails: its library is not shipped.
   - *Fix:* ship it, or drop the decoder.
   - *Example:* Add it → LibraryError
+  - *Status:* If the IRMP library can't be loaded, "IR IRMP" is no longer offered, as on
+    Windows today. Who has the library installed keeps the decoder. The library itself is still
+    not shipped.
 
-- **R580** `ir_irmp/pd.py:66` (open)
+- **R580** `ir_irmp/pd.py:66` (**fixed**)
   IR IRMP results of a region are too far left by its start.
   - *Fix:* add the first samplenum.
   - *Example:* Region from 40000 → 20000, not 60000
+  - *Status:* IR IRMP results of a region are at the right place.
 
 ### ir_rc6
 
-- **R326** `ir_rc6/pd.py:100` (open)
+- **R326** `ir_rc6/pd.py:100` (**fixed**)
   Two short glitches on an idle-high line end the RC-6 decode with an IndexError.
   - *Fix:* first return if fewer than two bits.
   - *Example:* 500 us each
+  - *Status:* Short glitches no longer end the RC-6 decode.
 
-- **R532** `ir_rc6/pd.py:196` (open)
+- **R532** `ir_rc6/pd.py:196` (**fixed**)
   RC-6 frame fields can appear twice: `handle_bit()` runs at every edge.
   - *Fix:* call it only for added bits.
   - *Example:* Toggle bit equals next bit
+  - *Status:* The first fields of an RC-6 frame appear once.
 
 ### ir_sirc
 
-- **R121** `ir_sirc/pd.py:112` (open)
+- **R121** `ir_sirc/pd.py:112` (**fixed**)
   The Sony IR decoder shows nothing: for the timeout, bit 1, it tests bit 0 of 'matched', the
   edge (119 too).
   - *Fix:* 0b10; then fix `type_decoder.c:1129` too.
   - *Example:* Any SIRC frame
+  - *Status:* The decoder now looks at the right condition for the timeout, so Sony IR commands
+    are shown.
 
 ### jitter
 
-- **R533** `jitter/pd.py:72` (open)
+- **R533** `jitter/pd.py:72` (**fixed**)
   The first jitter value can be lost or a false 0.0 s.
   - *Fix:* read the first levels.
   - *Example:* Clock starts high
+  - *Status:* The jitter decoder reads the first levels instead of assuming low.
 
 ### jtag
 
-- **R258** `jtag/pd.py:209` (open)
+- **R258** `jtag/pd.py:209` (**fixed**)
   Long transfers practically never finish decoding: JTAG (`cjtag/pd.py:252`,
   `cjtag-oscan0/pd.py:262` too), SWD (`swd/pd.py:174`), MDIO held low (`mdio/pd.py:150`).
   - *Fix:* append and reverse once, not insert each bit in front or search again; while idle
@@ -3160,19 +4187,29 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     - `swd/pd.py:174` Long idle clocking makes the SWD decoder slower and slower, until it
       seems to hang. All bits since the last request are kept and searched again with two
       regular expressions at every clock.
+  - *Status:*
+    - `jtag/pd.py:209` fixed: The time for a JTAG scan now grows in step with its length. This
+      is the part for the four-wire JTAG decoder.
+    - `mdio/pd.py:150` fixed: While MDIO stays low, only the last 33 bits are kept, so the time
+      no longer grows with the square of the length.
+    - `swd/pd.py:174` fixed: The SWD decoder keeps only the bits that it still needs. Its time
+      now grows evenly with the length of an idle clock.
 
-- **R285** `jtag/pd.py:189` (open)
+- **R285** `jtag/pd.py:189` (**fixed**)
   JTAG / EJTAG labels each data scan with the next one's register.
   - *Fix:* send NEW STATE after the bit strings, not before (`cjtag/pd.py:231`,
     `cjtag-oscan0/pd.py:236` too).
   - *Example:* IDCODE, then IMPCODE
+  - *Status:* JTAG now sends a scan's bits before the packet that says UPDATE, so JTAG / EJTAG
+    labels each scan with its own register.
 
-- **R304** `jtag/pd.py:251` (open)
+- **R304** `jtag/pd.py:251` (**fixed**)
   A paused JTAG scan shows as two short ones (`cjtag-oscan0/pd.py:304` too).
   - *Fix:* output the strings at UPDATE.
   - *Example:* `0xCAFEF00D` → `0xF00D` and `0xCAFE`
+  - *Status:* A paused JTAG scan is shown as one scan, when it is complete.
 
-- **R327** `jtag/pd.py:213` (open)
+- **R327** `jtag/pd.py:213` (**fixed**)
   JTAG passes one bit position too many per scan (262, 273; `cjtag-oscan0/pd.py:266`): EJTAG
   rejects 32-bit scans, STM32 fields sit one bit early.
   - *Fix:* move lines 213 and 214 into the `bits_cnt` block.
@@ -3186,59 +4223,75 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
       than bits (also line 273). So all field boxes of the STM32 decoder sit one bit too early,
       and its 'Reserved' box ends at sample 2^64-1, that is, it runs across the rest of the
       recording.
+  - *Status:* JTAG passes on exactly one position for each bit. EJTAG control scans are
+    decoded, and the STM32 fields sit on their bits.
 
-- **R497** `jtag/pd.py:288` (open)
+- **R497** `jtag/pd.py:288` (**fixed**)
   The JTAG decoder ignores TRST#.
   - *Fix:* reset the state at its falling edge.
   - *Example:* Pulse in PAUSE-DR
+  - *Status:* A falling edge of TRST# resets the JTAG decoder and drops an unfinished scan.
 
 ### jtag_stm32
 
-- **R440** `jtag_stm32/pd.py:214` (open)
+- **R440** `jtag_stm32/pd.py:214` (**fixed**)
   STM32 debug aborts show as 'No DAP abort generated'.
   - *Fix:* use TDI, bits\[-4\], not another bit of TDO (255).
   - *Example:* IR = ABORT, DR = `0x8`
+  - *Status:* STM32 debug aborts are read from the bits that are sent to the chip, at the right
+    place.
 
 ### lfast
 
-- **R132** `lfast/pd.py:275` (open)
+- **R132** `lfast/pd.py:275` (**fixed**)
   The LFAST decoder dies with a NameError at the second edge, so SIPI on top gets nothing:
   000d97e1 removed bMoreMatch (334 too).
   - *Fix:* restore it.
   - *Example:* Any signal
+  - *Status:* The LFAST decoder works again, and so does SIPI on top of it. If an edge and the
+    timeout fall on the same sample, the edge counts.
 
-- **R460** `lfast/pd.py:207` (open)
+- **R460** `lfast/pd.py:207` (**fixed**)
   LFAST drops packets with over nine equal bits, as the timeout ignores the payload size (176
   too).
   - *Fix:* go on with the line's level.
   - *Example:* 00 00 00 05
+  - *Status:* LFAST packets with long runs of equal bits are decoded to the end. The bit length
+    is now taken from the whole sync pattern, as one bit is too short to count long runs.
 
-- **R498** `lfast/pd.py:276` (open)
+- **R498** `lfast/pd.py:276` (**fixed**)
   LFAST runs of ones ended by a timeout become zeros: ~ of 0 or 1 is always true.
   - *Fix:* 1 - `rising_edge`.
   - *Example:* FF FF 00 05 → 00
+  - *Status:* Runs of ones that end by a timeout are ones.
 
 ### lin
 
-- **R248** `lin/pd.py:145` (open)
+- **R248** `lin/pd.py:145` (**fixed**)
   A LIN break without sync byte costs the next two frames and mixes bytes into the third.
   - *Fix:* skip the checksum of an incomplete header, so the reset happens.
   - *Example:* Wake-up pulse of 10 bit times or more
+  - *Status:* A LIN break without a sync byte is shown as a break, and the next frame is
+    decoded normally.
 
-- **R519** `lin/pd.py:216` (open)
+- **R519** `lin/pd.py:216` (**fixed**)
   A LIN header without response is not shown at the end of a capture.
   - *Fix:* test `len(self.lin_header)` in `end()`.
   - *Example:* Break, sync, id only
+  - *Status:* LIN: a header without a response is also shown at the end of a capture.
 
 ### lm75
 
-- **R191** `lm75/pd.py:178` (open)
+- **R191** `lm75/pd.py:178` (**fixed**)
   LM75 temperatures are wrong if the master first writes the register pointer, as drivers do:
   it is taken for data, and self.reg is never set.
   - *Fix:* set it, and clear the bytes at each start.
   - *Example:* Write 00, read 19 80 → 0.0, then 128.0
+  - *Status:* LM75: the first written byte selects the register, separately for each sensor on
+    the bus, and collected bytes are dropped at each start. The configuration, `T_HYST` and
+    `T_OS` registers are recognized now.
 
-- **R201** `lm75/pd.py:94` (open)
+- **R201** `lm75/pd.py:94` (**fixed**)
   Two's complement is ignored, so negative values turn large and positive: LM75 temperatures,
   accelerations (`mxc6225xu/pd.py:90`, 95) and offsets (`adxl345/pd.py:173-179`).
   - *Fix:* convert as signed, for the LM75 its 9 valid bits.
@@ -3250,51 +4303,65 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     - `mxc6225xu/pd.py:90` Negative accelerations of the MXC6225XU are shown as 128 to 255. The
       comment above says that the value is in two's complement, but it is printed unsigned;
       YOUT on line 95 too.
+  - *Status:* LM75 temperatures are read as signed numbers with as many bits as the option
+    'Resolution' says. The undefined bits below are ignored.
 
-- **R448** `lm75/pd.py:57` (open)
+- **R448** `lm75/pd.py:57` (**fixed**)
   The waveform view hides the LM75's Celsius value behind the Kelvin one.
   - *Fix:* add `annotation_rows`.
   - *Example:* Any temperature read
+  - *Status:* Each kind of LM75 text has a row of its own, so Celsius and Kelvin no longer
+    cover each other.
 
 ### lpc
 
-- **R338** `lpc/pd.py:491` (open)
+- **R338** `lpc/pd.py:491` (**fixed**)
   An LPC cycle right after a read, without idle clock, is lost.
   - *Fix:* go straight to GET START if LFRAME# is low here.
   - *Example:* Three reads in a row → no second
+  - *Status:* LPC: a cycle that starts right after the last turn-around clock is decoded.
 
-- **R339** `lpc/pd.py:509` (open)
+- **R339** `lpc/pd.py:509` (**fixed**)
   LPC cycles with a START of two or more clocks show as timeouts.
   - *Fix:* in GET START, do not take two low clocks as an abort.
   - *Example:* LFRAME# low for two clocks
+  - *Status:* LPC: a START field that takes several clocks is shown clock by clock, then the
+    cycle is decoded. Two low clocks still count as an abort if LAD is 1111, so an aborted
+    write still shows 'Timeout 0' to '3'.
 
-- **R449** `lpc/pd.py:331` (open)
+- **R449** `lpc/pd.py:331` (**fixed**)
   After an aborted LPC cycle the next read can be wrong: the turn-around counter's reset is
   misspelled (294 too).
   - *Fix:* self.tarcount = 0.
   - *Example:* Abort 4 clocks after turn-around: `0x55` reads `0x50`
+  - *Status:* LPC: the turn-around counter is reset at the start of a turn-around and at an
+    abort.
 
 ### ltc242x
 
-- **R372** `ltc242x/pd.py:75` (open)
+- **R372** `ltc242x/pd.py:75` (**fixed**)
   Each CS pulse without clocks shows a false LTC242x voltage of -2 \* Vref.
   - *Fix:* count the bits, and require 24.
   - *Example:* Host polls the end-of-conversion flag
+  - *Status:* LTC242x: a voltage is only shown if at least 24 bits were clocked out.
 
 ### ltc26x7
 
-- **R69** `ltc26x7/pd.py:113` (open)
+- **R69** `ltc26x7/pd.py:113` (**fixed**)
   The LTC26x7 decoder hangs on addresses `0x00`-`0x07` and `0x40`-`0x47`: they go negative, and
   `convert_ternary_str()` never ends.
   - *Fix:* treat addresses below 4 as foreign.
   - *Example:* INA219 at `0x40` → DSView freezes on stop
+  - *Status:* Only the addresses that an LTC26x7 can have (hex 10 to 13, 20 to 23 and so on up
+    to 73) are decoded, all others are ignored. The endless loop can no longer be reached.
 
-- **R424** `ltc26x7/pd.py:177` (open)
+- **R424** `ltc26x7/pd.py:177` (**fixed**)
   After a repeated start the LTC26x7 command byte reads as a voltage.
   - *Fix:* return to GET SLAVE ADDR at START REPEAT.
   - *Example:* Two writes joined by Sr → second DAC wrong
+  - *Status:* LTC26x7: after each start or repeated start the decoder expects an address.
 
-- **R601** `ltc26x7/pd.py:139` (open)
+- **R601** `ltc26x7/pd.py:139` (**fixed**)
   LTC26x7, LTC242x (`ltc242x/pd.py:59`) and AD79x0 (`ad79x0/pd.py:111`) voltages are slightly
   too high.
   - *Fix:* divide codes by 2^N, not 2^N - 1.
@@ -3305,74 +4372,94 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     - `ltc242x/pd.py:59` The voltages of the LTC242x are too high by up to one LSB, about 1
       part per million. The 20-bit result is divided by 2^20 - 1 instead of 2^20, the same
       mistake as in ltc26x7.
+  - *Status:* LTC26x7: codes are divided by 65536, 16384 or 4096.
 
 ### maple_bus
 
-- **R560** `maple_bus/pd.py:143` (open)
+- **R560** `maple_bus/pd.py:143` (**fixed**)
   Maple bus frame errors appear among the data fields.
   - *Fix:* class 12, not 7.
   - *Example:* Start pattern with 5 pulses
+  - *Status:* Frame errors of the Maple bus are in the row 'Warnings'.
 
 ### max7219
 
-- **R520** `max7219/pd.py:99` (open)
+- **R520** `max7219/pd.py:99` (**fixed**)
   MAX7219 writes with bits in the unused upper address nibble read 'Unknown register'.
   - *Fix:* mosi & `0x0f`.
   - *Example:* F2 55 → not 'Digit 2: 55'
+  - *Status:* MAX7219: the upper four address bits are ignored.
 
 ### mdio
 
-- **R215** `mdio/pd.py:228` (open)
+- **R215** `mdio/pd.py:228` (**fixed**)
   By default clause 45 register addresses are halved, also for CFP: `is_read` stays True in the
   address frame.
   - *Fix:* set it to False here.
   - *Example:* `0x0010` → 0008, if the host changes MDIO at the falling edge
+  - *Status:* MDIO address frames are sampled at the rising clock edge like writes, so the
+    address is right, also for CFP.
 
-- **R394** `mdio/pd.py:50` (open)
+- **R394** `mdio/pd.py:50` (**fixed**)
   MDIO reads from a PHY with slow output are shifted one bit.
   - *Fix:* by default take the level just before the rising edge, not at the falling one.
   - *Example:* 0.6 clocks late, `0xA5C3` → 52E1
+  - *Status:* MDIO: the default of 'read edge' is now 'rising', and that means the level just
+    before the rising clock edge. This fits slow PHYs and those that change right at the edge.
+    Files saved earlier contain 'falling' and keep it.
 
-- **R395** `mdio/pd.py:342` (open)
+- **R395** `mdio/pd.py:342` (**fixed**)
   MDIO reads ending in 0 cause a false 'ILLEGAL BUS STATE': the last rising edge counts for the
   next frame.
   - *Fix:* skip it after sampling at falling edges.
   - *Example:* Read `0x0022`, then any frame
+  - *Status:* With 'read edge' = falling the last bit's own rising edge is skipped. With the
+    new default the problem does not arise.
 
-- **R561** `mdio/pd.py:166` (open)
+- **R561** `mdio/pd.py:166` (**fixed**)
   MDIO frames without preamble read as illegal bus states.
   - *Fix:* an option to accept them after idle or a complete frame.
   - *Example:* PHYs that suppress it
+  - *Status:* New option 'Accept frames without preamble' (default: no). With 'yes' a frame can
+    start after idle bits, right after a complete frame or at the beginning of the capture.
 
-- **R562** `mdio/pd.py:219` (open)
+- **R562** `mdio/pd.py:219` (**fixed**)
   The invalid clause 22 opcode 11 is silently shown as a read, as opcode is 2, not 1.
   - *Fix:* compare with self.opcode >> 1.
   - *Example:* OP = 11
+  - *Status:* MDIO: operation code 11 of clause 22 is marked as invalid.
 
 ### mipi_rffe
 
-- **R450** `mipi_rffe/pd.py:159` (open)
+- **R450** `mipi_rffe/pd.py:159` (**fixed**)
   RFFE command frames get a false parity warning if the slave address has an odd number of
   ones.
   - *Fix:* count the address.
   - *Example:* Slave `0xB`
+  - *Status:* RFFE: the parity of a command covers the slave address, as the specification
+    says.
 
-- **R451** `mipi_rffe/pd.py:335` (open)
+- **R451** `mipi_rffe/pd.py:335` (**fixed**)
   RFFE commands 0001xxxx decode as Extended Register ones with invented data.
   - *Fix:* check isWrite here, warn, call `init()`.
   - *Example:* Command `0x19`
+  - *Status:* RFFE commands 0001xxxx get 'Command Warnings', and the decoder waits for the next
+    start.
 
 ### mlx90614
 
-- **R170** `mlx90614/pd.py:64` (open)
+- **R170** `mlx90614/pd.py:64` (**fixed**)
   The MLX90614 decoder shows no temperature or -237 degrees: after the repeated start it awaits
   ADDRESS WRITE and DATA WRITE (68).
   - *Fix:* await READ, and output the value at its second byte.
   - *Example:* Read register `0x07`
+  - *Status:* The MLX90614 temperature is shown with the second byte that is read, so masters
+    that do not read the checksum work as well. Only the factory address 5A and the three
+    temperature registers 06 to 08 are decoded.
 
 ### modbus
 
-- **R137** `modbus/pd.py:851` (open)
+- **R137** `modbus/pd.py:851` (**fixed**)
   Modbus requests decode as broken responses: by default they are expected on TX, but 1:UART
   reports its one line as RX (PAN1321 host commands too, `pan1321/pd.py:161`).
   - *Fix:* default both to RX, and tell 'AT' commands by content.
@@ -3381,76 +4468,97 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     - `pan1321/pd.py:159` The PAN1321 decoder can't decode host commands: 'AT+JAAC=1' is shown
       as 'Device sent an unknown reply'. DSView's UART decoder has one line and always sends
       rxtx = 0, which means RX here, so `handle_host_command()` is never called.
+  - *Status:* Modbus: both directions are now read from RX, the only line that 1:UART has, so
+    requests are decoded. As the decoder's author wanted it, each message then appears in both
+    rows, with errors in the wrong one; the description says how to hide a row. PAN1321 tells
+    commands by their 'AT'.
 
-- **R300** `modbus/pd.py:653` (open)
+- **R300** `modbus/pd.py:653` (**fixed**)
   Modbus swaps input and holding register numbers, and functions 5 and 6 are one too low (192,
   212, 265, 474, 478, 685, 690, 785).
   - *Fix:* one table with bases 1, 10001, 30001, 40001.
   - *Example:* FC 3 from address 0 → 30001
+  - *Status:* One table for all Modbus functions: coils from 1, discrete inputs from 10001,
+    input registers from 30001, holding registers from 40001.
 
-- **R340** `modbus/pd.py:618` (open)
+- **R340** `modbus/pd.py:618` (**fixed**)
   Modbus function 20 is reported as unknown: 21 is tested twice instead (339 too).
   - *Fix:* call `parse_read_file_record()` for it.
   - *Example:* Read File Record → an error per byte
+  - *Status:* Modbus function 20 is decoded in requests, and named in responses.
 
-- **R480** `modbus/pd.py:678` (open)
+- **R480** `modbus/pd.py:678` (**fixed**)
   Truncated Modbus frames are not marked for functions 7, 11, 12, 15, 16, 17 and 23.
   - *Fix:* correct `minimum_length`, misspelled in twelve places.
   - *Example:* Function 16, 8 of 11 bytes
+  - *Status:* Cut Modbus messages of all functions are marked. For function 17 the length now
+    follows the byte count, too.
 
-- **R521** `modbus/pd.py:604` (open)
+- **R521** `modbus/pd.py:604` (**fixed**)
   Surplus bytes after a Modbus request read 'Unknown function'.
   - *Fix:* elif, not separate ifs, on lines 604 to 612.
   - *Example:* Function 3, one byte too many
+  - *Status:* A surplus byte behind a Modbus request is 'Message too long' for all functions.
 
-- **R522** `modbus/pd.py:795` (open)
+- **R522** `modbus/pd.py:795` (**fixed**)
   Modbus function 23 shows the read part's decimal address for the write.
   - *Fix:* compute `address_name` anew here.
   - *Example:* Write to `0x20` → 30017
+  - *Status:* Function 23 shows the number of the register that is written.
 
 ### mxc6225xu
 
-- **R563** `mxc6225xu/pd.py:138` (open)
+- **R563** `mxc6225xu/pd.py:138` (**fixed**)
   The MXC6225XU power-down bit is never shown, as '=' overwrites its line.
   - *Fix:* ann +=.
   - *Example:* Write `0x80` to register 3
+  - *Status:* MXC6225XU: the power-down bit is shown. (Also XV5-03.)
 
 ### nrf24l01
 
-- **R452** `nrf24l01/pd.py:190` (open)
+- **R452** `nrf24l01/pd.py:190` (**fixed**)
   A misspelled variable cuts XN297 payloads to 32 bytes.
   - *Fix:* buflen = 64.
   - *Example:* 64 bytes → 32 warnings
+  - *Status:* XN297 payloads can have 64 bytes.
 
-- **R564** `nrf24l01/pd.py:115` (open)
+- **R564** `nrf24l01/pd.py:115` (**fixed**)
   After an XN297 decode five nRF24L01 registers keep its names until a restart: the module's
   table is changed.
   - *Fix:* copy it into the instance.
   - *Example:* xn297, then nrf24l01, read `0x1A`
+  - *Status:* nRF24L01: each decoder has its own register table.
 
 ### numbers_and_state
 
-- **R12** `numbers_and_state/pd.py:290` (security, open)
+- **R12** `numbers_and_state/pd.py:290` (security, **fixed**)
   A crafted .dsl can run foreign Python code on opening: its decoder option 'mapping' may name
   a .py file, which the automatic decode executes.
   - *Fix:* accept only data (JSON, or just the assigned literal), and no path from a session
     unasked.
   - *Example:* `numbers_and_state`, interp=enum, mapping on a network share → runs at the first
     value
+  - *Status:* The mapping file is only read as data now: JSON, or the table that is assigned to
+    'enumtext' in a .py file. It is never run. Files on Windows network paths are not opened
+    any more; a warning says to copy them to a local disk. A local file that a session names is
+    still read without a question, because a decoder cannot ask.
 
-- **R151** `numbers_and_state/pd.py:335` (open)
+- **R151** `numbers_and_state/pd.py:335` (**fixed**)
   'Numbers and State' ignores its clock and 'Clock edge': since 643a26f8 the loop starts behind
   channel 0.
   - *Fix:* test `has_channel(Pin.CLK)` separately.
   - *Example:* Clocked 8-bit bus → transition values shown
+  - *Status:* The clock of 'Numbers and State' is used again, and 'Clock edge' works.
 
-- **R153** `numbers_and_state/pd.py:128` (open)
+- **R153** `numbers_and_state/pd.py:128` (**fixed**)
   By default 'Numbers and State' reads only the first data line: 643a26f8 changed 'Total bits
   count' from 0 to 1.
   - *Fix:* 0 again.
   - *Example:* `0x15`, `0x2A`, `0xF0` → 1, 0
+  - *Status:* The default of 'Total bits count' is 0 again, which means all connected lines.
+    Files saved earlier contain the 1 and keep it.
 
-- **R349** `numbers_and_state/pd.py:401` (open)
+- **R349** `numbers_and_state/pd.py:401` (**fixed**)
   Without `end()` a capture's last item is missing and constant input shows nothing: Numbers
   and State, 7-segment (`seven_segment/pd.py:112`), TPIU streams (`arm_tpiu/pd.py:62`), ST7735
   descriptions (`st7735/pd.py:159`).
@@ -3469,101 +4577,138 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     - `st7735/pd.py:159` The last command of a capture has no label in the Description row, and
       a capture with a single command has none at all. A command is described only when the
       next one arrives.
+  - *Status:*
+    - `arm_tpiu/pd.py:62` fixed: At the end of the capture the open stream is drawn up to the
+      last byte.
+    - `numbers_and_state/pd.py:401` fixed: The last value lasts until the end of the capture,
+      and a constant input is shown.
+    - `st7735/pd.py:159` fixed: The last ST7735 command of a capture gets its description.
 
-- **R373** `numbers_and_state/pd.py:361` (open)
+- **R373** `numbers_and_state/pd.py:361` (**fixed**)
   With automatic width 'Numbers and State' cuts off upper bits if connected bits have a gap.
   - *Fix:* use the highest one's position.
   - *Example:* Bit0, Bit1, Bit7 → 3 bits
+  - *Status:* With 'Total bits count' = 0 the highest connected bit decides the width.
 
-- **R481** `numbers_and_state/pd.py:244` (open)
+- **R481** `numbers_and_state/pd.py:244` (**fixed**)
   'Numbers and State' shows no 16-bit ieee754 number, as a method is indexed.
   - *Fix:* self.`interp_state['ieee_fmt_flt_16']`.
   - *Example:* `0x3C00` → raw bits only
+  - *Status:* The interpretation 'ieee754' shows 16-bit numbers.
 
 ### nunchuk
 
-- **R159** `nunchuk/pd.py:127` (open)
+- **R159** `nunchuk/pd.py:127` (**fixed**)
   From the second poll on, the Nunchuk decoder is one register off: `decode()` adds 1 after the
   reset (187).
   - *Fix:* reset self.reg at START or STOP.
   - *Example:* Two polls → stick X appears as Y
+  - *Status:* Each Nunchuk read starts at the register that the master has written before, or
+    at 0.
 
-- **R282** `nunchuk/pd.py:179` (open)
+- **R282** `nunchuk/pd.py:179` (**fixed**)
   Other chips' traffic decodes as Nunchuk data.
   - *Fix:* compare the address, ignoring others (`rtc8564/pd.py:196`, `mxc6225xu/pd.py:174`,
     `ltc26x7/pd.py:163`, `mlx90614/pd.py:64` too).
   - *Example:* EEPROM at `0x50` → stick values
+  - *Status:* The decoders of the Nunchuk (address 52), the MXC6225XU (15), the MLX90614 (5A),
+    the RTC-8564 (51) and the LTC26x7 (its 28 addresses) ignore transfers to other chips.
 
-- **R482** `nunchuk/pd.py:147` (open)
+- **R482** `nunchuk/pd.py:147` (**fixed**)
   Normal Nunchuk polls are flagged 'Init sequence was 1 bytes long', the usual init F0 55, FB
   00 as unknown (152).
   - *Fix:* take a one-byte write as the register address.
   - *Example:* Any poll
+  - *Status:* Nunchuk: a write of one byte is taken as the register address and no longer
+    flagged. F0 55 and FB 00 are known as initialization. Other registers, such as the id at
+    FA, are shown with number and value.
 
 ### onewire_link
 
-- **R144** `onewire_link/pd.py:218` (open)
+- **R144** `onewire_link/pd.py:218` (**fixed**)
   In its default order 'bit first' the 1-Wire decoder inverts all bits, also for the decoders
   above it.
   - *Fix:* a low time below the limit is a 1.
   - *Example:* CC sent → 33 Read ROM
+  - *Status:* A low pulse on 1-Wire that is shorter than the limit is a 1 again, so the
+    decoders above get the right bits.
 
-- **R152** `onewire_link/pd.py:117` (open)
+- **R152** `onewire_link/pd.py:117` (**fixed**)
   The 1-Wire decoder's default pulse limits are swapped: normal speed gets 2 us, overdrive
   (119) 15 us, so all bits read alike.
   - *Fix:* 15.0 here, 2.0 there, and line 218.
   - *Example:* CC 44 → 'ROM command: `0xff`'
+  - *Status:* The default limits are 15 us at normal speed and 2 us at overdrive. Files saved
+    earlier contain the pair 2 and 15. Exactly this pair is taken as swapped, so these files
+    are decoded right, too.
 
-- **R359** `onewire_link/pd.py:339` (open)
+- **R359** `onewire_link/pd.py:339` (**fixed**)
   In 'space first' mode all 1-Wire slave data reads as FF: a zero's high time exceeds the
   limit.
   - *Fix:* decide by the low time.
   - *Example:* Read Scratchpad, 50 05 → ff ff
+  - *Status:* 1-Wire, 'space first': a bit is only a 1 if its low time is short as well, so
+    what a slave sends is right. The limit is still compared with the high time, so files with
+    a limit chosen by hand give the same bits.
 
-- **R534** `onewire_link/pd.py:341` (open)
+- **R534** `onewire_link/pd.py:341` (**fixed**)
   In 'space first' mode 1-Wire zeros get a false low time warning.
   - *Fix:* check from fall to rise, not the high time.
   - *Example:* 60 us zeros → 'LOW &lt; 1.0'
+  - *Status:* The low time is checked, not the high time.
 
 ### ook
 
-- **R403** `ook/pd.py:447` (open)
+- **R403** `ook/pd.py:447` (**fixed**)
   The last OOK packet comes twice: `end()` sends it again, for a 1010 preamble as garbage.
   - *Fix:* send only what is unsent.
   - *Example:* One Oregon v3 packet
+  - *Status:* OOK: at the end only a packet that was not passed on yet is passed on, with the
+    choice of the preamble and the error check as for all others.
 
-- **R441** `ook/pd.py:290` (open)
+- **R441** `ook/pd.py:290` (**fixed**)
   Two bits without a start transition put Differential Manchester out of phase.
   - *Fix:* take two long pulses as end and start of a bit.
   - *Example:* ...0101 1100101 → ...0101 11EE111
+  - *Status:* OOK, differential Manchester: two long pulses in a row are decoded as end and
+    start of a bit.
 
-- **R461** `ook/pd.py:299` (open)
+- **R461** `ook/pd.py:299` (**fixed**)
   Differential Manchester packets often merge, as the pause counts only at odd edges.
   - *Fix:* handle `DECODE_TIMEOUT` first.
   - *Example:* Three 35-bit packets → one
+  - *Status:* OOK, differential Manchester: a pause ends the packet, whatever the last bit was.
 
-- **R462** `ook/pd.py:478` (open)
+- **R462** `ook/pd.py:478` (**fixed**)
   With 'Filter length' 0 OOK shows nothing, as insync stays 0.
   - *Fix:* go straight to the decode functions.
   - *Example:* preamlen=0, valid packet
+  - *Status:* OOK: with 'Filter length' 0 the pulses go straight to the decoding.
 
 ### ook_oregon
 
-- **R535** `ook_oregon/pd.py:143` (open)
+- **R535** `ook_oregon/pd.py:143` (**fixed**)
   Oregon v1 battery states are read from the last temperature digit.
   - *Fix:* use bit 3 of the flags nibble, keep it out of the sign.
   - *Example:* 23.4 degrees → 'Batt Low'
+  - *Status:* For sensors of version 1 the battery state comes from bit 3 of the flags, and
+    only bit 1 makes the temperature negative. The bits were looked up in the source code of
+    `rtl_433`.
 
-- **R536** `ook_oregon/pd.py:291` (open)
+- **R536** `ook_oregon/pd.py:291` (**fixed**)
   Four known Oregon sensors of empty or 'Baro' type show no readings, even with the option for
   unknown types.
   - *Fix:* apply it to them.
   - *Example:* THGR918 (1A3D)
+  - *Status:* The option for unknown types also applies to the four listed sensors that have no
+    usable type.
 
-- **R609** `ook_oregon/pd.py:349` (open)
+- **R609** `ook_oregon/pd.py:349` (**fixed**)
   Oregon v1's received checksum shows swapped digits.
   - *Fix:* build it as the comparison does.
   - *Example:* 'Checksum OK Calc 97 Rx 79'
+  - *Status:* The received checksum of version 1 sensors is shown with its digits in the right
+    order.
 
 ### parallel
 
@@ -3571,64 +4716,81 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
   Without a clock the parallel decoder shows the initial value as an item but not in the words.
   - *Fix:* treat both alike.
   - *Example:* wordsize 2, 11 22 33 44 55 → 3322, 5544
+  - *Status:* Left as it is. Without a clock line each change counts as a clock edge, as the
+    decoder's description says, so the words begin at the first change. Whether the value at
+    the start belongs to the first word is for the user to decide; it would shift every word of
+    a bus that idles first.
 
 ### pjon
 
-- **R611** `pjon/pd.py:566` (open)
+- **R611** `pjon/pd.py:566` (**fixed**)
   The end CRC of PJON frames without payload is never checked.
   - *Fix:* skip fields of width 0, which block.
   - *Example:* Hidden while PJDL fails
+  - *Status:* Fields without bytes are now skipped, so the end CRC of PJON frames without
+    payload is shown and checked.
 
 ### ps2
 
-- **R328** `ps2/pd.py:157` (open)
+- **R328** `ps2/pd.py:157` (**fixed**)
   After a host inhibit the next PS/2 device byte shows as the host's (152 too).
   - *Fix:* wait for any rising clock; restart if data is high.
   - *Example:* PCs that hold the clock after each byte
+  - *Status:* If the host only holds the clock for a moment, the next byte is still shown as
+    one of the device.
 
-- **R499** `ps2/pd.py:184` (open)
+- **R499** `ps2/pd.py:184` (**fixed**)
   With '`DtoH_Clock`' = rise PS/2 bytes shift by one bit, as the start bit counts twice.
   - *Fix:* skip the first rising edge, close the frame at its last.
   - *Example:* 1C → 38
+  - *Status:* With '`DtoH_Clock`' set to 'rise' the bytes of the device are right.
 
 ### pxx1
 
-- **R251** `pxx1/pd.py:231` (open)
+- **R251** `pxx1/pd.py:231` (**fixed**)
   Two swapped nibbles spoil PXX1 channels 1, 3, 5 and 7.
   - *Fix:* nible\[3\] &lt;&lt; 8, nible\[0\] &lt;&lt; 4, nible\[1\].
   - *Example:* 1000 → 0910
+  - *Status:* The channels 1, 3, 5 and 7 show the right values. The order of the digits was
+    compared with the source code of OpenTX.
 
-- **R537** `pxx1/pd.py:125` (open)
+- **R537** `pxx1/pd.py:125` (**fixed**)
   About one PXX1 frame in 62 ends in 'Header error': a stuffed bit after the CRC is taken for
   data.
   - *Fix:* end unstuffing after it.
   - *Example:* CRC `0x121F`
+  - *Status:* If a stuffed 0 follows the CRC, it is left out, and the frame ends with 'Stop
+    Header'. The source code of OpenTX confirms that the transmitter sends this bit.
 
 ### qi
 
-- **R345** `qi/pd.py:162` (open)
+- **R345** `qi/pd.py:162` (**fixed**)
   Extended Identification packets kill the Qi decoder: % gets a list.
   - *Fix:* `tuple()`.
   - *Example:* Header 81h
+  - *Status:* The Extended Identification packet is shown, and decoding goes on after it.
 
-- **R581** `qi/pd.py:141` (open)
+- **R581** `qi/pd.py:141` (**fixed**)
   The Qi power class is shifted by 7.
   - *Fix:* >> 6.
   - *Example:* Class 1 → 0
+  - *Status:* The power class is shown right.
 
 ### rfm12
 
-- **R271** `rfm12/pd.py:166` (open)
+- **R271** `rfm12/pd.py:166` (**fixed**)
   RFM12 frequencies are wrong and raise an IndexError.
   - *Fix:* ((cmd\[0\] & `0xF`) &lt;&lt; 8) + cmd\[1\], without a third byte.
   - *Example:* A640 → 198, not 1600
+  - *Status:* The frequency command shows the value that is set.
 
-- **R286** `rfm12/pd.py:257` (open)
+- **R286** `rfm12/pd.py:257` (**fixed**)
   The first synchron pattern command ends the RFM12 decode.
   - *Fix:* set 'pattern' = cmd\[1\] (259 too), and swap its two branches.
   - *Example:* CED4 → NameError per byte
+  - *Status:* The synchron pattern command shows its pattern, and decoding goes on after it.
 
-- **R330** `rfm12/pd.py:477` (open)
+- **R330** `rfm12/pd.py:477` (**fixed**)
   A capture starting inside a byte, or one disturbed byte, shifts the rest in RFM12 and ST7735
   (`st7735/pd.py:134`), PS/2 (`ps2/pd.py:107`) and Ethernet auto-negotiation
   (`eth_an/pd.py:235`).
@@ -3647,37 +4809,55 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     - `st7735/pd.py:134` If the capture starts in the middle of a byte, every byte of the whole
       capture is decoded shifted. The decoder waits for clock edges only, so it does not see
       CS# go high while the clock rests, and the bit counter is never reset.
+  - *Status:*
+    - `eth_an/pd.py:235` fixed: Every pause between two bursts of link pulses resets the bit
+      counter, so one bad burst no longer spoils the rest.
+    - `ps2/pd.py:107` fixed: If the clock doesn't change for 100 microseconds within a byte,
+      the rest of this byte is given up. That covers bytes that were broken off and captures
+      that start within a byte.
+    - `rfm12/pd.py:477` fixed: Bytes of different CS# frames are no longer paired, so a cut
+      command doesn't shift those after it.
+    - `st7735/pd.py:134` fixed: The ST7735 decoder starts anew at every change of CS#. A
+      capture that starts inside a byte is right from the next frame on.
 
-- **R538** `rfm12/pd.py:311` (open)
+- **R538** `rfm12/pd.py:311` (**fixed**)
   RFM12 output power prints register bits, 'Relative power: 3B'.
   - *Fix:* '%.1fdB' % POWERS\[cmd\[1\] & 7\].
   - *Example:* 9853
+  - *Status:* The output power is shown in dB below the maximum.
 
-- **R582** `rfm12/pd.py:185` (open)
+- **R582** `rfm12/pd.py:185` (**fixed**)
   RFM12 pin 16 reads the wrong way round.
   - *Fix:* swap the texts.
   - *Example:* 94A0 → 'interrupt input'
+  - *Status:* The function of pin 16 is shown the right way round. The programming guide of the
+    RF12B confirms it.
 
-- **R583** `rfm12/pd.py:302` (open)
+- **R583** `rfm12/pd.py:302` (**fixed**)
   The RFM12 FSK deviation is 15 kHz too small.
   - *Fix:* (M + 1) \* 15.
   - *Example:* 9850 → 75kHz
+  - *Status:* The FSK deviation is (M + 1) \* 15 kHz, as in the programming guide of the RF12B.
 
 ### rgb_led_ws281x
 
-- **R192** `rgb_led_ws281x/pd.py:113` (open)
+- **R192** `rgb_led_ws281x/pd.py:113` (**fixed**)
   WS281x LEDs appear three or four times (137), most in wrong colours: `put()` is in the loop.
   - *Fix:* move it behind.
   - *Example:* One LED → 120000, 123400, 123456
+  - *Status:* Each LED gives one label with its right colour.
 
-- **R404** `rgb_led_ws281x/pd.py:152` (open)
+- **R404** `rgb_led_ws281x/pd.py:152` (**fixed**)
   SK6812 ones of 0.6 us read as 0: the ratio must exceed 0.5.
   - *Fix:* a threshold near 0.41, and the previous period for the last bit.
   - *Example:* White → 000000
+  - *Status:* A bit counts as 1 if it is high for more than 41 % of its time. The last bit
+    before a pause is measured against the length of the bit before it. SK6812 LEDs show the
+    right colours now.
 
 ### sbus_futaba
 
-- **R180** `sbus_futaba/pd.py:276` (open)
+- **R180** `sbus_futaba/pd.py:276` (**fixed**)
   Started within a message, or after one bad byte, the SBUS decoder shows only wrong values or
   nothing: it awaits an 'IDLE' packet no UART decoder sends.
   - *Fix:* detect the pause by the gap between frames.
@@ -3687,86 +4867,116 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
       silent for the whole capture or shows wrong channel values throughout. It resets itself
       only on 'IDLE' packets, which DSView's UART decoder never sends: one invalid UART byte
       sets self.failed for good, and the field counter is never aligned to a message again.
+  - *Status:* A gap of more than three bytes' time ends a message, so the decoder finds the
+    beginning of the next one after each pause. A message whose beginning is missing still
+    shows 'Unexpected header' and wrong values.
 
 ### sda2506
 
-- **R287** `sda2506/pd.py:106` (open)
+- **R287** `sda2506/pd.py:106` (**fixed**)
   From 2 MHz up, SDA2506 data is shifted one bit: the delay shrinks with the sample rate.
   - *Fix:* int(samplerate \* 2.5e-6).
   - *Example:* A5 → 4A at 4 MHz
+  - *Status:* The data line is read 2.5 microseconds after the falling clock edge at every
+    sample rate, but at least one sample after it. The data sheet could not be found, so the
+    2.5 are those in the old formula.
 
 ### sdcard_sd
 
-- **R442** `sdcard_sd/pd.py:386` (open)
+- **R442** `sdcard_sd/pd.py:386` (**fixed**)
   SDHC and SDXC card CSDs are labelled by the version 1.0 layout.
   - *Fix:* look at `CSD_STRUCTURE`.
   - *Example:* CMD9, card above 2 GB
+  - *Status:* The CSD of SDHC and SDXC cards is labelled by the layout of its version 2.0.
 
-- **R500** `sdcard_sd/pd.py:249` (open)
+- **R500** `sdcard_sd/pd.py:249` (**fixed**)
   SD CMD7's R1b answer is shown as R6.
   - *Fix:* `GET_RESPONSE_R1B`.
   - *Example:* Card status shown as card address, RCA
+  - *Status:* The answer to CMD7 is shown as R1B, with the status bits of the card.
 
-- **R501** `sdcard_sd/pd.py:570` (open)
+- **R501** `sdcard_sd/pd.py:570` (**fixed**)
   After a repeated CMD55 the application command is unknown.
   - *Fix:* treat CMD55 alike in ACMD mode.
   - *Example:* CMD55, CMD55, ACMD41 → 'CMD41 (Unknown)'
+  - *Status:* A repeated CMD55 counts as CMD55 again, so the application command after it is
+    recognized.
 
 ### sdcard_spi
 
-- **R139** `sdcard_spi/pd.py:228` (open)
+- **R139** `sdcard_spi/pd.py:228` (**fixed**)
   The SD card (SPI) decoder shows nothing after the first single-block read or write: `putc()`
   gets three arguments (234 too).
   - *Fix:* `putx()` with '{$}'.
   - *Example:* CMD17 → a TypeError per byte
+  - *Status:* Reading and writing a block (CMD17, CMD24) is shown with its address, and
+    decoding goes on after it. If the card refuses the command or sends an error token, the
+    decoder no longer waits for a data block.
 
-- **R382** `sdcard_spi/pd.py:201` (open)
+- **R382** `sdcard_spi/pd.py:201` (**fixed**)
   The SPI card's CSD is shifted unless exactly two FFh precede R1 and the token.
   - *Fix:* wait for FEh.
   - *Example:* FF, R1, FF, FF, FE
+  - *Status:* The decoder waits for the answer and for the start token FE and then takes the 16
+    bytes of the CSD. The answer to CMD9 is shown now, too.
 
-- **R463** `sdcard_spi/pd.py:332` (open)
+- **R463** `sdcard_spi/pd.py:332` (**fixed**)
   SD R1 address and parameter errors (336) never show: the mask of bit 4 was copied.
   - *Fix:* 1 &lt;&lt; 5 and 1 &lt;&lt; 6.
   - *Example:* R1 = `0x20`
+  - *Status:* Address errors and parameter errors in the answer of the card are shown, each by
+    its own bit.
 
-- **R612** `sdcard_spi/pd.py:342` (open)
+- **R612** `sdcard_spi/pd.py:342` (**fixed**)
   Once line 228 works, only the first SD block would be decoded.
   - *Fix:* reset `is_cmd17`, `is_cmd24` and the token flags after each block.
   - *Example:* CMD17, CMD17, CMD13
+  - *Status:* All marks of a data block are cleared after it, so every block is decoded, and so
+    are other commands between them.
 
 ### seven_segment
 
-- **R405** `seven_segment/pd.py:126` (open)
+- **R405** `seven_segment/pd.py:126` (**fixed**)
   Common-anode displays without DP end the decode with an IndexError.
   - *Fix:* read oldpins\[7\] only with `have_dp`.
   - *Example:* Digits 0 1 2
+  - *Status:* Displays with a common anode are decoded without the DP pin, too.
 
 ### sipi
 
-- **R613** `sipi/pd.py:175` (open)
+- **R613** `sipi/pd.py:175` (**fixed**)
   Short SIPI frames and read answers raise an IndexError, not a warning.
   - *Fix:* first compare `byte_idx` with the length, correct line 36.
   - *Example:* Hidden while LFAST fails
+  - *Status:* A SIPI frame that is too short for its command shows the warning 'CRC incomplete
+    or missing'. A read answer is decoded as header, four data bytes and CRC, as in NXP's
+    application note AN5134.
 
 ### smart qspi
 
-- **R145** `smart qspi/pd.py:352` (open)
+- **R145** `smart qspi/pd.py:352` (**fixed**)
   By default the Smart QSPI decoder drops single-line bytes, so ordinary commands show nothing.
   - *Fix:* decode them too, and fill qdata and ddata.
   - *Example:* 9F, 03 012345
+  - *Status:* Flash commands, addresses and data are decoded with every setting of
+    'TwoLinesMode', also with the default. The option now only decides about the rows 'Q-Data'
+    and 'D-Data'.
 
-- **R252** `smart qspi/pd.py:418` (open)
+- **R252** `smart qspi/pd.py:418` (**fixed**)
   Smart QSPI reads single-line data from IO0, not IO1, except for `READ_BYTE`.
   - *Fix:* test `READ_BYTE_CONTINUOUS` too.
   - *Example:* 9F → 00 00 00
+  - *Status:* Data that the flash sends on one line is read from IO1 for every command. If IO1
+    is not connected, no read data is shown.
 
-- **R305** `smart qspi/pd.py:437` (open)
+- **R305** `smart qspi/pd.py:437` (**fixed**)
   Smart QSPI keeps the first address size until DSView restarts.
   - *Fix:* use a local variable, not a shared object.
   - *Example:* 6B, B7, 6B → only 24 address bits
+  - *Status:* The address size is worked out anew for each command. It is no longer stored in
+    the table that all commands and all decoders share.
 
-- **R311** `smart qspi/pd.py:350` (open)
+- **R311** `smart qspi/pd.py:350` (**fixed**)
   With only two data lines Smart QSPI drops flash answers in which IO1 changes, and quad
   commands end it with an IndexError (426).
   - *Fix:* use self.spiModeSet, and skip bytes with an empty list.
@@ -3779,76 +4989,105 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     - `smart qspi/pd.py:426` The Smart QSPI decoder stops with IndexError at a quad command
       (6B, 32, EB and others) if IO2 and IO3 are not connected. qdata is filled only when all
       four lines are there (line 356).
+  - *Status:*
+    - `smart qspi/pd.py:350` fixed: With two data lines the answers of the flash are shown in
+      every mode. With IO0 alone, commands, addresses and written data are shown.
+    - `smart qspi/pd.py:426` fixed: If the lines of a quad command are not all connected, its
+      data is left out, and decoding goes on with the next command.
 
-- **R443** `smart qspi/pd.py:395` (open)
+- **R443** `smart qspi/pd.py:395` (**fixed**)
   Extra bytes of a flash frame decode as new commands.
   - *Fix:* one command per CS# frame.
   - *Example:* 01 00 02 → 'Page Program'
+  - *Status:* If CS# is connected, only the first byte of a frame is taken for a command.
+    Further bytes are shown as data, for example the second byte of 'Write Status Register'.
 
-- **R464** `smart qspi/pd.py:96` (open)
+- **R464** `smart qspi/pd.py:96` (**fixed**)
   Flash command 94h decodes wrong.
   - *Fix:* declare its address QUAD, not DUAL.
   - *Example:* IDs missing
+  - *Status:* Flash command 94h is decoded with its address on four lines, and its IDs are
+    shown.
 
-- **R539** `smart qspi/pd.py:434` (open)
+- **R539** `smart qspi/pd.py:434` (**fixed**)
   'Read Unique ID' shows no ID: the condition lacks the dummy lengths line 439 sets.
   - *Fix:* add both, and line 418.
   - *Example:* 4B, four dummy bytes
+  - *Status:* 'Read Unique ID' shows the dummy cycles and the ID, also in the mode with 4
+    address bytes.
 
 ### spdif
 
-- **R223** `spdif/pd.py:362` (open)
+- **R223** `spdif/pd.py:362` (**fixed**)
   A dropout ends the S/PDIF decode with a ValueError: type 2 pulses reach int(sam, 2) (282-286,
   364, 366 too).
   - *Fix:* drop the subframe.
   - *Example:* 40 UI pause
+  - *Status:* A pulse that is too long within a subframe drops only this subframe, and decoding
+    goes on at the next preamble.
 
-- **R234** `spdif/pd.py:129` (open)
+- **R234** `spdif/pd.py:129` (**fixed**)
   A click before an S/PDIF signal spoils the decode or ends it with a ZeroDivisionError.
   - *Fix:* learn pulse lengths only near 1:2:3, not once from anything.
   - *Example:* Click, silence, signal
+  - *Status:* The pulse lengths are accepted only if they are close to 1:2:3, otherwise
+    learning starts again. Lengths that differ by one sample count as equal, which also cures
+    whole signals sampled at 20 and 25 MHz.
 
-- **R269** `spdif/pd.py:363` (open)
+- **R269** `spdif/pd.py:363` (**fixed**)
   S/PDIF 'Sample' and 'Aux' are bit-reversed, and 'Sample' includes the aux bits.
   - *Fix:* take both from `sam_rot`.
   - *Example:* 12345h → `0x8a2c48`
+  - *Status:* 'Aux' and 'Sample' have their bits in the right order, and 'Sample' no longer
+    contains the aux bits.
 
-- **R297** `spdif/pd.py:138` (open)
+- **R297** `spdif/pd.py:138` (**fixed**)
   The S/PDIF bitrate is in bit/s and Hz, not as labelled, and 2 to 11 % too high.
   - *Fix:* clocks\[2\] + 1, and divide with decimals.
   - *Example:* 48 kHz → '3351272 Mbit/s (=> 52363 kHz)'
+  - *Status:* The label shows for example '3.072 Mbit/s (=> 48.000 kHz)'. It is computed from
+    all pulses that the decoder saw while it learned the lengths, because the length of a
+    single pulse can be more than 8 % off.
 
-- **R419** `spdif/pd.py:141` (open)
+- **R419** `spdif/pd.py:141` (**fixed**)
   The S/PDIF bitrate label can cover the whole capture.
   - *Fix:* clamp its negative end.
   - *Example:* Signal from the start, about 25 MHz
+  - *Status:* The bitrate label ends where the first preamble begins.
 
 ### spi_tpm
 
-- **R280** `spi_tpm/pd.py:223` (open)
+- **R280** `spi_tpm/pd.py:223` (**fixed**)
   TPM reads are cut or missing if wait bytes are not exactly 00 or FE.
   - *Fix:* test bit 0, miso & 1, not whole bytes (196 too).
   - *Example:* Header answered FF FF FF FE → wrong data
+  - *Status:* Only bit 0 of the last header byte and of a wait byte decides about wait states,
+    as in the Linux driver. The option for the TPM version now only selects the names of the
+    registers.
 
-- **R477** `spi_tpm/pd.py:285` (open)
+- **R477** `spi_tpm/pd.py:285` (**fixed**)
   A second BitLocker key is shown as the first.
   - *Fix:* clear self.vmk when a header is found.
   - *Example:* Two unseals in one capture
+  - *Status:* A second BitLocker key is shown with its own value at its own place.
 
-- **R558** `spi_tpm/pd.py:287` (open)
+- **R558** `spi_tpm/pd.py:287` (**fixed**)
   A BitLocker key read last is not shown.
   - *Fix:* print it at the 32nd byte, not the 33rd.
   - *Example:* Capture ends after it
+  - *Status:* The BitLocker key is shown as soon as its 32nd byte is read.
 
 ### spiflash
 
-- **R174** `spiflash/pd.py:378` (open)
+- **R174** `spiflash/pd.py:378` (**fixed**)
   Flash command D7h's status bytes are never shown: a misplaced parenthesis raises a TypeError
   (short writes in `mrf24j40/pd.py:108` too).
   - *Fix:* pass '@%02x' as its own list item.
   - *Example:* AT45DB polled → a logged error per byte
+  - *Status:* The status bytes of flash command D7h are shown, and short writes to the MRF24J40
+    as well.
 
-- **R197** `spiflash/pd.py:125` (open)
+- **R197** `spiflash/pd.py:125` (**fixed**)
   Without the optional MISO, four SPI decoders fail on missing replies: SPI flash after the
   first read, `rfm12/pd.py:263`, 366, 470, `ade77xx/pd.py:122`, 126 and `adxl345/pd.py:368`.
   - *Fix:* handle None, and reset the state before anything can raise.
@@ -3870,14 +5109,26 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
       ('%02x' % None, line 518) before it is cleared here, so it fails again at every CS# edge
       and the state is never reset. A D7h command without data makes the next transaction
       unreadable in the same way.
+  - *Status:*
+    - `ade77xx/pd.py:126` fixed: Writes of 16 and 24 bits are shown without MISO. A read
+      without MISO shows the name of the register without a value.
+    - `adxl345/pd.py:368` fixed: Register writes are decoded if MISO is not connected. A read
+      then shows only the command and the address.
+    - `rfm12/pd.py:366` fixed: Without MISO the command is shown without its reply, and
+      decoding goes on, also after unknown commands.
+    - `spiflash/pd.py:125` fixed: Without MISO all commands are shown, with '--' in place of
+      the bytes that the flash sent. The state is reset at every CS# edge, whatever happened
+      before.
 
-- **R247** `spiflash/pd.py:204` (open)
+- **R247** `spiflash/pd.py:204` (**fixed**)
   Read identification (9Fh) misnames the flash chip: the RDID density code is looked up as RES
   code.
   - *Fix:* compare the first three bytes of `rdid_id`.
   - *Example:* MX25L1605D → 'MX25L3205D'
+  - *Status:* Read identification compares the three ID bytes with those of all listed chips,
+    whatever chip is selected. Chips that are not listed are 'Unknown'.
 
-- **R259** `spiflash/pd.py:545` (open)
+- **R259** `spiflash/pd.py:545` (**fixed**)
   After an unknown flash command or extra ID bytes, later bytes decode as new commands.
   - *Fix:* ignore them, and keep the state while CS# is low (210, 455, 488 too).
   - *Example:* 52 01 80 00 → 'Write status register'
@@ -3888,29 +5139,43 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     - `spiflash/pd.py:545` After a flash command that the decoder does not know, the address
       and data bytes of the same CS# frame are decoded as new commands, so commands appear that
       were never sent. The state is cleared here while CS# is still low.
+  - *Status:*
+    - `spiflash/pd.py:210` fixed: Bytes after the last ID byte or after an erase command are
+      ignored until CS# changes. Without CS# the next byte still counts as a command, as
+      before.
+    - `spiflash/pd.py:545` fixed: After an unknown flash command the rest of its CS# frame is
+      ignored.
 
-- **R281** `spiflash/pd.py:405` (open)
+- **R281** `spiflash/pd.py:405` (**fixed**)
   Empty handlers hide block erase (D8h) and eight other flash commands.
   - *Fix:* show at least the name.
   - *Example:* WREN, D8 01 00 00 → only 'Write enable'
+  - *Status:* The nine commands show at least their name. Block erase (D8h) is decoded like
+    sector erase, with its address and the number of the block.
 
-- **R298** `spiflash/pd.py:297` (open)
+- **R298** `spiflash/pd.py:297` (**fixed**)
   Page programs through a buffer (82h, 85h) are lost before another command: `es_cmd` does not
   exist yet.
   - *Fix:* use `putx()`, without the warning for chips lacking write enable.
   - *Example:* 82h first → repeated six times
+  - *Status:* Programming through a buffer (82h, 85h) is decoded from the first command on. The
+    warning about a missing WREN no longer appears for the AT45DB161E, because this chip has no
+    such command.
 
-- **R420** `spiflash/pd.py:520` (open)
+- **R420** `spiflash/pd.py:520` (**fixed**)
   In ascii format flash data stops at its first zero byte.
   - *Fix:* replace unprintable characters.
   - *Example:* 41 42 00 43 → 'AB'
+  - *Status:* Characters that can't be printed are shown as \[00\] and so on, so the text is no
+    longer cut off at a zero byte.
 
-- **R478** `spiflash/pd.py:269` (open)
+- **R478** `spiflash/pd.py:269` (**fixed**)
   A one-byte status register write is missing in the Commands row.
   - *Fix:* label it when CS# goes high.
   - *Example:* 01 1C → only the field shows
+  - *Status:* Writing one byte to the status register is also shown in the row of the commands.
 
-- **R509** `spiflash/pd.py:227` (open)
+- **R509** `spiflash/pd.py:227` (**fixed**)
   SPI flash status polls are listed once per data byte (246 too), SD card CMD9 20 times
   (`sdcard_spi/pd.py:192`).
   - *Fix:* list each once.
@@ -3922,72 +5187,97 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     - `spiflash/pd.py:227` Polling the status register in one transaction lists the command
       once for every byte, each label on top of the others. `putc()` is called for every status
       byte with a later end; line 246 does the same.
+  - *Status:*
+    - `sdcard_spi/pd.py:192` fixed: CMD9 is listed once.
+    - `spiflash/pd.py:227` fixed: Reading a status register is listed once for each CS# frame,
+      however many bytes are read.
 
-- **R559** `spiflash/pd.py:386` (open)
+- **R559** `spiflash/pd.py:386` (**fixed**)
   A missing WREN is not reported for the second erase or program: writestate stays 1.
   - *Fix:* clear it after SE, CE, PP and WRSR.
   - *Example:* WREN, PP, SE without polling
+  - *Status:* Each erase, program and status register write uses up the WREN before it, so the
+    next one without WREN gets the warning. Page programs are checked too, except for the
+    AT45DB161E, which has no WREN.
 
-- **R599** `spiflash/pd.py:394` (open)
+- **R599** `spiflash/pd.py:394` (**fixed**)
   Sector 1 is shown as 'Erase sector 4096', its address.
   - *Fix:* divide by `sector_size`.
   - *Example:* 20 00 10 00
+  - *Status:* The label shows the number of the sector, not its address. It counts sectors of 4
+    KB, which is what this command erases on every listed chip that has it.
 
 ### ssi32
 
-- **R421** `ssi32/pd.py:87` (open)
+- **R421** `ssi32/pd.py:87` (**fixed**)
   SSI32 messages shorter than their size byte says raise an IndexError and are lost (92 too).
   - *Fix:* limit the index.
   - *Example:* Slave silent, MISO at FF
+  - *Status:* An SSI32 message whose size byte is larger than the message is shown. Its box
+    ends at the message's last byte.
 
 ### st25r39xx_spi
 
-- **R600** `st25r39xx_spi/pd.py:353` (not certain, open)
+- **R600** `st25r39xx_spi/pd.py:353` (not certain, **fixed**)
   Chained direct commands of the ST25R3916 read 'Excess byte'.
   - *Fix:* take a byte after one as a new command.
   - *Example:* C2 DB C6 in one frame
+  - *Status:* After an ST25R3916 direct command, a further command, register access or FIFO
+    access in the same frame is read as such. This holds for the commands that ST's data sheet
+    (DS12484, table 13) marks as chainable. After the others a further byte is still 'Excess
+    byte'.
 
 ### st7789
 
-- **R214** `st7789/pd.py:249` (open)
+- **R214** `st7789/pd.py:249` (**fixed**)
   In SPI mode 3 the ST7789 decoder swaps commands and data: it reads D/C at the falling edge
   after the byte (`st7735/pd.py:155` too).
   - *Fix:* at the eighth rising edge.
   - *Example:* Mode 3 driver → no commands shown
+  - *Status:* The ST7789 and ST7735 decoders read the D/C line at the rising clock edge, as the
+    display does. SPI mode 3 is decoded correctly, including the last byte of each frame.
 
-- **R299** `st7789/pd.py:215` (open)
+- **R299** `st7789/pd.py:215` (**fixed**)
   ST7789 data in its own CS# frame joins the next command.
   - *Fix:* keep the command over CS# changes, and add an `end()`.
   - *Example:* \[2A\] \[11 12\] \[2B\] → '`RASET(2B)`: 11 12'
+  - *Status:* The ST7789 decoder keeps a command while CS# is high, so data in a frame of its
+    own stays with its command. The last command is put out at the end of the capture.
 
 ### swd
 
-- **R392** `swd/pd.py:316` (open)
+- **R392** `swd/pd.py:316` (**fixed**)
   Banked SWD registers such as TARGETID are named CTRL/STAT or DLCR: only one of four bank bits
   is kept.
   - *Fix:* data & `0xF`, and add the names.
   - *Example:* SELECT = 2, read address 4
+  - *Status:* All 4 bits of the SWD register bank are kept. The registers are named CTRL/STAT,
+    DLCR, TARGETID, DLPIDR and EVENTSTAT, other banks RESERVED.
 
-- **R422** `swd/pd.py:275` (open)
+- **R422** `swd/pd.py:275` (**fixed**)
   With overrun detection, SWD data after a WAIT or FAULT is shifted one bit.
   - *Fix:* reset the turnaround only in the else branch.
   - *Example:* WAIT on a write: `0xAAAAAAAA` → `0x55555555`
+  - *Status:* With overrun detection on, SWD data after a WAIT or FAULT answer is read at the
+    right position.
 
-- **R447** `swd/pd.py:244` (open)
+- **R447** `swd/pd.py:244` (**fixed**)
   SWD requests with wrong parity look good: the result is never used.
   - *Fix:* show it.
   - *Example:* Inverted parity → only 'NOREPLY'
+  - *Status:* An SWD request with a wrong parity bit gets ', parity error' after its name.
 
 ### swim
 
-- **R518** `swim/pd.py:257` (not certain, open)
+- **R518** `swim/pd.py:257` (not certain, **fixed**)
   The SWIM enter sequence is missed unless exact to 2 samples.
   - *Fix:* allow a few percent.
   - *Example:* Periods 0.04 % longer at 24 MHz
+  - *Status:* The periods of the SWIM enter sequence may now differ by 5 %.
 
 ### tca6408a
 
-- **R131** `tca6408a/pd.py:65` (open)
+- **R131** `tca6408a/pd.py:65` (**fixed**)
   The TCA6408A and PCA9571 (`pca9571/pd.py:63`) decoders never start and hide the I2C rows:
   this library lacks srd.`OUTPUT_LOGIC`.
   - *Fix:* remove that output, or add the type.
@@ -3996,29 +5286,40 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     - `pca9571/pd.py:63` The PCA9571 decoder never starts, and the I2C decoder below it shows
       nothing either. `start()` registers srd.`OUTPUT_LOGIC`, which DSView's library doesn't
       have. `tca6408a/pd.py:65` has the same line.
+  - *Status:* The library now has the output type `OUTPUT_LOGIC`, so TCA6408A and PCA9571 start
+    and show their rows, and those of I2C below them. The program does not show the logic
+    output itself.
 
 ### tdm_audio
 
-- **R239** `tdm_audio/pd.py:50` (open)
+- **R239** `tdm_audio/pd.py:50` (**fixed**)
   Since 1.3.2, TDM in DSP mode A is read one bit early by default.
   - *Fix:* default to 'second edge', as before.
   - *Example:* 1111 2222 → 0888 9111
+  - *Status:* A newly added TDM decoder starts with 'second edge' again, so signals in DSP mode
+    A are right by default. Saved sessions keep their setting. For the other format 'first
+    edge' must now be chosen.
 
 ### tlc5620
 
-- **R479** `tlc5620/pd.py:45` (open)
+- **R479** `tlc5620/pd.py:45` (**fixed**)
   The TLC5620 decoder shows nothing without LOAD, an optional channel.
   - *Fix:* require it.
   - *Example:* CLK and DATA only
+  - *Status:* LOAD is a required channel of the TLC5620 decoder now, so DSView asks for it
+    instead of showing nothing.
 
 ### ufcs
 
-- **R224** `ufcs/pd.py:508` (open)
+- **R224** `ufcs/pd.py:508` (**fixed**)
   UFCS packets with a byte AAh, even as CRC, are never decoded.
   - *Fix:* take AAh as a start only between packets or after a pause.
   - *Example:* Source info, 4.26 V
+  - *Status:* The byte AAh inside a UFCS packet, also as its CRC, no longer starts a new
+    packet. After a pause longer than a byte it does, so a packet that was cut short does not
+    swallow the next one.
 
-- **R275** `ufcs/pd.py:287` (open)
+- **R275** `ufcs/pd.py:287` (**fixed**)
   UFCS device info, refuse, verify request and response messages show only a label and log an
   error, through undefined or wrong names (287-293, 368, 387, 393) and formats (380, 460).
   - *Fix:* use the variables set there; read a response's random number after its 32 encrypted
@@ -4036,23 +5337,36 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     - `ufcs/pd.py:393` UFCS verify response messages show no data. id is Python's built-in
       function here, and '%08x' % d on line 460 raises a TypeError. The offsets are wrong too:
       the answer has 32 encrypted bytes before the random number, and only 8 are skipped.
+  - *Status:*
+    - `ufcs/pd.py:287` fixed: UFCS device info shows the vendor, the protocol chip, and the
+      hardware and software versions.
+    - `ufcs/pd.py:368` fixed: The reason in a UFCS refuse message is shown.
+    - `ufcs/pd.py:387` fixed: UFCS verify requests show the key ID and all 16 bytes of the
+      random number.
+    - `ufcs/pd.py:393` fixed: UFCS verify responses show the 32 encrypted bytes and the 16
+      bytes of the random number after them.
 
-- **R371** `ufcs/pd.py:133` (open)
+- **R371** `ufcs/pd.py:133` (**fixed**)
   A UFCS 'Bad CRC' is drawn over the whole capture, in the wrong row.
   - *Fix:* use bytepos\[0\]\[0\] to `es_block`, class 5.
   - *Example:* PING, wrong CRC
+  - *Status:* The UFCS warning 'Bad CRC' is drawn over the faulty packet, in the Warnings row.
 
-- **R393** `ufcs/pd.py:520` (open)
+- **R393** `ufcs/pd.py:520` (**fixed**)
   UFCS vendor messages decode as control messages with a wrong CRC: type 2 gets 4 bytes.
   - *Fix:* read vendor ID, length and data.
   - *Example:* Header 200A, vendor 1234h
+  - *Status:* UFCS vendor messages are read with their vendor ID, length and data.
 
-- **R423** `ufcs/pd.py:349` (open)
+- **R423** `ufcs/pd.py:349` (**fixed**)
   UFCS error info shows 15 digits, not the errors.
   - *Fix:* use the prepared texts for the set bits.
   - *Example:* Overcurrent → no 'OCP NG'
+  - *Status:* UFCS error info names the errors that are set. Bits 9 and 10 are now called
+    'Input OVP' and 'Input UVP', because the published kernel driver assigns them to the input
+    voltage.
 
-- **R549** `ufcs/pd.py:514` (open)
+- **R549** `ufcs/pd.py:514` (**fixed**)
   Captures starting mid-frame begin with false data: UFCS, S/PDIF (`spdif/pd.py:311`), TDM
   (`tdm_audio/pd.py:66`).
   - *Fix:* ignore all before the first start mark, clear leftovers.
@@ -4068,41 +5382,59 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     - `ufcs/pd.py:514` A capture that starts in the middle of a UFCS packet begins with a
       packet that does not exist, and with a CRC warning over the whole time line. Bytes are
       collected even if no AAh was seen before.
+  - *Status:*
+    - `spdif/pd.py:311` fixed: Bits that are left over from a wrong start are dropped at each
+      preamble, so the first subframe shown is right.
+    - `tdm_audio/pd.py:66` fixed: If the frame sync is already high when the capture starts,
+      the TDM decoder waits for the next frame. A frame that starts exactly with the capture is
+      left out too, because the two cases look the same.
+    - `ufcs/pd.py:514` fixed: UFCS bytes before the first start byte AAh are ignored.
 
 ### usb_power_delivery
 
-- **R296** `usb_power_delivery/pd.py:504` (open)
+- **R296** `usb_power_delivery/pd.py:504` (**fixed**)
   USB PD cable plug messages show the wrong sender: header bits 8 and 5 are read as for SOP.
   - *Fix:* use the SOP kind found.
   - *Example:* Discover Identity on SOP' → 'SNK'
+  - *Status:* Messages to and from the cable plug are labelled 'Port' and 'Cable'. They have
+    the neutral class 'Packet Type' instead of source or sink.
 
-- **R320** `usb_power_delivery/pd.py:314` (open)
+- **R320** `usb_power_delivery/pd.py:314` (**fixed**)
   USB PD requests show amperes for a battery supply, watts for a variable one.
   - *Fix:* test mark == 1 for watts.
   - *Example:* 45 W, battery PDO → '1.8A'
+  - *Status:* USB PD requests for a battery supply are shown in watts, those for a variable
+    supply in amperes.
 
-- **R321** `usb_power_delivery/pd.py:337` (open)
+- **R321** `usb_power_delivery/pd.py:337` (**fixed**)
   After `Sink_Capabilities`, USB PD requests show voltages from the sink's list.
   - *Fix:* store only the source's PDOs.
   - *Example:* `Get_Sink_Cap` after the contract, request for object 2
+  - *Status:* Only the source's list of supplies is stored, so requests are no longer explained
+    with the sink's list.
 
-- **R414** `usb_power_delivery/pd.py:311` (open)
+- **R414** `usb_power_delivery/pd.py:311` (**fixed**)
   USB PD AVS request voltages read 20 % too low: they use the 20 mV steps of PPS.
   - *Fix:* use 25 mV for APDO subtype 10b.
   - *Example:* 15 V 3 A → '12V 3A'
+  - *Status:* Requests for an adjustable supply (AVS) are computed with steps of 25 mV. AVS
+    offers are shown with their voltages and currents instead of 'Reserved APDO'.
 
-- **R415** `usb_power_delivery/pd.py:402` (open)
+- **R415** `usb_power_delivery/pd.py:402` (**fixed**)
   A sink's fast role swap current is wrong.
   - *Fix:* compare the 2-bit field, (pdo >> 23) & 3, not single flags.
   - *Example:* 01b → '3.0 A' and 'default power'
+  - *Status:* A sink's fast role swap current is read as one value of two bits.
 
-- **R416** `usb_power_delivery/pd.py:497` (open)
+- **R416** `usb_power_delivery/pd.py:497` (**fixed**)
   EPR requests spoil the stored supply list.
   - *Fix:* store the PDO copy before the request is explained, at the position from data\[0\],
     not as number 2.
   - *Example:* Request for object 10 → later ones for 2 are wrong
+  - *Status:* An EPR request is explained with the copy of the offer that it contains. The copy
+    is stored under the number in the request.
 
-- **R444** `usb_power_delivery/pd.py:571` (open)
+- **R444** `usb_power_delivery/pd.py:571` (**fixed**)
   Truncated USB PD packets give a false SOFT RESET, or an IndexError for extended messages
   (699): `get_short()` silently returns `0x0BAD`.
   - *Fix:* return None, stop and warn 'Truncated'.
@@ -4115,13 +5447,20 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     - `usb_power_delivery/pd.py:699` A cut-off extended message ends the USB PD decode with an
       IndexError. `get_short()` does not advance idx when the packet is too short, but this
       line steps back over all the words as if they had been read, so idx becomes negative.
+  - *Status:*
+    - `usb_power_delivery/pd.py:571` fixed: A USB PD packet that breaks off in its header only
+      gets the warning 'Truncated'.
+    - `usb_power_delivery/pd.py:699` fixed: A cut-off extended USB PD message ends with the
+      warning 'Truncated', and the next packet is shown.
 
-- **R446** `usb_power_delivery/pd.py:437` (open)
+- **R446** `usb_power_delivery/pd.py:437` (**fixed**)
   Extended USB PD messages list payload bytes as 2 1 4 3 (444 too).
   - *Fix:* low byte first, by message type.
   - *Example:* Unreadable `Manufacturer_Info`
+  - *Status:* The payload of extended USB PD messages is listed in the order in which it was
+    sent. Vendor and product IDs, and the supplies in EPR lists, are shown as numbers.
 
-- **R470** `usb_power_delivery/pd.py:765` (open)
+- **R470** `usb_power_delivery/pd.py:765` (**fixed**)
   At very low sample rates the USB PD (below 1 kHz) and caliper (`caliper/pd.py:88`, 50 Hz)
   decoders skip 0 samples and never end, freezing DSView at the next capture.
   - *Fix:* max(1, ...).
@@ -4134,67 +5473,88 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
       uses more and more memory, and DSView hangs when the decode is stopped. The skip is
       int(samplerate / 1000) = 0, so `wait()` returns the same sample for ever and each turn
       adds a bit.
+  - *Status:*
+    - `caliper/pd.py:88` fixed: The timeout is at least one sample, so decoding always ends.
+    - `usb_power_delivery/pd.py:765` fixed: The USB PD decoder also comes to an end on captures
+      below 1 kHz.
 
-- **R515** `usb_power_delivery/pd.py:697` (open)
+- **R515** `usb_power_delivery/pd.py:697` (**fixed**)
   Unchunked extended USB PD messages give 'Bad CRC', as their object count is 0.
   - *Fix:* use the Data Size field.
   - *Example:* `Source_Cap_Extended`, chunked = 0
+  - *Status:* Unchunked extended USB PD messages are read with the length given in their own
+    header.
 
-- **R516** `usb_power_delivery/pd.py:698` (open)
+- **R516** `usb_power_delivery/pd.py:698` (**fixed**)
   Extended USB PD messages list code symbols twice.
   - *Fix:* read the CRC with rec=False.
   - *Example:* Status message → 65 labels for 41 symbols
+  - *Status:* Each code symbol of an extended USB PD message is listed once.
 
 ### usb_request
 
-- **R278** `usb_request/pd.py:344` (open)
+- **R278** `usb_request/pd.py:344` (**fixed**)
   A transfer without handshake leaves the USB request decoder in 'DATA RECEIVED', mixing up the
   next ones.
   - *Fix:* close it when a token arrives.
   - *Example:* Isochronous IN, then a control transfer
+  - *Status:* A USB transfer without an answer is closed when the next token arrives and is
+    shown with 'no handshake'. The transfers after it are right. An isochronous transfer and a
+    lost answer look the same on the bus, so both get this text.
 
-- **R390** `usb_request/pd.py:308` (open)
+- **R390** `usb_request/pd.py:308` (**fixed**)
   With 'first-ack', USB IN transfers without data are missing: `ss_data` is None.
   - *Fix:* fall back to ss.
   - *Example:* Zero-length IN with ACK, IN with STALL
+  - *Status:* With 'first-ack', USB IN transfers without data are shown too. Their box starts
+    at the token.
 
 ### usb_signalling
 
-- **R391** `usb_signalling/pd.py:296` (open)
+- **R391** `usb_signalling/pd.py:296` (**fixed**)
   Behind a full-speed hub, low-speed answers show as bit stuff errors.
   - *Fix:* after each packet accept low speed too, not only full speed.
   - *Example:* PRE + SETUP → unreadable ACK
+  - *Status:* Once a hub's PRE packet was seen, the decoder measures the start of each packet.
+    It then also reads the low-speed answers of the device, which come without a PRE.
 
 ### xfp
 
-- **R279** `xfp/pd.py:123` (open)
+- **R279** `xfp/pd.py:123` (**fixed**)
   XFP reads decode right only from address 0.
   - *Fix:* take the start index from the host's DATA WRITE.
   - *Example:* 16 bytes from 148 → labelled 0 to 15
+  - *Status:* The XFP decoder follows the memory address that the host writes, and page selects
+    that the host writes. Other devices on the bus are ignored.
 
-- **R322** `xfp/pd.py:170` (open)
+- **R322** `xfp/pd.py:170` (**fixed**)
   The XFP laser bias current always reads 0.0 or 0.1 mA: amperes are labelled mA.
   - *Fix:* value / 500.0.
   - *Example:* 60 mA → 0.1 mA
+  - *Status:* The laser bias current of XFP modules is shown in mA (2 uA per count).
 
-- **R370** `xfp/pd.py:216` (open)
+- **R370** `xfp/pd.py:216` (**fixed**)
   XFP auxiliary monitor limits raise a TypeError and are lost, and the next field reads old
   bytes: the name is formatted as a number.
   - *Fix:* self.annotate(name, '%d' % value, ...).
   - *Example:* Any AUX limit but 0
+  - *Status:* All limits of the auxiliary monitors are shown.
 
-- **R417** `xfp/pd.py:320` (open)
+- **R417** `xfp/pd.py:320` (**fixed**)
   The XFP 'Serial encoding support' list stops at the first 0 bit.
   - *Fix:* move the shift out of the if.
   - *Example:* Byte 139 = 40h → empty list
+  - *Status:* All encodings of XFP byte 139 are listed.
 
-- **R517** `xfp/pd.py:389` (open)
+- **R517** `xfp/pd.py:389` (**fixed**)
   Non-ASCII XFP text or a blank date spoils the next field too: the exception skips
   `buf.clear()` (407, 412, 447-456).
   - *Fix:* errors='replace', clear in a finally.
   - *Example:* Vendor name of FFh bytes
+  - *Status:* XFP texts that are not ASCII are shown with replacement characters. A blank date
+    is left out. The field after them is right.
 
-- **R550** `xfp/pd.py:197` (open)
+- **R550** `xfp/pd.py:197` (**fixed**)
   Misplaced boxes: XFP limits and vendor text (158 too), RFM12 (`rfm12/pd.py:134`, 328), EM4305
   login password (`em4305/pd.py:264`), TDM channel 0 (`tdm_audio/pd.py:124`), SDA2506 bits
   (`sda2506/pd.py:107`), 1-Wire recovery warning (`onewire_link/pd.py:243`).
@@ -4222,30 +5582,50 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
       each other at byte 224. cnt is the position of the first byte and i is not added.
     - `xfp/pd.py:197` The XFP alarm and warning limits are drawn one byte too early. `cnt_idx`
       is self.cnt - `len(data)`, one less than the index of the first byte.
+  - *Status:*
+    - `em4305/pd.py:264` fixed: The box "Login password" of the EM4305 lies over the bits of
+      the password.
+    - `onewire_link/pd.py:243` fixed: The warning about a short recovery time covers that time,
+      and its two texts are separate.
+    - `rfm12/pd.py:134` fixed: Both labels stand at the bits that they describe.
+    - `sda2506/pd.py:107` fixed: The box of a data bit reaches to the next rising clock edge,
+      and a clock edge right after CE# is no longer lost.
+    - `tdm_audio/pd.py:124` fixed: The box of TDM channel 0 starts at the frame sync, not in
+      the unused clocks before it.
+    - `xfp/pd.py:158` fixed: Each vendor-specific character of an XFP module is drawn over its
+      own byte.
+    - `xfp/pd.py:197` fixed: The XFP alarm and warning limits are drawn over their own two
+      bytes.
 
-- **R556** `xfp/pd.py:326` (open)
+- **R556** `xfp/pd.py:326` (**fixed**)
   XFP bit rates read GB/s, not Gb/s (331 too).
   - *Fix:* 'Gb/s'.
   - *Example:* 9.9 Gb/s → '9.900 GB/s'
+  - *Status:* XFP bit rates are labelled Gb/s.
 
-- **R557** `xfp/pd.py:375` (open)
+- **R557** `xfp/pd.py:375` (**fixed**)
   XFP copper cable lengths are doubled, though byte 146 counts metres.
   - *Fix:* remove the \* 2.
   - *Example:* 100 → '200 m'
+  - *Status:* The copper cable length of an XFP module is shown in metres and no longer
+    doubled.
 
 ### xy2-100
 
-- **R213** `xy2-100/pd.py:169` (open)
+- **R213** `xy2-100/pd.py:169` (**fixed**)
   All positions in 18-bit XY2-100 frames are wrong: bits 3 to 18 are read, not 1 to 18.
   - *Fix:* self.bits\[1:19\].
   - *Example:* 1234 → 4936
+  - *Status:* 18-bit positions are read from bits 1 to 18 and are right.
 
 ### z80
 
-- **R418** `z80/pd.py:325` (open)
+- **R418** `z80/pd.py:325` (**fixed**)
   EX (SP),HL and EX (SP),IX/IY show wrong values and swallow the next instruction.
   - *Fix:* read twice, then write twice, as the Z80 does (343, `tables.py:285` and 788).
   - *Example:* EX (SP),HL then INC A
+  - *Status:* EX (SP),HL and EX (SP),IX/IY show the two bytes read and the two bytes written,
+    and the next instruction is no longer swallowed.
 
 ## Nits: USB devices (libsigrok4DSL) (6)
 
@@ -4253,37 +5633,47 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
   Each switch to a mode with fewer channels leaks the removed ones.
   - *Fix:* free them once the signals are rebuilt.
   - *Example:* 16 to 8 channels → 8 objects lost
+  - *Status:* Freeing the removed channels here could crash the program. A new channel mode
+    takes effect as soon as it is picked in the Options dialog, and after Cancel the view still
+    points to the old channels. The leak is a few hundred bytes per switch. The main program
+    would first have to rebuild its view in every case.
 
-- **R617** `libsigrok4DSL/lib_main.c:582` (open)
+- **R617** `libsigrok4DSL/lib_main.c:582` (**fixed**)
   Without a device `ds_get_actived_device_mode_list()` logs it, then reads through NULL.
   - *Fix:* return NULL there.
   - *Example:* Called before `ds_active_device()`, never by DSView
+  - *Status:* Without a device `ds_get_actived_device_mode_list()` returns NULL.
 
-- **R618** `libsigrok4DSL/hardware/DSL/dslogic.c:469` (open)
+- **R618** `libsigrok4DSL/hardware/DSL/dslogic.c:469` (**fixed**)
   Each scan leaks a reference to every USB device (`dscope.c:384`, `usb.c:141` and 208,
   `hwdriver.c:424` too).
   - *Fix:* own it in the instance, free the lists with 1.
   - *Example:* Unplugged devices are never freed
+  - *Status:* References to USB devices are counted and released, also those in the lists of
+    events and of detached devices.
 
-- **R622** `libsigrok4DSL/hardware/DSL/dsl.c:2581` (open)
+- **R622** `libsigrok4DSL/hardware/DSL/dsl.c:2581` (**fixed**)
   `dsl_destroy_device()`, declared int, returns no value (`session_driver.c:845` too).
   - *Fix:* return `SR_OK`.
   - *Example:* No caller uses it
+  - *Status:* `dev_destroy()` in `session_driver.c` and `dsl_destroy_device()` return `SR_OK`.
 
-- **R629** `libsigrok4DSL/hardware/DSL/dscope.c:810` (open)
+- **R629** `libsigrok4DSL/hardware/DSL/dscope.c:810` (**fixed**)
   Calibrating channel 1 sends channel 0's offset.
   - *Fix:* use probe, not probe0.
   - *Example:* No visible effect, both are sent again
+  - *Status:* While channel 1 is calibrated, its own offset is sent.
 
-- **R630** `libsigrok4DSL/hardware/DSL/dsl.c:1748` (not certain, open)
+- **R630** `libsigrok4DSL/hardware/DSL/dsl.c:1748` (not certain, **fixed**)
   The map unit points into a GVariant released right after this call, valid only through leaks
   in the options dialog (`demo.c:1189`, `session_driver.c:1172` too).
   - *Fix:* store a copy.
   - *Example:* Shows once both leaks are fixed
+  - *Status:* Each channel keeps its own copy of its unit.
 
 ## Nits: Opening recordings (1)
 
-- **R636** `libsigrok4DSL/session_driver.c:1745` (open)
+- **R636** `libsigrok4DSL/session_driver.c:1745` (**fixed**)
   Small leaks: recording header values and GVariants (`demo.c:2657` too), CSV arrays
   (`csv.c:407`), mode lists (`demo.c:765`, `session_driver.c:733`, `dsl.c:193`), validators
   (`keywordlineedit.cpp:198`), timer and movie (`waitingdialog.cpp:70`, 80), math dials
@@ -4321,74 +5711,109 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
       values, the key list of the \[version\] group (line 1725) and every GVariant made for
       `config_set()`, which is called directly here and not through `sr_config_set()`.
       `demo.c:2657` leaks the values of a pattern file.
+  - *Status:*
+    - `DSView/pv/data/spectrumstack.cpp:82` fixed: The old FFT plan is freed when a new one is
+      made, under the same lock as the computation.
+    - `DSView/pv/dialogs/protocolexp.cpp:109` fixed: The export dialog is deleted after each
+      use, also when it is closed with Escape.
+    - `DSView/pv/dialogs/waitingdialog.cpp:80` fixed: The waiting dialog of the automatic
+      calibration deletes its timer and its picture.
+    - `DSView/pv/dock/keywordlineedit.cpp:198` fixed: A number field creates one validator and
+      owns it.
+    - `DSView/pv/view/lissajoustrace.cpp:131` fixed: The memory for the XY figure is taken only
+      when the figure is really drawn.
+    - `DSView/pv/view/mathtrace.cpp:55` fixed: The math dial is freed together with its trace.
+    - `libsigrok4DSL/hardware/demo/demo.c:765` fixed: Asking for a device's modes leaves no
+      memory behind, in all three drivers.
+    - `libsigrok4DSL/output/csv.c:407` fixed: A CSV export frees all its arrays, every export
+      the small value it kept, and the decoder library its list.
+    - `libsigrok4DSL/session_driver.c:1745` fixed: Opening a recording or a demo pattern leaves
+      no memory behind.
 
 ## Nits: Saving and exporting (1)
 
-- **R632** `DSView/pv/storesession.cpp:859` (open)
+- **R632** `DSView/pv/storesession.cpp:859` (**fixed**)
   'Invalid export format.' is set at line 850 and cleared here.
   - *Fix:* remove this line.
   - *Example:* Damaged exportFormat setting → dialog just closes
+  - *Status:* 'Invalid export format.' is shown now.
 
 ## Nits: Capture session (2)
 
-- **R624** `DSView/pv/sigsession.cpp:1823` (open)
+- **R624** `DSView/pv/sigsession.cpp:1823` (**fixed**)
   For file and demo devices `nodata_timeout()` compares an uninitialized flag.
   - *Fix:* initialise it.
   - *Example:* No visible effect, the text is not drawn
+  - *Status:* For recordings and the demo device, which have no setting for the trigger source,
+    DSView no longer lets a random value decide about the waiting text; nothing visible
+    changes.
 
-- **R625** `DSView/pv/sigsession.cpp:2000` (open)
+- **R625** `DSView/pv/sigsession.cpp:2000` (**fixed**)
   With asserts off `get_decoder_trace()` returns garbage for an index out of range.
   - *Fix:* return NULL.
   - *Example:* No caller passes one today
+  - *Status:* A request for a decoder that does not exist now gets a defined answer in every
+    build; nothing in DSView makes such a request today.
 
 ## Nits: Captured data and decode results (1)
 
-- **R633** `DSView/pv/data/analogsnapshot.cpp:226` (open)
+- **R633** `DSView/pv/data/analogsnapshot.cpp:226` (**fixed**)
   In DAQ mode a capture can start up to one old sample period late.
   - *Fix:* reset the count of samples to skip, `_unit_pitch` = 0 in `first_payload()`.
   - *Example:* 10 Hz, then 5 kHz → 0.1 s missing at the start
+  - *Status:* Each DAQ capture starts with the first sample that the hardware sends.
 
 ## Nits: Waveform view (6)
 
-- **R634** `DSView/pv/view/ruler.cpp:537` (open)
+- **R634** `DSView/pv/view/ruler.cpp:537` (**fixed**)
   In logic and DAQ mode cursor labels are painted twice, changing their colour.
   - *Fix:* delete the second loop (542-551).
   - *Example:* Compare with scope mode
+  - *Status:* Each cursor label is painted once.
 
-- **R635** `DSView/pv/view/viewstatus.cpp:199` (open)
+- **R635** `DSView/pv/view/viewstatus.cpp:199` (**fixed**)
   After an RLE capture the status can read '1000000Samples Captured!'.
   - *Fix:* add a space.
   - *Example:* English interface, fewer samples than planned
+  - *Status:* The English text has its space again. It is in the language file, so the Chinese
+    text is unchanged.
 
-- **R640** `DSView/pv/view/analogsignal.cpp:64` (open)
+- **R640** `DSView/pv/view/analogsignal.cpp:64` (**fixed**)
   This warning would print a literal '%d' (`dsosignal.cpp:261` too).
   - *Fix:* pass the text as format, not argument.
   - *Example:* Never reached today, all drivers answer
+  - *Status:* The two warnings are now formatted properly.
 
-- **R643** `DSView/pv/view/viewport.cpp:1096` (open)
+- **R643** `DSView/pv/view/viewport.cpp:1096` (**fixed**)
   The scope's vertical measurement by click is dead code: `_hover_hit` is never true since
   v1.00 (657, 922, 1107, 1482, 1784).
   - *Fix:* remove it.
   - *Example:* Clicking the trace does nothing
+  - *Status:* The dead code is removed: the variables, the state and the painting of the
+    vertical measurement.
 
-- **R646** `DSView/pv/view/cursor.cpp:52` (open)
+- **R646** `DSView/pv/view/cursor.cpp:52` (**fixed**)
   The Cursor constructor assigns `_order` to itself.
   - *Fix:* `_order` = order.
   - *Example:* No effect, the order is set after every add
+  - *Status:* The constructor uses its parameter.
 
-- **R647** `DSView/pv/view/ruler.cpp:345` (open)
+- **R647** `DSView/pv/view/ruler.cpp:345` (**fixed**)
   The clamped position msx is never used for the new cursor.
   - *Fix:* `pixel2index(msx)`.
   - *Example:* Shows only with two mouse buttons pressed at once
+  - *Status:* The limited position is used for the new cursor.
 
 ## Nits: Main window, program start and settings (7)
 
-- **R619** `DSView/mystyle.h:31` (open)
+- **R619** `DSView/mystyle.h:31` (**fixed**)
   MyStyle's 24-pixel small icons never apply: `pixelMetric()` overrides nothing.
   - *Fix:* declare it const override, or remove the class.
   - *Example:* Any menu → 16-pixel icons
+  - *Status:* The function for larger icons, which never took effect, is gone; small icons stay
+    at 16 pixels.
 
-- **R623** `DSView/pv/config/appconfig.cpp:128` (open)
+- **R623** `DSView/pv/config/appconfig.cpp:128` (**fixed**)
   'Not Show Again' for the several triggers warning lasts only until DSView ends: this line
   resets the option, `triggerdock.cpp:996` does not save it (since 2460bb4f).
   - *Fix:* call it 'Not again in this session', or undo both.
@@ -4397,68 +5822,85 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     - `DSView/pv/dock/triggerdock.cpp:996` 'Not Show Again' for the warning about several
       triggers is forgotten when the program ends. The option is changed in memory, but
       `SaveApp()` isn't called.
+  - *Status:* The answer to the warning about several triggers counts until DSView is closed,
+    and is no longer stored.
 
-- **R626** `DSView/pv/config/appconfig.cpp:102` (open)
+- **R626** `DSView/pv/config/appconfig.cpp:102` (**fixed**)
   In Windows builds with Qt 5 font size 9.5 becomes 10 after a restart, read with `toInt()`.
   - *Fix:* `toFloat()`.
   - *Example:* Choose a number format for a decoder, restart
+  - *Status:* Font sizes with a fraction survive a restart.
 
-- **R627** `DSView/pv/config/appconfig.cpp:388` (open)
+- **R627** `DSView/pv/config/appconfig.cpp:388` (**fixed**)
   The limit of 15 remembered number formats never applies.
   - *Fix:* reverse the loop condition to remove entries while full, drop the outer if.
   - *Example:* Formats for over 15 decoders
+  - *Status:* DSView remembers the number formats of the 15 decoders for which one was chosen
+    last.
 
-- **R628** `DSView/pv/mainframe.cpp:560` (open)
+- **R628** `DSView/pv/mainframe.cpp:560` (**fixed**)
   On Linux and macOS each border drag shrinks the window by one pixel.
   - *Fix:* add 1 to `right()` and `bottom()`.
   - *Example:* 800x600 → 799x599
+  - *Status:* Dragging a border changes the size by exactly that much, and nothing in the other
+    direction.
 
-- **R641** `DSView/pv/mainwindow.cpp:1315` (open)
+- **R641** `DSView/pv/mainwindow.cpp:1315` (**fixed**)
   Some characters act as arrow keys, as Windows and Qt key codes share a switch.
   - *Fix:* translate them in `WinNativeWidget::WndProc()`.
   - *Example:* US keyboard, Qt window focused, ' → view zooms
+  - *Status:* Characters such as ' and % no longer act as arrow or page keys.
 
-- **R663** `DSView/pv/utility/encoding.cpp:39` (open)
+- **R663** `DSView/pv/utility/encoding.cpp:39` (**fixed**)
   Three comment blocks exceed 95 columns (`samplingbar.cpp:797` and `msvc/make_python_zip.py:6`
   too).
   - *Fix:* rewrap them.
   - *Example:* The house style wraps block comments at 95
+  - *Status:* The comments are wrapped at 95 columns.
 
 ## Nits: Toolbars and docks (2)
 
-- **R642** `DSView/pv/dock/protocoldock.cpp:811` (open)
+- **R642** `DSView/pv/dock/protocoldock.cpp:811` (**fixed**)
   'Matching Items' can say 100, the number of blank rows.
   - *Fix:* show 0.
   - *Example:* Capture without a decoder
+  - *Status:* Without a decoder, 'Matching Items' shows 0.
 
-- **R648** `DSView/pv/dock/keywordlineedit.cpp:57` (open)
+- **R648** `DSView/pv/dock/keywordlineedit.cpp:57` (**fixed**)
   The decoder search box's fallback text is garbled.
   - *Fix:* 'Decoder search...'.
   - *Example:* Shows only without language files
+  - *Status:* The fallback text reads 'Decoder search...'.
 
 ## Nits: Dialogs (2)
 
-- **R631** `DSView/pv/dialogs/decoderoptionsdlg.cpp:504` (open)
+- **R631** `DSView/pv/dialogs/decoderoptionsdlg.cpp:504` (**fixed**)
   A stacked decoder's chosen channels are lost: the loop ends at another decoder's first
   selector.
   - *Fix:* continue, collect the list over all decoders.
   - *Example:* No shipped decoder has such channels
+  - *Status:* The channels chosen for a stacked decoder are stored, and the label shows the
+    channels of the whole stack. The library still gives the samples only to the bottom
+    decoder, so a stacked one can't read its line yet.
 
-- **R649** `DSView/pv/prop/int.cpp:174` (open)
+- **R649** `DSView/pv/prop/int.cpp:174` (**fixed**)
   Int writes uint32 as int32 and mishandles 64-bit ranges (122, 136, 143).
   - *Fix:* matching types, and clamp.
   - *Example:* No option uses these types yet
+  - *Status:* The editor for whole numbers writes a uint32 back as uint32, handles uint64, and
+    limits a value to what its box can show instead of cutting it off.
 
 ## Nits: Decoder library (libsigrokdecode4DSL) (1)
 
-- **R621** `libsigrokdecode4DSL/util.c:232` (open)
+- **R621** `libsigrokdecode4DSL/util.c:232` (**fixed**)
   On success `py_dictitem_to_int()` lacks `PyGILState_Release()`.
   - *Fix:* add it.
   - *Example:* Harmless while decoders load on the main thread only
+  - *Status:* The missing `PyGILState_Release()` is there.
 
 ## Nits: Log and zip library (1)
 
-- **R662** `common/common.vcxproj:6` (open)
+- **R662** `common/common.vcxproj:6` (**fixed**)
   Two more branch comments are false: nothing compiles `mztools.c`, and `my_25.qm` translates
   DSView's own texts, not Qt's (`DSView.vcxproj:303`).
   - *Fix:* say so.
@@ -4471,15 +5913,20 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     - `common/common.vcxproj:6` The comment goes on to say that the other .c files in minizip\\
       belong to `minizip.vcxproj` and `miniunz.vcxproj`. `mztools.c` belongs to neither: no
       project and no list in `CMakeLists.txt` compiles it.
+  - *Status:*
+    - `DSView/DSView.vcxproj:303` fixed: The comment names both translation files: Qt's texts,
+      and DSView's own texts in `tr()`.
+    - `common/common.vcxproj:6` fixed: The comment says that nothing uses `mztools.c`.
 
 ## Nits: Build, language files, unused import modules and tests (5)
 
-- **R620** `libsigrok4DSL/tests/check_driver_all.c:51` (open)
+- **R620** `libsigrok4DSL/tests/check_driver_all.c:51` (**fixed**)
   `test_driver_available` cannot fail, as `sr_driver_list()` returns a static array.
   - *Fix:* check drivers\[0\].
   - *Example:* Build without any driver passes
+  - *Status:* The test looks at the first driver in the list, so it can fail now.
 
-- **R637** `libsigrok4DSL/input/in_vcd.c:482` (open)
+- **R637** `libsigrok4DSL/input/in_vcd.c:482` (**fixed**)
   The unused VCD import never ends if timestamps go back, divides by zero for timescale 0
   (235), and sets wrong bits from signal 31 on (538, 540).
   - *Fix:* refuse such files, use 1ULL &lt;&lt; i.
@@ -4494,8 +5941,16 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     - `libsigrok4DSL/input/in_vcd.c:538` A VCD import with 32 or more signals gets wrong
       levels. 1 &lt;&lt; i is a 32-bit value: signal 31 also sets all signals above it, and
       from signal 32 on the wrong bit is changed (also line 540). Not used by DSView's GUI.
+  - *Status:*
+    - `libsigrok4DSL/input/in_vcd.c:235` fixed: A time scale of 0, or one without a unit,
+      counts as unreadable. As before for such files, a message goes to the log and the sample
+      rate is 0.
+    - `libsigrok4DSL/input/in_vcd.c:482` fixed: The unused VCD import refuses a file whose time
+      stamps go back.
+    - `libsigrok4DSL/input/in_vcd.c:538` fixed: The VCD import sets the right bits for up to 64
+      signals, and refuses more.
 
-- **R638** `libsigrok4DSL/input/in_wav.c:172` (open)
+- **R638** `libsigrok4DSL/input/in_wav.c:172` (**fixed**)
   The unused WAV import mixes up channels, and divides by zero if there are 0 (168).
   - *Fix:* step by frame, not by sample, and refuse 0 channels.
   - *Example:* 16-bit stereo
@@ -4508,8 +5963,13 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
       wrong samples. A frame is samplesize \* `num_channels` bytes long, but the code steps by
       samplesize and adds the channel as a byte offset; the output index s + c has the same
       mistake. Not used by DSView's GUI.
+  - *Status:*
+    - `libsigrok4DSL/input/in_wav.c:168` fixed: WAV files with 0 channels are refused, and the
+      unused division is gone.
+    - `libsigrok4DSL/input/in_wav.c:172` fixed: The unused WAV import reads files with several
+      channels right.
 
-- **R639** `libsigrok4DSL/input/in_binary.c:112` (open)
+- **R639** `libsigrok4DSL/input/in_binary.c:112` (**fixed**)
   The unused binary import reads in text mode on Windows (`in_wav.c:57`, 158 too), and splits
   samples of 3, 5, 6 or 7 bytes across chunks (135).
   - *Fix:* `O_BINARY`, and whole samples per chunk.
@@ -4521,8 +5981,12 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     - `libsigrok4DSL/input/in_binary.c:135` Importing raw data of 17 to 24 channels goes wrong
       after the first 512 KB. A sample has 3 bytes then, which does not divide the chunk, so
       each packet ends in the middle of a sample. Not used by DSView's GUI.
+  - *Status:*
+    - `libsigrok4DSL/input/in_binary.c:112` fixed: The unused binary and WAV imports open their
+      files as binary on Windows too.
+    - `libsigrok4DSL/input/in_binary.c:135` fixed: The binary import reads whole samples only.
 
-- **R661** `msvc/DSView.Common.props:24` (open)
+- **R661** `msvc/DSView.Common.props:24` (**fixed**)
   Four branch comments give false reasons: MultiProcCL here, the extra property and svg option
   (`msvc/Qt.targets:15`, 27), fixed rates in the demo's scope and analog modes (`demo.c:543`).
   - *Fix:* correct or delete them.
@@ -4540,17 +6004,28 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
       directly on line 21 gives the same inputs.
     - `msvc/Qt.targets:27` The comment says the svg option is needed because the .svg plugins
       are only found at run time. windeployqt copies both plugins and Qt6Svg.dll without it.
+  - *Status:*
+    - `libsigrok4DSL/hardware/demo/demo.c:543` fixed: The comment now gives the true reason:
+      the other modes never read the headers of their files.
+    - `msvc/DSView.Common.props:24` fixed: The comment says only what the setting does: the
+      files of all projects are compiled side by side.
+    - `msvc/Qt.targets:15` fixed: The list of resource files stands directly where it is used;
+      the extra property and its reason are gone.
+    - `msvc/Qt.targets:27` fixed: The needless option for SVG and the reason given for it are
+      gone.
 
 ## Nits: Protocol decoders (13)
 
 Paths are relative to `libsigrokdecode4DSL/decoders/`.
 
-- **R653** `1-spi/pd.py:302` (open)
+- **R653** `1-spi/pd.py:302` (**fixed**)
   SPI transfer rows drop leading zeros of words over 8 bits (305 too).
   - *Fix:* use (wordsize + 3) // 4 digits.
   - *Example:* `0x0012` `0x0100` → '12 100'
+  - *Status:* The words in the transfer rows now have all their digits, and a chip select
+    without clocks shows nothing.
 
-- **R644** `1-uart/pd.py:303` (open)
+- **R644** `1-uart/pd.py:303` (**fixed**)
   Wrong annotation classes give wrong colours, rows or descriptions: UART stop bits
   (`0-uart/pd.py:230` too), 1:I2C (`1-i2c/pd.py:220`), RTC-8564 (`rtc8564/pd.py:224`, 240,
   250), Qi (`qi/pd.py:173`), TPM (`spi_tpm/pd.py:128`), MIPI DSI (`mipi_dsi/pd.py:47`), LPC
@@ -4577,18 +6052,35 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
       swapped too.
     - `spi_tpm/pd.py:128` Wait states get the class and colour of data, and data those of wait.
       The annotations tuple has Data before Wait, class Ann has them the other way round.
+  - *Status:*
+    - `1-i2c/pd.py:220` fixed: The read/write bit of 1:I2C now has the class and colour of its
+      address.
+    - `1-uart/pd.py:303` fixed: The stop bits of both UART decoders have their own class now,
+      and so their own colour.
+    - `cec/pd.py:66` fixed: The two descriptions are exchanged. DSView shows them nowhere.
+    - `lpc/pd.py:441` fixed: LPC: the data of firmware cycles has the class 'Data'.
+    - `mipi_dsi/pd.py:47` fixed: MIPI DSI: escape mode, turnaround and stop are in the row 'LP'
+      with their own colours, data bytes are in 'LPData' with a new class at the end of the
+      list. Stop and Idle have a row now, so no class is without one.
+    - `qi/pd.py:173` fixed: A wrong Qi checksum has its own class and colour.
+    - `rtc8564/pd.py:240` fixed: Registers that are read, and the texts with the whole date,
+      have the classes and colours that are meant for them.
+    - `spi_tpm/pd.py:128` fixed: Wait states and data have the classes and colours that are
+      meant for them.
 
-- **R654** `adxl345/pd.py:447` (open)
+- **R654** `adxl345/pd.py:447` (**fixed**)
   The ADXL345's DEVID reads '0', as address 0 counts as reserved.
   - *Fix:* exclude 0, add a handler.
   - *Example:* Read of register 0
+  - *Status:* Register 0 is shown as DEVID.
 
-- **R655** `caliper/pd.py:128` (open)
+- **R655** `caliper/pd.py:128` (**fixed**)
   Caliper values in mm are unrounded.
   - *Fix:* round to four decimals.
   - *Example:* 1.0005 in → 25.412699999999997mm
+  - *Status:* Values converted to millimetres are rounded to four decimals.
 
-- **R656** `cec/pd.py:288` (open)
+- **R656** `cec/pd.py:288` (**fixed**)
   Undefined exceptions hide the intended messages: SamplerateError in cec and dmx512 (88),
   ChannelError in nrf905 (280, 304) and `st25r39xx_spi` (304, 328).
   - *Fix:* define them.
@@ -4599,29 +6091,37 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
       problem.
     - `st25r39xx_spi/pd.py:304` Without CS#, MISO or MOSI the log says NameError instead of
       what is missing. ChannelError is not defined in this file (also line 328).
+  - *Status:* The missing class is defined, so the intended message comes. DSView itself starts
+    no decoder without a sample rate.
 
-- **R660** `dmx512/pd.py:186` (open)
+- **R660** `dmx512/pd.py:186` (**fixed**)
   DMX512's 'Interpacket' label can no longer appear, as the limit became 65535.
   - *Fix:* label the pause before a break.
   - *Example:* Two packets of 512 channels
+  - *Status:* The pause before a DMX512 break is labelled "Interpacket", whatever the number of
+    channels.
 
-- **R657** `ds1307/pd.py:51` (open)
+- **R657** `ds1307/pd.py:51` (**fixed**)
   Invalid escape sequences (55 too, `arm_etmv3/pd.py:215-218`, `arm_itm/pd.py:116-118`) give a
   SyntaxWarning since Python 3.12, later an error.
   - *Fix:* raw strings.
   - *Example:* Load with Python 3.13
+  - *Status:* All decoders load without warnings on Python 3.12 and later.
 
-- **R658** `example/pd.py:71` (open)
+- **R658** `example/pd.py:71` (**fixed**)
   The tutorial decoder uses the builtin type as channel type key (76 too).
   - *Fix:* 'type'.
   - *Example:* Copied code → the type is ignored
+  - *Status:* The tutorial decoder gives the channel type under the key "type", so the library
+    finds it.
 
-- **R659** `ir_sirc/lists.py:193` (open)
+- **R659** `ir_sirc/lists.py:193` (**fixed**)
   Sony IR address `0x97` gives 'TV ExtraReturn'.
   - *Fix:* add ': '.
   - *Example:* Once the decoder works
+  - *Status:* The separator is there: 'TV Extra: Return'.
 
-- **R645** `lpc/pd.py:247` (open)
+- **R645** `lpc/pd.py:247` (**fixed**)
   LPC texts: IDSEL and MSIZE get as many zeros as their value (282 too), wait states all read 0
   (368), 'Invalid cycle type' never appears (233).
   - *Fix:* no field width, count the waits, compare with the table's text.
@@ -4634,22 +6134,591 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
       string as the field width (line 282 too).
     - `lpc/pd.py:368` All wait states of an LPC cycle are numbered 'SYNC, cycle 0'. synccount
       is never increased.
+  - *Status:*
+    - `lpc/pd.py:233` fixed: 'Invalid cycle type' appears and covers the field.
+    - `lpc/pd.py:247` fixed: IDSEL and MSIZE are shown without superfluous zeros.
+    - `lpc/pd.py:368` fixed: The wait states of an LPC cycle are numbered.
 
-- **R651** `modbus/pd.py:313` (open)
+- **R651** `modbus/pd.py:313` (**fixed**)
   Invalid Modbus slave ids literally give 'Slave ID {} is invalid'.
   - *Fix:* call .`format(server_id)`.
   - *Example:* Response beginning with FA
+  - *Status:* The text contains the slave id.
 
-- **R652** `modbus/pd.py:849` (open)
+- **R652** `modbus/pd.py:849` (**fixed**)
   In Chinese, options of nine decoders without ids in lang/cn/dec stay in English (Modbus,
   1-Wire link, 93xx, GPIB, IR NEC, Smart QSPI, Timing, USB request).
   - *Fix:* add the texts.
   - *Example:* Add Modbus in Chinese
+  - *Status:* The 15 missing Chinese texts were added, and one for the new MDIO option. The
+    1-Wire option 'data order' got a text id of its own.
 
-- **R650** `st25r39xx_spi/pd.py:204` (open)
+- **R650** `st25r39xx_spi/pd.py:204` (**fixed**)
   Invalid ST25R39xx bytes 81h to BEh appear as commands.
   - *Fix:* b >= `0xC0`, not `0x0C`.
   - *Example:* First byte 90h
+  - *Status:* First bytes from 81h to BEh that are no command give the warning 'Unknown
+    command'.
+
+## Found while fixing (128)
+
+These are not among the findings of the review and are not in the table above. Line numbers are
+those at the time.
+
+- **N1** `mdio/pd.py:192` (**fixed**)
+  The count of ones is not reset when an illegal bus state begins, so 17 ones that are not in a
+  row also count as a preamble and can start a false frame.
+  - *Status:* Only ones in a row count now.
+
+- **N2** `mdio/pd.py:339` (open)
+  Bits of the station that change in the same sample as the rising clock edge are taken after
+  the change. At low sample rates such frames are wrong.
+  - *Status:* A station may change the line from 10 ns after a rising edge until 10 ns before
+    the next one. In such a sample both look the same, so any other rule would spoil signals
+    that are right today. A sample rate of 100 MHz or more at a clock of 2.5 MHz helps.
+
+- **N3** `ook/pd.py:353` (**fixed**)
+  A Manchester packet whose last bit ends with a high level gets a surplus bit at the end.
+
+- **N4** `lm75/pd.py:131` (**fixed**)
+  The configuration text says 'CMP/INT = 2' and 'POL = 4' instead of 1.
+
+- **N5** `ltc242x/pd.py:57` (**fixed**)
+  24 bits that are clocked out while the conversion still runs are shown as a voltage of twice
+  Vref.
+  - *Status:* Nothing is shown for such a transfer now.
+
+- **N6** `modbus/pd.py:118` (**fixed**)
+  A message that is cut by the end of the capture is not marked.
+  - *Status:* The last message is checked like all others.
+
+- **N7** `lin/pd.py:215` (**fixed**)
+  If the capture ends within a break, the break's null byte is taken for the checksum of the
+  frame before it.
+
+- **N8** `fsi/pd.py:370` (**fixed**)
+  If a transfer is answered with BUSY and finished by `D_POLL`, its address is not remembered,
+  so the next relative address is wrong.
+  - *Status:* Also after an `E_POLL`.
+
+- **N9** `lfast/pd.py:325` (**fixed**)
+  The edge that ends the last zeros of a packet is also the start of the next one, but is not
+  used as such: with pauses of only a few bits packets are lost.
+
+- **N10** `lfast/pd.py:130` (**fixed**)
+  The rounding mode set in `__init__()` does not hold in `decode()`, which runs in another
+  thread: 2.5 becomes 2, not 3.
+  - *Status:* The rounding that was always in use is the better one at low sample rates. The
+    code now names it where it rounds.
+
+- **N11** `em4305/pd.py:92` (**fixed**)
+  Nine or more ones in a row take longer than the limit of 300 clocks and end the command.
+
+- **N12** `eth_an/pd.py:106` (**fixed**)
+  0 stands for "no pulse before", so a burst within the first 140 us of a capture can get an
+  extra bit.
+
+- **N13** `hdcp/pd.py:153` (**fixed**)
+  If more than two bytes are read, the last two are used instead of the first two (161 too).
+
+- **N14** `jtag_ejtag/pd.py:314` (**fixed**)
+  Scans that are shorter than the register raise an error in the log (`jtag_stm32/pd.py:190`
+  too).
+  - *Status:* Short scans are marked as such.
+
+- **N15** `libsigrokdecode4DSL/type_decoder.c:131` (**fixed**)
+  A decoder's text that begins with '@' is always taken for a hex number, even if no hex digits
+  follow.
+  - *Status:* A text is taken as a number only if nothing but hex digits, with or without
+    spaces between them, follows the '@'.
+
+- **N16** `avr_isp/pd.py:97` (**fixed**)
+  Without MISO, commands that read something and unknown commands raise an error and are not
+  shown (218, 277 too).
+  - *Status:* Every command is shown; a byte that MISO would have carried appears as '--'.
+
+- **N17** `cjtag/pd.py:302` (**fixed**)
+  A scan without a shift sends empty bit strings, on which JTAG / EJTAG raises an error (312
+  too). The other two JTAG decoders send nothing then.
+
+- **N18** `arm_etmv3/pd.py:110` (**fixed**)
+  A damaged fifth address byte raises an error, and nothing is decoded until the next sync
+  packet or pause.
+  - *Status:* The packet is shown as 'Unhandled branch', and decoding goes on.
+
+- **N19** `arm_etmv3/pd.py:1` (**fixed**)
+  The last source line and function of an ETM trace and the last processor mode of an ITM trace
+  (`arm_itm/pd.py:159`) are never shown, because nothing draws them at the end of the capture.
+
+- **N20** `amulet_ascii/pd.py:328` (**fixed**)
+  Messages with a color variable have 11 bytes by the maker's guide. The decoder ends them
+  after 8 and reports the other three as unknown commands (543, 548 too).
+  - *Status:* Address and color are shown.
+
+- **N21** `ad79x0/pd.py:113` (**partly fixed**)
+  The voltage of a conversion that was cut off, or that has more than 16 clocks, is wrong.
+  - *Status:* The voltage is right as far as the chip was read. A power-down with CS# rising
+    three or more clocks late still looks like a conversion that was cut off: the SPI decoder
+    does not report the clocks after the last whole word.
+
+- **N22** `atsha204a/pd.py:305` (**fixed**)
+  The address of the chip is not checked, so transfers with other chips on the bus are shown
+  too.
+  - *Status:* Other addresses than the usual two count only after a command was sent to them,
+    or a chip woke up there.
+
+- **N23** `cjtag-oscan0/pd.py:234` (**fixed**)
+  The line TRST# is not evaluated.
+
+- **N24** `ook_vis/pd.py:116` (**fixed**)
+  With a negative 'Sync offset' and a preamble shorter than it, 'Preamble' covers the whole
+  packet, and 'Sync' ends before it starts.
+
+- **N25** `spi_tpm/pd.py:231` (**fixed**)
+  Without MISO every read raises an error for each data byte, and no data is shown.
+  - *Status:* A read is shown with its register, and with '--' for each data byte.
+
+- **N26** `smart qspi/pd.py:454` (**fixed**)
+  The second 'Dummy Cycles' box of a quad command starts where the first one does, and the last
+  bytes of a quad or dual transfer are missing if it doesn't end with a group of 8 clocks.
+
+- **N27** `sdcard_spi/pd.py:531` (**partly fixed**)
+  An answer in the very first byte after a command is passed over; and application commands
+  without special treatment have the colour of normal commands (183).
+  - *Status:* The application commands have their own colour. The first byte after a command is
+    still passed over: the drivers of Linux and SdFat do the same, because it can be wrong if
+    the pull-up is weak.
+
+- **N28** `sdcard_sd/pd.py:175` (**fixed**)
+  The answer to an application command carries the name of the normal command with the same
+  number; and SDUC cards are still labelled by the layout of version 1.0 (388).
+
+- **N29** `spdif/pd.py:167` (**fixed**)
+  The bitrate label starts at sample 0, also if only a region is decoded.
+
+- **N30** `rfm12/pd.py:239` (**fixed**)
+  'FIFO fill: Always' is shown although the FIFO fill bit is 0.
+
+- **N31** `ps2/__init__.py:1` (**fixed**)
+  The description says that the direction from the host to the device is not supported, but it
+  is; and that of smart qspi describes another decoder.
+
+- **N32** `spiflash/pd.py:230` (**fixed**)
+  WREN is labelled again for every further byte of its frame.
+  - *Status:* So is WRDI, which had the same mistake.
+
+- **N33** `swd/pd.py:220` (**fixed**)
+  After a read, the turnaround clock is taken for the first bit of the next request. If 1, 2, 3
+  or 6 idle clocks follow the read, some or all writes after it are not found.
+
+- **N34** `usb_signalling/pd.py:383` (**fixed**)
+  If D- changes a sample before D+, low-speed packets of the host after a PRE are lost.
+  - *Status:* Both lines low for up to a third of a full-speed bit is no longer taken for the
+    end of a packet.
+
+- **N35** `ssi32/pd.py:79` (**fixed**)
+  With the option 'Message size' under 4, and also without MISO (84), an error is raised and
+  messages are missing.
+
+- **N36** `st7789/pd.py:254` (**fixed**)
+  If CS# is tied low, or already low when the capture starts, nothing is shown until its next
+  falling edge.
+
+- **N37** `usb_request/pd.py:208` (**fixed**)
+  If the capture starts with an IN on endpoint 0 that is answered with NAK, the next control
+  read appears as 'BULK in' and 'BULK out'.
+
+- **N38** `xfp/pd.py:146` (**fixed**)
+  By INF-8077i, 4.5.2, the address goes back from the last byte of a 128-byte page to the first
+  byte of the same page. The decoder goes on from 127 to 128 (156 too).
+
+- **N39** `swd/pd.py:368` (**fixed**)
+  A write to debug port address Ch is called 'W RESERVED' instead of TARGETSEL.
+
+- **N40** `ufcs/pd.py:44` (**fixed**)
+  Data message 12, 'power change', is shown as 'DAT???', and its contents as 'TODO...'.
+
+- **N41** `usb_power_delivery/pd.py:741` (**fixed**)
+  The bit rate and the raw data are put out with the end before the start (743 too). DSView
+  does not use these two outputs.
+
+- **N42** `xy2-100/pd.py:155` (**fixed**)
+  The parity box is sent before the command and parameter boxes, which stand before it in the
+  same row.
+
+- **N43** `DSView/pv/sigsession.cpp:869` (**fixed**)
+  If an oscilloscope or data acquisition capture ends before the window has painted, its trace
+  is not painted, and the measurements stay '--'.
+
+- **N44** `msvc/make_python_zip.py:34` (**fixed**)
+  The Windows build fails now and then with 'PermissionError: Access is denied'. Every module
+  is written to the same temporary file, and a virus scanner can still have the one before it
+  open.
+  - *Status:* New in this branch. No temporary files are used any more.
+
+- **N45** `libsigrok4DSL/hardware/demo/demo.h:111` (**fixed**)
+  The demo's oscilloscope starts with the probe factor 1000. Only the settings file that comes
+  with DSView hides it.
+
+- **N46** `DSView/pv/mainwindow.cpp:961` (**fixed**)
+  For oscilloscope recordings, volts/div, factor and trigger level are taken from the file's
+  'session' entry without a check.
+  - *Status:* Only values that the device has are taken.
+
+- **N47** `libsigrok4DSL/session_driver.c:1846` (**fixed**)
+  Recordings of versions 0.3 to 0.94 number their channels from 1, so all their channel names
+  are shifted by one.
+  - *Status:* The entry 'DSLogic version' in their header tells them from all later ones. If
+    channels between others were off, the header does not say which.
+
+- **N48** `libsigrok4DSL/hardware/demo/demo.c:2547` (**fixed**)
+  In data acquisition mode the demo device reads behind its buffer if a capture is shorter than
+  two packets, about 0.1 s. The program offers nothing below 0.2 s.
+
+- **N49** `libsigrok4DSL/hardware/demo/demo.c:1504` (**fixed**)
+  After an error in oscilloscope or data acquisition mode the demo device sends a second end
+  packet, which says OK.
+
+- **N50** `libsigrok4DSL/hardware/demo/demo.c:2291` (**fixed**)
+  A volts/div or position that is changed just while the demo device makes its wave is lost
+  until the next change.
+
+- **N51** `lin/pd.py:124` (**fixed**)
+  If there is a short pulse just before a break, the frame is not closed: its bytes are mixed
+  with those of the next one, whose id is lost.
+  - *Status:* A break always closes the frame before it.
+
+- **N52** `ltc242x/pd.py:79` (**fixed**)
+  If the host goes on with the clock after a result, a wrong voltage is shown, or none.
+  - *Status:* The 24 bits of the result are found among the ones that the chip sends before and
+    after it.
+
+- **N53** `ook/pd.py:475` (open)
+  Manchester signals with 'Preamble' = 1010 and filter length 0: if a packet begins with a 1,
+  nearly all bits are shown as 'E'.
+
+- **N54** `jtag_ejtag/pd.py:373` (**fixed**)
+  After a data scan without a bit, the scan before it is shown again under the name of the
+  register that is selected now.
+
+- **N55** `amulet_ascii/pd.py:97` (open)
+  Displays can be set to 'extended addressing' with addresses of four digits. All messages with
+  an address are then decoded wrong.
+  - *Status:* Only a new option could tell the two apart.
+
+- **N56** `jtag_stm32/pd.py:269` (**fixed**)
+  Only the first data scan after each instruction scan is decoded (254 and 261 too).
+  - *Status:* An instruction stays selected until the next instruction scan or a reset.
+
+- **N57** `fsi/pd.py:372` (**fixed**)
+  If the base of a relative address is not in the capture, the bare offset is remembered as the
+  address. The next relative addresses are then wrong, without a warning.
+  - *Status:* The warning is repeated until an absolute address is seen.
+
+- **N58** `hdcp/pd.py:143` (**fixed**)
+  A repeated start right after a written message is not recognized, so the transfer after it is
+  not shown.
+
+- **N59** `lfast/pd.py:280` (open)
+  If the payload ends with a 0, the sleep bit is 1 and the line stays high after it, 'No LVDS
+  sleep mode request' is shown.
+
+- **N60** `ps2/pd.py:188` (**fixed**)
+  If data and clock fall within the same sample, a byte of the device is shown as one of the
+  host, with an invented ACK. This happens at low sample rates.
+
+- **N61** `sdcard_spi/pd.py:540` (**fixed**)
+  If the card doesn't answer a command, the next command is missing, and its answer is shown as
+  that of the first.
+
+- **N62** `sdcard_spi/pd.py:303` (**fixed**)
+  Without MISO each answer raises an error, and the data block after CMD24 is taken for
+  commands (555 too).
+
+- **N63** `spi_tpm/pd.py:237` (open)
+  Without MISO the wait bytes of a write are taken for its data.
+
+- **N64** `DSView/pv/dock/triggerdock.cpp:517` (**fixed**)
+  A settings file with a wrong number for 'triggerStages' leaves the list of stages empty, and
+  65535 stages go to the library. On Linux and macOS that ends the program.
+  - *Status:* The first entry of a list takes the place of one that does not exist, also for
+    Inv and And/Or.
+
+- **N65** `DSView/pv/dock/triggerdock.cpp:1100` (**fixed**)
+  On Windows, a hex field that is emptied sets the data value of the serial trigger to sixteen
+  zeros.
+  - *Status:* The value stays, and is shown again.
+
+- **N66** `DSView/pv/dock/dsotriggerdock.cpp:410` (**fixed**)
+  If the oscilloscope's trigger position is 1 % at the start, its number field stays blank.
+
+- **N67** `libsigrok4DSL/session_driver.c:183` (open)
+  Recordings up to version 0.96 with one byte per sample are read as if they had two: every
+  second sample is missing. Versions 0.95 and 0.96 wrote such files above 100 MHz, older ones
+  with 8 channels.
+
+- **N68** `libsigrok4DSL/lib_main.c:1991` (open)
+  On Windows, a device that is away for less than a second is not noticed. Its USB handle is
+  dead then, and every Start fails until the device is opened again.
+  - *Status:* Windows gives no hotplug events through libusb, and the devices are looked at
+    once a second.
+
+- **N69** `libsigrok4DSL/lib_main.c:1067` (open)
+  Settings use the USB handle without a lock, while the hotplug thread may close and reopen the
+  device after a loose contact.
+  - *Status:* A plain lock would block the program, because the functions that take in the data
+    ask for settings too.
+
+- **N70** `libsigrok4DSL/lib_main.c:2178` (open)
+  After the PC slept, a device that was unplugged just before can stay in the list.
+
+- **N71** `libsigrok4DSL/hardware/DSL/dscope.c:1642` (open)
+  Two values that the driver gives to its own `config_set()` are never freed (1914 too): a few
+  bytes each time.
+
+- **N72** `libsigrok4DSL/hardware/DSL/dsl.c:2631` (**fixed**)
+  If there is no memory for a USB transfer, the program ends (2647 too).
+  - *Status:* The capture ends with an error.
+
+- **N73** `libsigrok4DSL/hardware/DSL/dscope.c:1902` (open)
+  After an automatic reopen in oscilloscope mode, the switches of the inputs are not sent
+  again.
+  - *Status:* Whether the scope keeps them can only be seen with a device.
+
+- **N74** `DSView/pv/utility/formatting.cpp:36` (**fixed**)
+  The text of a date is written into a buffer that is too small for years above 9999. A crafted
+  recording could overflow it, now that its time comes from the header.
+
+- **N75** `DSView/pv/storesession.cpp:767` (**fixed**)
+  A data acquisition channel that was off during the capture and is on when it is saved is
+  stored as on. The recording then shows samples that mean nothing.
+  - *Status:* It is stored as off.
+
+- **N76** `DSView/pv/storesession.cpp:944` (**fixed**)
+  The line '; Sample count' of a CSV export between cursors gives the length of the whole
+  capture.
+
+- **N77** `DSView/pv/storesession.cpp:668` (**fixed**)
+  A channel name with a line break, which a crafted settings file can contain, makes a
+  recording that cannot be opened again.
+  - *Status:* Line breaks become spaces.
+
+- **N78** `common/log/xlog.c:504` (**fixed**)
+  A log prefix of 19 or more characters has no end. All prefixes in use are shorter.
+
+- **N79** `usb_signalling/pd.py:388` (open)
+  On a low-speed bus both lines may be low for up to 210 ns between two bits. The decoder
+  accepts 28 ns or one sample; with more, packets are lost.
+  - *Status:* A larger limit would keep a wrongly detected speed from being corrected. Captures
+    of real low-speed devices did not have the problem.
+
+- **N80** `swd/pd.py:306` (open)
+  After an operation without an answer, the next request can be misread if the host goes on
+  without a line reset.
+
+- **N81** `swd/pd.py:271` (open)
+  If SWDIO is high before a request, the first '01' is taken for the end of a request.
+
+- **N82** `swd/pd.py:370` (open)
+  No target answers a write to TARGETSEL, so its data are read as requests. The decoder does
+  not support several targets on one line.
+
+- **N83** `usb_request/pd.py:191` (open)
+  A control request is closed at the first timeout, although the host repeats the transaction.
+  The repetition then appears as 'BULK in'.
+
+- **N84** `ssi32/pd.py:125` (**fixed**)
+  Without MOSI an error is raised, and nothing is shown. The kind of a message is known only
+  from MOSI.
+  - *Status:* DSView shows 'MOSI pin required.' in red.
+
+- **N85** `ufcs/pd.py:505` (open)
+  'Test Request' and unknown data messages show 'TODO...' and a made-up number instead of the
+  data that was sent.
+
+- **N86** `DSView/pv/data/decoderstack.cpp:628` (open)
+  If a chosen channel has no data, the message 'At least one of selected channels are not
+  enabled' appears only at the next repaint.
+
+- **N87** `DSView/pv/widgets/decodergroupbox.cpp:139` (open)
+  The eye buttons in the decoder options act at once, and Cancel does not undo them (150 too).
+
+- **N88** `DSView/pv/dock/protocoldock.cpp:627` (**fixed**)
+  After a jump from the waveform to the decode list, Previous and Next go on from the old
+  match, not from the row jumped to.
+
+- **N89** `DSView/pv/dock/protocoldock.cpp:496` (open)
+  The decode list loses its selected row while another decoder runs.
+
+- **N90** `libsigrokdecode4DSL/instance.c:536` (open)
+  A stacked decoder with channels of its own never gets their samples.
+  - *Status:* No decoder that comes with DSView needs that.
+
+- **N91** `DSView/pv/data/decode/annotation.cpp:174` (open)
+  Captured text that contains '{$}' itself gets the number in that place, for example in the
+  ascii output of the SPI flash decoder.
+
+- **N92** `DSView/pv/data/spectrumstack.cpp:184` (**fixed**)
+  The FFT takes 255 codes for the ten divisions. The DSCope U2B20, U2P20, U2B100 and U3P100
+  have 235, so their amplitudes are 8 % too small.
+
+- **N93** `DSView/pv/view/analogsignal.cpp:528` (**fixed**)
+  The last points of a data acquisition trace are up to 2 pixels off in a wide view, because
+  their positions are added up in a float.
+
+- **N94** `DSView/pv/sigsession.cpp:1325` (open)
+  If the volts/div dial is turned while a single capture runs, the later samples have another
+  scale, and their voltages are wrong.
+  - *Status:* One value for each capture can not cure this. The dial could be locked meanwhile,
+    which is a decision about the product.
+
+- **N95** `DSView/pv/data/logicsnapshot.cpp:1329` (**fixed**)
+  For a pattern with an edge and a level, 'Previous' tests the level one sample before the
+  edge, and 'Next' at the edge, so the two can find different places.
+  - *Status:* Both test it at the edge now.
+
+- **N96** `DSView/pv/view/view.cpp:477` (**fixed**)
+  If a capture starts while a cursor follows the mouse, the ruler still holds it, and moving
+  over the ruler drags it along without a button.
+
+- **N97** `DSView/pv/view/view.cpp:622` (open)
+  In a very long capture at full zoom, one click on an arrow of the scroll bar moves by many
+  screens.
+
+- **N98** `DSView/pv/view/view.cpp:849` (open)
+  With the mouse over the FFT view, cursors of the time view at the same position are
+  highlighted.
+
+- **N99** `DSView/pv/view/viewport.cpp:1015` (open)
+  A double click whose first click ended an edge count or dropped a cursor leaves a new edge
+  count running.
+
+- **N100** `DSView/pv/view/trace.cpp:52` (**fixed**)
+  The pointer to the viewport is not initialised, so an assertion can not catch a missing one.
+
+- **N101** `DSView/pv/sigsession.cpp:228` (open)
+  If another device is chosen and can not be opened, there may be no device left.
+  - *Status:* If the chosen device is not there any more, the library opens the previous one
+    again.
+
+- **N102** `DSView/pv/view/ruler.cpp:181` (open)
+  Times above about 213 days read 'INF'.
+
+- **N103** `DSView/pv/toolbars/samplingbar.cpp:872` (**fixed**)
+  If the scope is unplugged while DSView asks whether to start the automatic calibration, Yes
+  starts it with the device that took its place (941 too).
+  - *Status:* Another device takes its place only after the question is answered.
+
+- **N104** `DSView/pv/dialogs/deviceoptions.cpp:529` (open)
+  In data acquisition mode, a new 'Operation Mode' of the demo device discards what was entered
+  for the channels and not yet applied.
+
+- **N105** `DSView/pv/dialogs/decoderoptionsdlg.cpp:1` (open)
+  Each opening of the decoder options leaves about 20 KB behind.
+
+- **N106** `libsigrok4DSL/hardware/DSL/dsl.c:2443` (**fixed**)
+  In oscilloscope and data acquisition mode a length is used without being set (2452 too). The
+  sum made from it is not used there.
+
+- **N107** `lang/en/msg.json:104` (**fixed**)
+  The question before the calibration is reset says 'All calibration settings will be saved as
+  default!'. They are set to the default values.
+
+- **N108** `c2/pd.py:90` (**fixed**)
+  If only a region is decoded, the first interval is measured from sample 0: a false Reset is
+  shown that begins before the region. The first label of six more decoders begins at sample 0:
+  ad5626 (56), ad79x0 (121), em4305 (336), ltc242x (78), signature (108) and sle44xx (506). For
+  the EM4305 it is a false first field stop, after which bits are decoded.
+  - *Status:* Only the first bit of DSI and RC-5 can still begin up to half a bit before the
+    region.
+
+- **N109** `sae_j1850_vpw/pd.py:154` (**fixed**)
+  After a frame without a whole byte, the 'Checksum' of the frame before it is drawn once more,
+  or a box at sample 0.
+
+- **N110** `tca6408a/pd.py:142` (**fixed**)
+  A register that the chip does not have raises an error (155 too), and decoding ends.
+  - *Status:* A warning names the register.
+
+- **N111** `x2444m/pd.py:92` (**fixed**)
+  Without MISO, or with a command that the chip does not have, an error is raised, and decoding
+  ends.
+  - *Status:* Without MISO a read is shown with its address only. Unknown commands are passed
+    over.
+
+- **N112** `i2cdemux/pd.py:71` (**fixed**)
+  A START and STOP without an address between them, or a region that begins within a transfer,
+  raises an error, and decoding ends.
+  - *Status:* Such a transfer is passed over.
+
+- **N113** `enc28j60/pd.py:157` (**fixed**)
+  Without MISO every read raises an error, and decoding ends.
+  - *Status:* The register is shown, and '--' for its data.
+
+- **N114** `ook_oregon/pd.py:212` (**fixed**)
+  A message that is cut off before its last values raises an error, and decoding ends.
+  - *Status:* The values that did arrive are shown.
+
+- **N115** `spiflash/pd.py:542` (**fixed**)
+  If the data line they need is not connected, 17 decoders on SPI show a Python error such as
+  "TypeError: unsupported operand `type(s)`": ad5626, ade77xx, adf435x, adns5020, adxl345,
+  enc28j60, ltc242x, max7219, mrf24j40, `nes_gamepad`, rfm12, `rgb_led_spi`, `sdcard_spi`,
+  `spi_tpm`, spiflash, ssi32 and x2444m.
+  - *Status:* They say 'MOSI pin required.' or 'MISO pin required.' now.
+
+- **N116** `can-fd/pd.py:310` (open)
+  Without an acknowledge, CRC delimiter, ACK slot and end of a CAN FD frame are drawn one to
+  three bits too late.
+  - *Status:* No edge corrects the timing after the fast part then.
+
+- **N117** `libsigrokdecode4DSL/instance.c:1125` (**fixed**)
+  The error text of a decoder has a second colon: 'Protocol decoder instance 1:uart-1:
+  :AttributeError'.
+
+- **N118** `libsigrokdecode4DSL/instance.c:417` (**fixed**)
+  If a decoder instance can not be made, its id and its Python objects are not freed.
+
+- **N119** `1-uart/pd.py:265` (open)
+  Binary data are put out with class 1, but only class 0 is declared. DSView does not use
+  binary data.
+
+- **N120** `DSView/pv/mainwindow.cpp:889` (**fixed**)
+  A profile whose sample rate is 0, or a number instead of text, sets the device to 0 Hz.
+  - *Status:* The device keeps its sample rate and sample count then.
+
+- **N121** `DSView/pv/mainwindow.cpp:1704` (**fixed**)
+  If the last profile of a device is damaged, the device keeps the driver's settings, and
+  nothing says so.
+  - *Status:* The default profile is loaded then.
+
+- **N122** `DSView/pv/mainframe.cpp:682` (**fixed**)
+  On Linux, a window that starts maximized gets a size of 1066 x 300 when it is restored,
+  whatever size was stored.
+  - *Status:* Seen on X11: the stored place and size come back.
+
+- **N123** `DSView/pv/toolbars/titlebar.cpp:299` (open)
+  On Wayland, dialogs can not be dragged by their title bars.
+
+- **N124** `DSView/pv/mainwindow.cpp:1650` (open)
+  If a second device is plugged in while DSView asks whether to save, and the answer is No, the
+  device is opened twice.
+
+- **N125** `DSView/pv/data/decoderstack.cpp:453` (**fixed**)
+  If OK is pressed in the device options, or a profile loaded, just as a decoder begins, the
+  decode thread goes through the list of signals while it is replaced, and DSView crashes.
+  - *Status:* One of six test runs crashed before, none of twelve does now.
+
+- **N126** `DSView/pv/data/logicsnapshot.cpp:120` (**fixed**)
+  At the start of a logic capture the store of the samples is rebuilt without its lock, while
+  the window may read it.
+  - *Status:* Found by reading, never seen to fail.
+
+- **N127** `DSView/pv/mainwindow.cpp:2185` (open)
+  Of two delayed messages within half a second only the last is shown.
+
+- **N128** `DSView/pv/sigsession.cpp:318` (open)
+  A recording that disappears just while it is opened stays the last entry of the device list,
+  which DSView takes as its default device.
 
 ## Claims that did not hold up (4)
 

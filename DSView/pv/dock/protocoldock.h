@@ -92,6 +92,7 @@ private:
     void retranslateUi();
     void reStyle();
     int get_protocol_index_by_id(QString id);
+    void find_search_index(const QModelIndex &index);
     static QString parse_protocol_id(const char *id);
     int get_output_protocol_by_id(QString id);
 
@@ -146,7 +147,7 @@ private:
     SigSession *_session;
     view::View &_view;
     QSortFilterProxyModel _model_proxy;
-    int _cur_search_index;
+    double _cur_search_index; // a row of _model_proxy, or between two of them
     QStringList _str_list;
 
     QWidget     *_top_panel; 

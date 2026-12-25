@@ -82,6 +82,13 @@ class Decoder(srd.Decoder):
         self.bits = []
         self.bytepos = []
 
+    def restart(self):
+        # The falling edge that ended an incomplete transfer may be the start
+        # of the next request.
+        self.reset_variables()
+        self.fall = self.samplenum
+        self.state = 'WAIT FOR START HIGH'
+
     def is_valid(self, name):
         dt = 0
         if name.endswith('LOW'):
@@ -109,7 +116,11 @@ class Decoder(srd.Decoder):
     def calculate_temperature(self, bitlist):
         t = 0
         if self.options['device'] == 'dht11':
-            t = self.bits2num(bitlist[0:8])
+            # Degrees, then the sign and tenths of a degree. Older sensors
+            # send 0 in the second byte.
+            t = self.bits2num(bitlist[0:8]) + self.bits2num(bitlist[9:16]) / 10
+            if bitlist[8] == 1:
+                t = -t
         else:
             t = self.bits2num(bitlist[1:]) / 10
             if bitlist[0] == 1:
@@ -189,7 +200,7 @@ class Decoder(srd.Decoder):
                     self.fall = self.samplenum
                     self.state = 'WAIT FOR RESPONSE HIGH'
                 else:
-                    self.reset_variables()
+                    self.restart()
             elif self.state == 'WAIT FOR RESPONSE HIGH':
                 self.wait({0: 'r'})
                 if self.is_valid('RESPONSE LOW'):
@@ -205,7 +216,7 @@ class Decoder(srd.Decoder):
                     self.bytepos.append(self.samplenum)
                     self.state = 'WAIT FOR BIT HIGH'
                 else:
-                    self.reset_variables()
+                    self.restart()
             elif self.state == 'WAIT FOR BIT HIGH':
                 self.wait({0: 'r'})
                 if self.is_valid('BIT LOW'):
@@ -220,7 +231,7 @@ class Decoder(srd.Decoder):
                 elif self.is_valid('BIT 1 HIGH'):
                     bit = 1
                 else:
-                    self.reset_variables()
+                    self.restart()
                     continue
                 self.handle_byte(bit)
             elif self.state == 'WAIT FOR END':

@@ -22,9 +22,7 @@
 #include "calibration.h"
   
 #include <QGridLayout>
-#include <QFuture>
-#include <QProgressDialog>
-#include <QtConcurrent/QtConcurrent>
+#include <QPointer>
 #include <QTime>
 #include <assert.h>
 
@@ -288,56 +286,46 @@ void Calibration::set_value(int value)
 
 void Calibration::on_save()
 {
+    bool is_saved = false;
+
     this->hide();
-    QFuture<void> future;
 
-    future = QtConcurrent::run([&]{
-        _device_agent->set_config_bool( SR_CONF_ZERO_SET, true);
-    });
+    if (set_device_config(SR_CONF_ZERO_SET,
+                          L_S(STR_PAGE_DLG, S_ID(IDS_DLG_SAVE_CALIBRATION_RESULTS),
+                              "Save calibration results... It can take a while."), is_saved)) {
+        this->show();
+    }
 
-    Qt::WindowFlags flags = Qt::CustomizeWindowHint;
-    QProgressDialog dlg(L_S(STR_PAGE_DLG, S_ID(IDS_DLG_SAVE_CALIBRATION_RESULTS), 
-                        "Save calibration results... It can take a while."),
-                        L_S(STR_PAGE_DLG, S_ID(IDS_DLG_CANCEL), "Cancel"),
-                        0,0,this,flags);
-    dlg.setWindowModality(Qt::WindowModal);
-    dlg.setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint | Qt::WindowSystemMenuHint |
-                       Qt::WindowMinimizeButtonHint | Qt::WindowMaximizeButtonHint);
-    dlg.setCancelButton(NULL);
-
-    QFutureWatcher<void> watcher;
-    connect(&watcher,SIGNAL(finished()),&dlg,SLOT(cancel()));
-    watcher.setFuture(future);
-
-    dlg.exec();
-    this->show();
+    if (is_saved == false)
+        MsgBox::Show(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_SAVE_CALIBRATION_FAILED), "Failed to save the calibration in the device!"));
 }
 
 void Calibration::on_abort()
 {
-    this->hide();
-    QFuture<void> future;
+    bool is_loaded = false;
 
-    future = QtConcurrent::run([&]{ 
-        _device_agent->set_config_bool(SR_CONF_ZERO_LOAD, true);
+    this->hide();
+
+    if (set_device_config(SR_CONF_ZERO_LOAD,
+                          L_S(STR_PAGE_DLG, S_ID(IDS_DLG_RELOAD_CALIBRATION_RESULTS),
+                              "Reload last calibration results... It can take a while."), is_loaded)) {
         reload_value();
+        this->show();
+    }
+}
+
+// Returns false if the device has changed meanwhile. Then this dialog is deleted, or will be soon.
+bool Calibration::set_device_config(int key, const QString text, bool &is_done)
+{
+    QPointer<Calibration> self(this);
+    DeviceAgent *const device_agent = _device_agent;
+    const ds_device_handle handle = device_agent->handle();
+
+    is_done = do_device_work(text, [device_agent, key]{
+        return device_agent->set_config_bool(key, true);
     });
 
-    Qt::WindowFlags flags = Qt::CustomizeWindowHint;
-    QProgressDialog dlg(L_S(STR_PAGE_DLG, S_ID(IDS_DLG_RELOAD_CALIBRATION_RESULTS), 
-                        "Reload last calibration results... It can take a while."),
-                        L_S(STR_PAGE_DLG, S_ID(IDS_DLG_CANCEL), "Cancel"),0,0,this,flags);
-    dlg.setWindowModality(Qt::WindowModal);
-    dlg.setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint | Qt::WindowSystemMenuHint |
-                       Qt::WindowMinimizeButtonHint | Qt::WindowMaximizeButtonHint);
-    dlg.setCancelButton(NULL);
-
-    QFutureWatcher<void> watcher;
-    connect(&watcher,SIGNAL(finished()),&dlg,SLOT(cancel()));
-    watcher.setFuture(future);
-
-    dlg.exec();
-    this->show();
+    return !self.isNull() && device_agent->handle() == handle;
 }
 
 void Calibration::reload_value()
@@ -350,7 +338,10 @@ void Calibration::on_reset()
     QString strMsg(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_SET_DEF_CAL_SETTING), 
         "All calibration settings will become the defualt values!"));
 
-    if (MsgBox::Confirm(strMsg)) {
+    QPointer<Calibration> self(this);
+
+    // The dialog is deleted if the device goes away while the question is open.
+    if (MsgBox::Confirm(strMsg) && !self.isNull()) {
         _device_agent->set_config_bool(SR_CONF_ZERO_DEFAULT, true);
         reload_value();
     }

@@ -22,6 +22,7 @@
 
 #include "storeprogress.h" 
 #include "../sigsession.h"
+#include <QFile>
 #include <QGridLayout>
 #include <QDialogButtonBox>
 #include <QTextEdit>
@@ -113,6 +114,7 @@ StoreProgress::StoreProgress(SigSession *session, QWidget *parent) :
 StoreProgress::~StoreProgress()
 {
     _store_session->wait();
+    delete _store_session;
 }
 
 void StoreProgress::closeEvent(QCloseEvent* event)
@@ -123,9 +125,28 @@ void StoreProgress::closeEvent(QCloseEvent* event)
         event->ignore();
         return;
     }
-   
-    _store_session->session()->set_saving(false);
-    _store_session->session()->broadcast_msg(DSV_MSG_SAVE_COMPLETE);
+
+    m_timer.stop();
+    _store_session->wait();
+
+    //What the thread reported. The errors before it are shown at once.
+    if (_is_done){
+        show_error();
+    }
+
+    SigSession *session = _store_session->session();
+    session->set_saving(false);
+    hide();
+
+    if (_store_session->is_saved()){
+        session->broadcast_msg(DSV_MSG_SAVE_COMPLETE);
+    }
+    else{
+        if (!_isExport){
+            session->restore_store_confirm_flag();
+        }
+        session->broadcast_msg(DSV_MSG_SAVE_NOT_DONE);
+    }
 
     delete this;
 }
@@ -136,7 +157,7 @@ void StoreProgress::keyPressEvent(QKeyEvent *event)
         close();
     }
     else { 
-        QWidget::keyPressEvent(event);
+        DSDialog::keyPressEvent(event);
     }
 }
 
@@ -164,7 +185,8 @@ void StoreProgress::accept()
         return;
     }
 
-    if (_isExport && _store_session->IsLogicDataType()){
+    // These controls are there if it was logic data that the dialog was opened for.
+    if (_isExport && _ckOrigin != NULL){
         bool ck  = _ckOrigin->isChecked();
         AppConfig &app = AppConfig::Instance();
         if (app.appOptions.originalData != ck){
@@ -174,7 +196,7 @@ void StoreProgress::accept()
     }
 
     // Get data range
-    if (_store_session->IsLogicDataType() && _view != NULL)
+    if (_start_cursor != NULL && _view != NULL)
     {
         uint64_t start_index = 0;
         uint64_t end_index = 0;
@@ -205,15 +227,6 @@ void StoreProgress::accept()
                 return;
             }
 
-            uint64_t total_count = _view->session().get_ring_sample_count();
-
-            if (start_index > total_count && end_index > total_count)
-            {
-                QString mStr = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_DATA_RANGE_HAVE_NO_DATA), "No data in the data range");
-                MsgBox::Show(mStr);
-                return;
-            }
-            
             if (start_index > end_index){
                 uint64_t tmp = start_index;
                 start_index = end_index;
@@ -221,7 +234,24 @@ void StoreProgress::accept()
             }
         }
 
+        uint64_t total_count = _view->session().get_ring_sample_count();
+
+        if (start_index > 0 && start_index >= total_count)
+        {
+            QString mStr = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_DATA_RANGE_HAVE_NO_DATA), "No data in the data range");
+            MsgBox::Show(mStr);
+            return;
+        }
+
         _store_session->SetDataRange(start_index, end_index);
+    }
+
+    if (QFile::exists(_store_session->GetFileName()))
+    {
+        QString mStr = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_FILE_OVERWRITE), "The file already exists. Overwrite it?");
+        if (!MsgBox::Confirm(mStr)){
+            return;
+        }
     }
 
     _progress->setVisible(true);
@@ -297,6 +327,9 @@ void StoreProgress::save_run(ISessionDataGetter *getter)
 
 void StoreProgress::export_run()
 {
+    // A change of the device has to wait until the dialog is closed.
+    _store_session->session()->set_saving(true);
+
     if (_store_session->IsLogicDataType())
     { 
         QFormLayout *lay = new QFormLayout();
@@ -377,11 +410,6 @@ void StoreProgress::on_progress_updated()
     else{
         _progress->setValue(100);
     }
-
-    const QString err = _store_session->error();
-	if (!err.isEmpty()) {
-		show_error();
-	}
 }
 
 void StoreProgress::on_change_file()

@@ -31,6 +31,7 @@
 #include <QWidget>
 #include <QNativeGestureEvent>
 #include <QElapsedTimer>
+#include <QPointer>
 #include <chrono>
 
 #include "../view/view.h"
@@ -58,6 +59,7 @@ enum UpdateEventType
 };
 
 class Signal;
+class TimeMarker;
 class View;
 
 //main graph view port, in the middle region
@@ -90,7 +92,6 @@ public:
         DSO_XM_STEP0,
         DSO_XM_STEP1,
         DSO_XM_STEP2,
-        DSO_YM,
         DSO_TRIG_MOVE
     };
 
@@ -122,6 +123,11 @@ public:
     void measure();
     void update(int event);
 
+    /**
+     * Called when no cursor follows the mouse any more, wherever it was dropped or deleted.
+     */
+    void end_cursor_move();
+
 protected:
     bool event(QEvent *event) override;
     void paintEvent(QPaintEvent *event) override;
@@ -150,6 +156,9 @@ private:
     void start_trigger_timer(int msec);
     void get_captured_progress(double &progress, int &progress100);
     void set_action(ActionType action);
+    void grab_cursor(TimeMarker *marker);
+    void put_back_cursor();
+    int  wheel_steps(int delta);
 
     void onLogicMouseRelease(QMouseEvent *event);
     void onDsoMouseRelease(QMouseEvent *event);
@@ -178,6 +187,10 @@ private:
     QPoint      _mouse_point;
     QPoint      _mouse_down_point;
     int64_t     _mouse_down_offset;
+    double      _mouse_down_scale;
+    QPointer<TimeMarker> _click_marker; // The cursor that the last press picked up.
+    uint64_t    _click_index;
+    int         _wheel_delta;
     double      _curScale;
     int64_t     _curOffset;
     int         _curSignalHeight;
@@ -185,6 +198,8 @@ private:
     bool        _measure_en;
     ActionType  _action_type;
     MeasureType _measure_type;
+    double      _measure_scale;     // The view when measure() ran last.
+    int64_t     _measure_offset;
     uint64_t    _cur_sample;
     uint64_t    _nxt_sample;
     uint64_t    _thd_sample;
@@ -215,10 +230,6 @@ private:
     bool        _transfer_started;
     int         _timer_cnt;
     Signal      *_drag_sig;
-    uint64_t    _hover_index;
-    bool        _hover_hit;
-    uint16_t    _hover_sig_index;
-    double      _hover_sig_value;
 
     QElapsedTimer   _elapsed_time;
     QTimer          _drag_timer;
@@ -227,12 +238,6 @@ private:
     int             _dso_xm_y;
     uint64_t        _dso_xm_index[DsoMeasureStages];
 
-    bool            _dso_ym_valid;
-    uint16_t        _dso_ym_sig_index;
-    double          _dso_ym_sig_value;
-    uint64_t        _dso_ym_index;
-    int             _dso_ym_start;
-    int             _dso_ym_end;
     int             _waiting_trig;
     bool            _dso_trig_moved;
     bool            _curs_moved;

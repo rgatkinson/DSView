@@ -94,6 +94,10 @@ dir_cmd = {
 # Other codes => RFU / Not Used
 }
 
+## ST25R3916 Datasheet DS12484 Rev 8 §4.4 Table 13. List of direct commands, column 'Chaining'
+# Direct commands that no other command can follow without releasing CS#
+dir_cmd_last = (0xC0, 0xC1, 0xD3, 0xD5, 0xD6, 0xD8, 0xD9, 0xDC, 0xDD, 0xDE, 0xDF)
+
 ## ST25R3916 Datasheet DS12484 Rev 2 (December 2019) §4.5 Registers Table 17. List of registers - Space A
 ## ST25R3916 Datasheet DS12484 Rev 2 (December 2019) §4.3.3 Serial peripheral interface (SPI) Table 11. SPI operation modes
 regsSpaceA = {
@@ -130,7 +134,7 @@ regsSpaceA = {
     0x16: 'MSKMAINIRQ',
     0x17: 'MSKTIMNFCIRQ',
     0x18: 'MSKERRWAKEIRQ',
-    0x19: 'TARGIRQ',
+    0x19: 'MSKTARGIRQ',
     0x1A: 'MAINIRQ',
     0x1B: 'TIMNFCIRQ',
     0x1C: 'ERRWAKEIRQ',

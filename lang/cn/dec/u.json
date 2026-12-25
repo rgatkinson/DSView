@@ -16,6 +16,10 @@
         "text": "数据包的全文解码"
     },
     {
+        "id": "dec_usb_request_opt_in_request_start",
+        "text": "IN请求开始于"
+    },
+    {
         "id": "dec_usb_signalling_chan_dp",
         "text": "USB D+信号"
     },

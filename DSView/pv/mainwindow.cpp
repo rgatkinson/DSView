@@ -42,6 +42,7 @@
 #include <QTextStream>
 #include <QJsonValue>
 #include <QJsonArray>
+#include <QSaveFile>
 #include <functional>
 #include "utility/formatting.h"
 
@@ -259,8 +260,8 @@ namespace pv
         connect(&_event, SIGNAL(session_error()), this, SLOT(on_session_error()));
         connect(&_event, SIGNAL(signals_changed()), this, SLOT(on_signals_changed()));
         connect(&_event, SIGNAL(receive_trigger(quint64)), this, SLOT(on_receive_trigger(quint64)));
-        connect(&_event, SIGNAL(frame_ended()), this, SLOT(on_frame_ended()), Qt::DirectConnection);
-        connect(&_event, SIGNAL(frame_began()), this, SLOT(on_frame_began()), Qt::DirectConnection);
+        connect(&_event, SIGNAL(frame_ended()), this, SLOT(on_frame_ended()));
+        connect(&_event, SIGNAL(frame_began()), this, SLOT(on_frame_began()));
         connect(&_event, SIGNAL(decode_done()), this, SLOT(on_decode_done()));
         connect(&_event, SIGNAL(data_updated()), this, SLOT(on_data_updated()));
         connect(&_event, SIGNAL(cur_snap_samplerate_changed()), this, SLOT(on_cur_snap_samplerate_changed()));
@@ -416,6 +417,21 @@ namespace pv
             details = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_DATA_OVERFLOW_DET), 
                       "USB bandwidth can not support current sample rate! \nPlease reduce the sample rate!");
             break;
+        case SigSession::File_err:
+            title = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_OPEN_FILE_ERROR), "Open file error!");
+            details = _device_agent->path();
+            if (QFile::exists(_device_agent->path()) == false){
+                details += "\n";
+                details += L_S(STR_PAGE_MSG, S_ID(IDS_MSG_FILE_NOT_EXIST), "File does not exist!");
+            }
+            break;
+        case SigSession::Data_incomplete:
+            dsv_info("MainWindow::on_session_error(),Data_incomplete, stop capture");
+            _session->stop_capture();
+            title = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_HARDWARE_ERROR), "Hardware Operation Failed");
+            details = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_DATA_INCOMPLETE_DET),
+                      "The USB connection failed, so the capture ended too early.\nThe data received before is kept. Please check the cable and the USB port!");
+            break;
         default:
             title = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_UNDEFINED_ERROR), "Undefined Error");
             details = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_UNDEFINED_ERROR_DET), "Not expected error!");
@@ -538,7 +554,11 @@ namespace pv
     {
         AppConfig &app = AppConfig::Instance();
         QString dateTimeString = Formatting::DateTimeToString(QDateTime::currentDateTime(), TimeStrigFormatType::TIME_STR_FORMAT_SHORT2);
-        QString default_name = app.userHistory.screenShotPath + "/" + APP_NAME + "-" + dateTimeString;
+        QString default_dir = app.userHistory.screenShotPath;
+        if (default_dir == ""){
+            default_dir = QDir::home().path();
+        }
+        QString default_name = default_dir + "/" + APP_NAME + "-" + dateTimeString;
 
         int x = parentWidget()->pos().x();
         int y = parentWidget()->pos().y();
@@ -571,6 +591,9 @@ namespace pv
     #endif       
 #else       
         QPixmap pixmap = QGuiApplication::primaryScreen()->grabWindow(winId());
+        if (pixmap.isNull()){
+            pixmap = grab(); // Wayland does not let a program read the screen.
+        }
 #endif
 
         QString format = "png";
@@ -593,7 +616,11 @@ namespace pv
                 fileName += "." + suffix;
             }
 
-            pixmap.save(fileName, suffix.toLatin1());
+            if (!pixmap.save(fileName, suffix.toLatin1()))
+            {
+                show_file_error(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_FAIL_TO_SAVE), "Failed to save"), fileName);
+                return;
+            }
 
             fileName = path::GetDirectoryName(fileName);
 
@@ -644,37 +671,50 @@ namespace pv
 
     bool MainWindow::on_load_session(QString name)
     {
-        return load_config_from_file(name);
+        return load_config_from_file(name, true);
     }
 
-    bool MainWindow::load_config_from_file(QString file)
+    void MainWindow::show_file_error(QString error, QString file)
+    {
+        MsgBox::Show(error + " " + file);
+    }
+
+    bool MainWindow::load_config_from_file(QString file, bool bShowError)
     {
         if (file == ""){
             dsv_err("File name is empty.");
             assert(false);
         }
 
-        _protocol_widget->del_all_protocol();
-
         std::string file_name = pv::path::ToUnicodePath(file);
         dsv_info("Load device profile: \"%s\"", file_name.c_str());
         
         QFile sf(file);
+        QJsonDocument doc;
 
         if (!sf.exists()){ 
             dsv_warn("Warning: device profile is not exists: \"%s\"", file_name.c_str());
-            return false;
         }
-
-        if (!sf.open(QIODevice::ReadOnly))
+        else if (!sf.open(QIODevice::ReadOnly))
         {
             dsv_warn("Warning: Couldn't open device profile to load!");
-            return false;
+        }
+        else
+        {
+            QString data = QString::fromUtf8(sf.readAll());
+            doc = QJsonDocument::fromJson(data.toUtf8());
+            sf.close();
         }
 
-        QString data = QString::fromUtf8(sf.readAll());
-        QJsonDocument doc = QJsonDocument::fromJson(data.toUtf8());
-        sf.close();
+        // There is always a channel that is on. A file without any is damaged, or no profile.
+        if (doc.object().value("Version").toInt() < 2 || doc.object().value("channel").toArray().isEmpty())
+        {
+            dsv_err("The device profile can't be used.");
+            if (bShowError){
+                show_file_error(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_FAIL_TO_LOAD), "Failed to load"), file);
+            }
+            return false;
+        }
 
         bool bDecoder = false;
         int ret = load_config_from_json(doc, bDecoder);
@@ -684,7 +724,7 @@ namespace pv
             _dso_trigger_widget->update_view();
         }
 
-        if (_device_agent->is_hardware()){
+        if (ret && _device_agent->is_hardware()){
             _title_ext_string = file;
             update_title_bar_text();
         }
@@ -843,11 +883,6 @@ namespace pv
             return false;
         }
 
-        if (sessionObj.contains("CollectMode") && _device_agent->is_hardware()){
-            int collect_mode = sessionObj["CollectMode"].toInt();
-            _session->set_collect_mode((DEVICE_COLLECT_MODE)collect_mode);
-        }
-
         int conf_dev_mode = sessionObj["DeviceMode"].toInt();
 
         if (_device_agent->is_hardware())
@@ -859,6 +894,16 @@ namespace pv
             {
                 MsgBox::Show(NULL, L_S(STR_PAGE_MSG, S_ID(IDS_MSG_PROFILE_NOT_COMPATIBLE), "Profile is not compatible with current device or mode!"), this);
                 return false;
+            }
+        }
+
+        // The checks are done. Nothing may be changed before this.
+        _protocol_widget->del_all_protocol();
+
+        if (sessionObj.contains("CollectMode") && _device_agent->is_hardware()){
+            int collect_mode = sessionObj["CollectMode"].toInt();
+            if (collect_mode >= COLLECT_SINGLE && collect_mode <= COLLECT_LOOP){
+                _session->set_collect_mode((DEVICE_COLLECT_MODE)collect_mode);
             }
         }
 
@@ -875,6 +920,13 @@ namespace pv
             {
                 const struct sr_config_info *info = _device_agent->get_config_info(options[i]);
 
+                // In files of version 2 it has the name that now belongs to SR_CONF_VTH.
+                if (info->key == SR_CONF_THRESHOLD && format_ver == 2 && !sessionObj.contains(info->name)
+                    && sessionObj.contains("Threshold Level")){
+                    const QJsonValue value = sessionObj.value("Threshold Level");
+                    sessionObj.insert(info->name, value);
+                }
+
                 if (!sessionObj.contains(info->name))
                     continue;
 
@@ -886,7 +938,13 @@ namespace pv
                 }
                 else if (info->datatype == SR_T_UINT64){
                     //from string text.
-                    gvar = g_variant_new_uint64(sessionObj[info->name].toString().toULongLong());         
+                    const quint64 value = sessionObj[info->name].toString().toULongLong();
+
+                    // The file is damaged. The device keeps what it has.
+                    if (value == 0 && (info->key == SR_CONF_SAMPLERATE || info->key == SR_CONF_LIMIT_SAMPLES))
+                        continue;
+
+                    gvar = g_variant_new_uint64(value);
                 }
                 else if (info->datatype == SR_T_UINT8){
                     if (sessionObj[info->name].toString() != "")
@@ -904,7 +962,7 @@ namespace pv
                         gvar = g_variant_new_double(sessionObj[info->name].toDouble()); 
                 }
                 else if (info->datatype == SR_T_CHAR){
-                    gvar = g_variant_new_string(sessionObj[info->name].toString().toLocal8Bit().data());
+                    gvar = g_variant_new_string(sessionObj[info->name].toString().toUtf8().data());
                 }
                 else if (info->datatype == SR_T_LIST)
                 { 
@@ -915,7 +973,7 @@ namespace pv
                         id = sessionObj[info->name].toInt();
                     }
                     else{
-                        QByteArray bytes = sessionObj[info->name].toString().toLocal8Bit();
+                        QByteArray bytes = sessionObj[info->name].toString().toUtf8();
                         const char *fd_key = bytes.data();
                         id = ds_dsl_option_value_to_code(conf_dev_mode, info->key, fd_key);
                         if (id == -1){
@@ -958,10 +1016,10 @@ namespace pv
                     if (QString(probe->name) == obj["name"].toString() &&
                         probe->type == obj["type"].toDouble())
                     {
-                        probe->vdiv = obj["vdiv"].toDouble();
+                        load_probe_scale(probe, obj);
                         probe->coupling = obj["coupling"].toDouble();
-                        probe->vfactor = obj["vfactor"].toDouble();
                         probe->trig_value = obj["trigValue"].toDouble();
+                        g_free(probe->map_unit);
                         probe->map_unit = g_strdup(obj["mapUnit"].toString().toStdString().c_str());
                         probe->map_min = obj["mapMin"].toDouble();
                         probe->map_max = obj["mapMax"].toDouble();
@@ -973,6 +1031,11 @@ namespace pv
         }
         else
         {
+            // A file lists only the channels that are on. But one from a device with 16
+            // channels, which has no trigger settings for 32, says nothing about the others.
+            const bool is_ch16_file = _device_agent->is_hardware()
+                    && !sessionObj.value("trigger").toObject().contains("stageTriggerExt32Value00");
+
             for (const GSList *l = _device_agent->get_channels(); l; l = l->next)
             {
                 sr_channel *const probe = (sr_channel *)l->data;
@@ -994,15 +1057,17 @@ namespace pv
                         
                         probe->enabled = obj["enabled"].toBool();
                         probe->name = g_strdup(chan_name.toStdString().c_str());
-                        probe->vdiv = obj["vdiv"].toDouble();
+                        load_probe_scale(probe, obj);
                         probe->coupling = obj["coupling"].toDouble();
-                        probe->vfactor = obj["vfactor"].toDouble();
                         probe->trig_value = obj["trigValue"].toDouble();
+                        g_free(probe->map_unit);
                         probe->map_unit = g_strdup(obj["mapUnit"].toString().toStdString().c_str());
                         probe->map_min = obj["mapMin"].toDouble();
                         probe->map_max = obj["mapMax"].toDouble();
 
-                        if (obj.contains("mapDefault"))
+                        // The map in a recording is the one that fits its data. Many
+                        // recordings say "default" of a map that the user entered.
+                        if (obj.contains("mapDefault") && !_device_agent->is_file())
                         {
                             probe->map_default = obj["mapDefault"].toBool();
                         }
@@ -1010,8 +1075,22 @@ namespace pv
                         break;
                     }
                 }
-                if (!isEnabled)
+                if (!isEnabled && !(is_ch16_file && probe->index >= 16))
                     probe->enabled = false;
+            }
+
+            // The device may be in a mode that has fewer channels.
+            int max_ch_num = 0;
+            if (mode == LOGIC && _device_agent->is_hardware()
+                && _device_agent->get_config_int16(SR_CONF_VLD_CH_NUM, max_ch_num))
+            {
+                int ch_num = 0;
+                for (const GSList *l = _device_agent->get_channels(); l; l = l->next)
+                {
+                    sr_channel *const probe = (sr_channel *)l->data;
+                    if (probe->enabled && ++ch_num > max_ch_num)
+                        probe->enabled = false;
+                }
             }
         }
 
@@ -1091,8 +1170,10 @@ namespace pv
         }
 
         // update UI settings
+        _sampling_bar->reload();
         _sampling_bar->update_sample_rate_list();
         _trigger_widget->device_updated();
+        _measure_widget->reload();
         _view->header_updated();
 
         // load trigger settings
@@ -1110,6 +1191,7 @@ namespace pv
                 haveDecoder = true;
                 StoreSession ss(_session);
                 ss.load_decoders(_protocol_widget, deArray);
+                _session->decode_captured_data();
                 _view->update_all_trace_postion();
             }
         }
@@ -1129,6 +1211,43 @@ namespace pv
         return true;
     }
 
+    // Only takes values that the device has. The dial of a channel can't show others, and the
+    // voltages are worked out with them.
+    void MainWindow::load_probe_scale(sr_channel *probe, const QJsonObject &obj)
+    {
+        const double vdiv = obj["vdiv"].toDouble();
+        const double vfactor = obj["vfactor"].toDouble();
+        GVariant *gvar_list = NULL;
+
+        if (vdiv > 0){
+            gvar_list = _device_agent->get_config_list(NULL, SR_CONF_PROBE_VDIV);
+        }
+
+        if (gvar_list != NULL)
+        {
+            GVariant *gvar_vdivs = g_variant_lookup_value(gvar_list, "vdivs", G_VARIANT_TYPE("at"));
+            if (gvar_vdivs != NULL)
+            {
+                gsize num = 0;
+                const uint64_t *const vdivs = (const uint64_t *)g_variant_get_fixed_array(
+                                                gvar_vdivs, &num, sizeof(uint64_t));
+
+                for (gsize i = 0; i < num; i++)
+                {
+                    if (vdivs[i] == vdiv)
+                        probe->vdiv = vdivs[i];
+                }
+                g_variant_unref(gvar_vdivs);
+            }
+            g_variant_unref(gvar_list);
+        }
+
+        // The menu of a channel has x1, x10 and x100.
+        if (vfactor >= 1 && vfactor <= 100){
+            probe->vfactor = vfactor;
+        }
+    }
+
     void MainWindow::load_channel_view_indexs(QJsonDocument &doc)
     {
         QJsonObject sessionObj = doc.object();
@@ -1137,31 +1256,34 @@ namespace pv
         if (mode != LOGIC)
             return;
 
-        std::vector<int> view_indexs;
+        bool bFind = false;
 
         for (const QJsonValue &value : sessionObj["channel"].toArray()){
             QJsonObject obj = value.toObject();
 
             if (obj.contains("view_index")){  
-                view_indexs.push_back(obj["view_index"].toInt());
+                for (auto s : _session->get_signals()){
+                    if (s->get_index() == obj["index"].toInt()){
+                        s->set_view_index(obj["view_index"].toInt());
+                        bFind = true;
+                    }
+                }
             }
         }
 
-         if (view_indexs.size()){
-            int i = 0;
-
-            for (auto s : _session->get_signals()){
-                s->set_view_index(view_indexs[i]);
-                i++;
-            }
-
+        if (bFind){
             _view->update_all_trace_postion();
         }
     }
     
     bool MainWindow::on_store_session(QString name)
     {
-        return save_config_to_file(name);
+        if (!save_config_to_file(name))
+        {
+            show_file_error(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_FAIL_TO_SAVE), "Failed to save"), name);
+            return false;
+        }
+        return true;
     }
 
     bool MainWindow::save_config_to_file(QString name)
@@ -1174,7 +1296,8 @@ namespace pv
         std::string file_name = pv::path::ToUnicodePath(name);
         dsv_info("Store session to file: \"%s\"", file_name.c_str());
 
-        QFile sf(name);
+        // It replaces a file that exists only after all has been written.
+        QSaveFile sf(name);
         if (!sf.open(QIODevice::WriteOnly | QIODevice::Text))
         {
             dsv_warn("Warning: Couldn't open profile to write!");
@@ -1191,7 +1314,13 @@ namespace pv
 
         QJsonDocument sessionDoc(sessionVar);
         outStream << QString::fromUtf8(sessionDoc.toJson());
-        sf.close();
+        outStream.flush();
+
+        if (!sf.commit())
+        {
+            dsv_warn("Warning: Couldn't write the profile: %s", sf.errorString().toUtf8().data());
+            return false;
+        }
         return true;
     }
 
@@ -1203,9 +1332,50 @@ namespace pv
             return false;
         }
 
+        // When a recording is opened, these settings replace those of its header. So they too
+        // must have the volts/div that the samples were taken with, whatever it was set to
+        // since.
+        QJsonArray channelVar = sessionVar["channel"].toArray();
+
+        for (int i = 0; i < channelVar.size(); i++)
+        {
+            QJsonObject s_obj = channelVar[i].toObject();
+            const int type = s_obj["type"].toInt();
+
+            if (type != SR_CHANNEL_DSO && type != SR_CHANNEL_ANALOG)
+                continue;
+
+            data::Snapshot *snapshot = _session->get_snapshot(type);
+
+            for (const GSList *l = _device_agent->get_channels(); l; l = l->next)
+            {
+                const sr_channel *const probe = (const sr_channel *)l->data;
+
+                if (probe->index != s_obj["index"].toInt() || probe->type != type)
+                    continue;
+
+                s_obj["vdiv"] = QJsonValue::fromVariant(static_cast<qulonglong>(snapshot->get_capture_vdiv(probe)));
+
+                if (type == SR_CHANNEL_ANALOG)
+                {
+                    double map_min, map_max;
+                    data::AnalogSnapshot *analog_snapshot = static_cast<data::AnalogSnapshot*>(snapshot);
+                    analog_snapshot->get_value_map(probe, map_min, map_max);
+                    s_obj["mapMin"] = map_min;
+                    s_obj["mapMax"] = map_max;
+
+                    // The data of a channel that was off mean nothing.
+                    if (!analog_snapshot->has_enabled_channel(probe->index))
+                        s_obj["enabled"] = false;
+                }
+            }
+            channelVar[i] = s_obj;
+        }
+        sessionVar["channel"] = channelVar;
+
         QJsonDocument sessionDoc(sessionVar);
         QString data = QString::fromUtf8(sessionDoc.toJson());
-        str.append(data.toLocal8Bit().data());
+        str.append(data.toUtf8().data());
         return true;
     }
 
@@ -1249,6 +1419,24 @@ namespace pv
                 return true;
             }
 
+            // A key that is held goes on scrolling, zooming and turning a dial. It must not do
+            // anything else again, such as start a capture, stop it, and start the next one.
+            if (ke->isAutoRepeat())
+            {
+                switch (ke->key())
+                {
+                case Qt::Key_PageUp:
+                case Qt::Key_PageDown:
+                case Qt::Key_Left:
+                case Qt::Key_Right:
+                case Qt::Key_Up:
+                case Qt::Key_Down:
+                    break;
+                default:
+                    return true;
+                }
+            }
+
             high_resolution_clock::time_point key_press_time = high_resolution_clock::now();
             milliseconds timeInterval = std::chrono::duration_cast<milliseconds>(key_press_time - _last_key_press_time);
             int64_t time_keep =  timeInterval.count();
@@ -1288,32 +1476,20 @@ namespace pv
                 break;
 
             case Qt::Key_PageUp:
-#ifdef _WIN32
-            case 33:
-#endif
                 _view->set_scale_offset(_view->scale(),
                                         _view->offset() - _view->get_view_width());
                 break;
             case Qt::Key_PageDown:
-#ifdef _WIN32
-            case 34:
-#endif
                 _view->set_scale_offset(_view->scale(),
                                         _view->offset() + _view->get_view_width());
 
                 break;
 
             case Qt::Key_Left:
-#ifdef _WIN32
-            case 37:
-#endif
                 _view->zoom(1);
                 break;
 
             case Qt::Key_Right:
-#ifdef _WIN32
-            case 39:
-#endif
                 _view->zoom(-1);
                 break;
 
@@ -1350,9 +1526,6 @@ namespace pv
                 break;
 
             case Qt::Key_Up: 
-#ifdef _WIN32
-            case 38:
-#endif
                 for (auto s : sigs)
                 {
                     if (s->signal_type() == SR_CHANNEL_DSO){
@@ -1368,9 +1541,6 @@ namespace pv
                 break;
 
             case Qt::Key_Down:
-#ifdef _WIN32
-            case 40:
-#endif
                 for (auto s : sigs)
                 {
                     if (s->signal_type() == SR_CHANNEL_DSO){
@@ -1470,7 +1640,7 @@ namespace pv
         AppConfig &app = AppConfig::Instance();
         int lan = app.frameOptions.language;
         QDesktopServices::openUrl(
-            QUrl("file:///" + dir.absolutePath() + "/ug" + QString::number(lan) + ".pdf"));
+            QUrl::fromLocalFile(dir.absolutePath() + "/ug" + QString::number(lan) + ".pdf"));
     }
 
     void MainWindow::update_capture()
@@ -1655,6 +1825,26 @@ namespace pv
         return ret;
     }
 
+    // A question that is open may be about the current device and its data. If there is one,
+    // sends the message about a device that was plugged in or out again later.
+    bool MainWindow::delay_device_event(int msg)
+    {
+        // The one in confirm_to_store_data() needs no delay, see _is_auto_switch_device.
+        // A box that was just closed counts too: who asked has not yet got the answer.
+        if (_is_save_confirm_msg || !pv::dialogs::DSMessageBox::IsAnyRunning()){
+            return false;
+        }
+
+        ds_device_handle handle = _device_agent->handle();
+
+        QTimer::singleShot(200, this, [this, msg, handle](){
+            if (_device_agent->handle() == handle){
+                OnMessage(msg);
+            }
+        });
+        return true;
+    }
+
     void MainWindow::check_config_file_version()
     {
         auto device_agent = _session->get_device();
@@ -1724,7 +1914,13 @@ namespace pv
         }
 
         if (file != ""){
-            bool ret = load_config_from_file(file);
+            _protocol_widget->del_all_protocol(); // Those of the mode before go in any case.
+            bool ret = load_config_from_file(file, false);
+            if (!ret && _device_agent->is_hardware() && file != _file_bar->genDefaultSessionFile()){
+                dsv_info("Can't use the last profile, try to load the default profile.");
+                file = _file_bar->genDefaultSessionFile();
+                ret = load_config_from_file(file, false);
+            }
             if (ret && _device_agent->is_hardware()){
                 _title_ext_string = file;
             }
@@ -1826,9 +2022,11 @@ namespace pv
             }
             case DSV_MSG_START_COLLECT_WORK_PREV:
             {
-                if (_device_agent->get_work_mode() == LOGIC)
-                    _trigger_widget->try_commit_trigger();
-                else if (_device_agent->get_work_mode() == DSO)
+                // In the other modes it only resets the logic trigger, which the library sends
+                // to a device in any mode.
+                _trigger_widget->try_commit_trigger();
+
+                if (_device_agent->get_work_mode() == DSO)
                     _dso_trigger_widget->check_setting();
 
                 _view->capture_init();
@@ -1847,6 +2045,7 @@ namespace pv
                 prgRate(0);
                 _view->repeat_unshow();
                 _view->on_state_changed(true);                 
+                _measure_widget->reCalc();
                 break;
             }
             case DSV_MSG_END_COLLECT_WORK:
@@ -1873,6 +2072,8 @@ namespace pv
                 load_device_config();
                 update_title_bar_text();
                 _sampling_bar->update_device_list();
+                // Also for the same device: it was opened again, and may be in another mode now.
+                _sampling_bar->update_sample_rate_list();
                 
                 _logo_bar->dsl_connected(_session->get_device()->is_hardware());
                 update_toolbar_view_status();
@@ -1944,7 +2145,7 @@ namespace pv
             }
             case DSV_MSG_DEVICE_DURATION_UPDATED:
             {
-                _trigger_widget->device_updated();
+                _trigger_widget->device_updated(_sampling_bar->get_sample_count());
                 _view->timebase_changed();
                 break;
             }
@@ -1987,6 +2188,10 @@ namespace pv
                 if (_msg != NULL){
                     _msg->close();
                     _msg = NULL;
+                }
+
+                if (delay_device_event(msg)){
+                    return;
                 }
 
                 _sampling_bar->update_device_list();
@@ -2050,10 +2255,21 @@ namespace pv
                     _msg = NULL;
                 }
 
+                if (delay_device_event(msg)){
+                    return;
+                }
+
                 // Save current config, and switch to the last device.
                 _session->device_event_object()->device_updated();
                 save_config();
                 _view->hide_calibration();
+
+                // The store confirm is not processed.
+                if (_is_save_confirm_msg){
+                    dsv_info("Device detached:Waitting for the confirm box be closed.");
+                    _is_auto_switch_device = true;
+                    return;
+                }
 
                 if (_session->is_saving()){
                     dsv_info("Device detached:Waitting for store the data. and will switch to new device.");
@@ -2074,18 +2290,36 @@ namespace pv
             {
                 _session->clear_store_confirm_flag();
 
+                ds_device_handle devh = _sampling_bar->get_next_device_handle();
+
                 if (_is_auto_switch_device)
                 {
                     _is_auto_switch_device = false;
                     _session->set_default_device();
                 }
-                else
+                else if (devh != NULL_HANDLE)
                 {
-                    ds_device_handle devh = _sampling_bar->get_next_device_handle();
-                    if (devh != NULL_HANDLE)
-                    {
-                        dsv_info("Auto switch to the selected device.");
-                        _session->set_device(devh);
+                    dsv_info("Auto switch to the selected device.");
+                    _session->set_device(devh);
+                }
+                break;
+            }
+            case DSV_MSG_SAVE_NOT_DONE:
+            {
+                // Stay with the data: a device that was chosen in the list is not switched to.
+                _sampling_bar->get_next_device_handle();
+
+                // One that was plugged in or out meanwhile can't be ignored, so ask again.
+                if (_is_auto_switch_device)
+                {
+                    _is_auto_switch_device = false;
+
+                    if (confirm_to_store_data()){
+                        _is_auto_switch_device = true;
+                        on_save();
+                    }
+                    else{
+                        _session->set_default_device();
                     }
                 }
                 break;
@@ -2213,7 +2447,7 @@ namespace pv
         if (_lst_title_string != title){
             _lst_title_string = title;
 
-            setWindowTitle(QApplication::translate("MainWindow", title.toLocal8Bit().data(), 0));
+            setWindowTitle(QApplication::translate("MainWindow", title.toUtf8().data(), 0));
             _title_bar->setTitle(this->windowTitle());
         }        
     }

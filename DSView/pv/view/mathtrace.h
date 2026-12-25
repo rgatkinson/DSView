@@ -124,8 +124,9 @@ public:
     QRect get_view_rect();
 
     QRectF get_rect(MathSetRegions type, int y, int right);
+    bool mouse_press(int right, const QPoint pt);
 
-    bool mouse_wheel(int right, const QPoint pt, const int shift);
+    bool mouse_wheel(int right, const QPoint pt, const double shift);
 
     pv::data::MathStack* get_math_stack();
 

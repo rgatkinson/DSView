@@ -89,6 +89,9 @@ MathStack::MathStack(pv::SigSession *session,
     _sample_num(0),
     _total_sample_num(0),
     _math_state(Init),
+    _factor1(0),
+    _factor2(0),
+    _math_factor(0),
     _envelope_en(false),
     _envelope_done(false)
 {
@@ -140,6 +143,8 @@ uint64_t MathStack::get_sample_num()
 
 void MathStack::realloc(uint64_t num)
 {
+    std::lock_guard<std::mutex> lock(_mutex);
+
     if (num != _total_sample_num) {
         free_envelop();
         _total_sample_num = num;
@@ -157,6 +162,8 @@ void MathStack::realloc(uint64_t num)
 
 void MathStack::enable_envelope(bool enable)
 {
+    std::lock_guard<std::mutex> lock(_mutex);
+
     if (!_envelope_done && enable)
         append_to_envelope_level(true);
     _envelope_en = enable;
@@ -380,18 +387,24 @@ void MathStack::calc_math(uint64_t mathFactor)
     auto k1 = _dsoSig1->get_factor();
     auto k2 = _dsoSig2->get_factor();
 
-    const double scale1 = _dsoSig1->get_vDialValue() / 1000.0 * k1 * DS_CONF_DSO_VDIVS *
-                          _dsoSig1->get_scale() / _dsoSig1->get_view_rect().height();
+    const double scale1 = _dsoSig1->get_capture_vdiv() / 1000.0 * k1 * DS_CONF_DSO_VDIVS /
+                          (_dsoSig1->get_ref_max() - _dsoSig1->get_ref_min());
 
     const double delta1 = _dsoSig1->get_hw_offset() * scale1;
 
-    const double scale2 = _dsoSig2->get_vDialValue() / 1000.0 * k2 * DS_CONF_DSO_VDIVS *
-                          _dsoSig2->get_scale() / _dsoSig2->get_view_rect().height();
+    const double scale2 = _dsoSig2->get_capture_vdiv() / 1000.0 * k2 * DS_CONF_DSO_VDIVS /
+                          (_dsoSig2->get_ref_max() - _dsoSig2->get_ref_min());
 
     const double delta2 = _dsoSig2->get_hw_offset() * scale2;
 
-    _sample_num = data->get_sample_count();
-    assert(_sample_num <= _total_sample_num);
+    const uint64_t sample_num = data->get_sample_count();
+    if (sample_num > _total_sample_num)
+        return; // realloc() has not been called for them yet.
+
+    _sample_num = sample_num;
+    _factor1 = k1;
+    _factor2 = k2;
+    _math_factor = mathFactor;
 
     const int index1 = _dsoSig1->get_index();
     const int index2 = _dsoSig2->get_index();
@@ -422,9 +435,21 @@ void MathStack::calc_math(uint64_t mathFactor)
 
     if (_envelope_en)
         append_to_envelope_level(true);
+    else
+        _envelope_done = false;
 
     // stop
     _math_state = Stopped;
+}
+
+// Computes the values again if they were computed with other factors than those of now.
+void MathStack::update_math(uint64_t mathFactor)
+{
+    if (_sample_num > 0
+        && (mathFactor != _math_factor
+            || _dsoSig1->get_factor() != _factor1
+            || _dsoSig2->get_factor() != _factor2))
+        calc_math(mathFactor);
 }
 
 void MathStack::reallocate_envelope(Envelope &e)
@@ -491,7 +516,10 @@ void MathStack::append_to_envelope_level(bool header)
         const Envelope &el = _envelope_level[level-1];
 
         // Expand the data buffer to fit the new samples
-        prev_length = e.length;
+        if (header)
+            prev_length = 0;
+        else
+            prev_length = e.length;
         e.length = el.length / EnvelopeScaleFactor;
 
         // Break off if there are no more samples to computed

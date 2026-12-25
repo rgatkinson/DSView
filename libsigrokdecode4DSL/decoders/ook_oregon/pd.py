@@ -140,7 +140,7 @@ class Decoder(srd.Decoder):
             # L2 decode.
             self.oregon_temp(2)
             self.oregon_channel(1)
-            self.oregon_battery(2)
+            self.oregon_battery(5)
             self.oregon_checksum_v1()
 
     def oregon_v2(self): # Convert to v3 format - discard odd bits.
@@ -209,7 +209,13 @@ class Decoder(srd.Decoder):
             error_message = 'Too short to decode'
             self.put(ook[0][0], ook[-1][1], self.out_ann, [1, [error_message]])
 
+    # The nibbles at the end can be missing if a message was cut off.
+    def oregon_have_nib(self, offset):
+        return offset < len(self.decoded_nibbles)
+
     def oregon_put_l2_param(self, offset, digits, dec_point, pre_label, label):
+        if not self.oregon_have_nib(offset + digits - 1):
+            return
         nib = self.decoded_nibbles
         result = 0
         out_string = ''.join(str(x[3]) for x in nib[offset:offset + digits])
@@ -228,15 +234,21 @@ class Decoder(srd.Decoder):
                 [2, [pre_label + result + label, result]])
 
     def oregon_temp(self, offset):
+        if not self.oregon_have_nib(offset + 3):
+            return
         nib = self.decoded_nibbles
         if nib[offset + 3][3] != '':
-            temp_sign = str(int(nib[offset + 3][3], 16))
-            temp_sign = '-' if temp_sign != '0' else '+'
+            temp_sign = int(nib[offset + 3][3], 16)
+            if self.ver == 'v1':        # Bit 1, bit 3 is the battery flag.
+                temp_sign &= 0x2
+            temp_sign = '-' if temp_sign != 0 else '+'
         else:
             temp_sign = '?'
         self.oregon_put_l2_param(offset, 3, 1, temp_sign, '\u2103')
 
     def oregon_baro(self, offset):
+        if not self.oregon_have_nib(offset + 3):
+            return
         nib = self.decoded_nibbles
         baro = ''
         if not (nib[offset + 2][3] == '' or nib[offset + 1][3] == ''
@@ -246,6 +258,8 @@ class Decoder(srd.Decoder):
                  self.out_ann, [2, [baro + ' mb', baro]])
 
     def oregon_wind_dir(self, offset):
+        if not self.oregon_have_nib(offset):
+            return
         nib = self.decoded_nibbles
         if nib[offset][3] != '':
             w_dir = int(int(nib[offset][3], 16) * 22.5)
@@ -277,7 +291,8 @@ class Decoder(srd.Decoder):
         nib = self.decoded_nibbles
         batt = 'OK'
         if nib[offset][3] != '':
-            if (int(nib[offset][3], 16) >> 2) & 0x1 == 1:
+            flag = 3 if self.ver == 'v1' else 2
+            if (int(nib[offset][3], 16) >> flag) & 0x1 == 1:
                 batt = 'Low'
             self.put(nib[offset][0], nib[offset][1],
                      self.out_ann, [2, ['Batt ' + batt, batt]])
@@ -287,8 +302,9 @@ class Decoder(srd.Decoder):
         self.sensor_id = (nib[0][3] + nib[1][3] + nib[2][3] + nib[3][3]).upper()
         nl, sensor_type = sensor.get(self.sensor_id, [['Unknown'], 'Unknown'])
         names = ','.join(nl)
-        # Allow user to try decoding an unknown sensor.
-        if sensor_type == 'Unknown' and self.unknown != 'Unknown':
+        # Allow user to try decoding an unknown sensor, or a known one whose
+        # readings can't be decoded by its type in the list.
+        if sensor_type in ('Unknown', '', 'Baro') and self.unknown != 'Unknown':
             sensor_type = self.unknown
         self.put(nib[0][0], nib[3][1], self.out_ann,
             [2, [names + ' - ' + sensor_type, names, nl[0]]])
@@ -342,11 +358,13 @@ class Decoder(srd.Decoder):
                     if checksum == (int(nib[nibbles + 1][3], 16) * 16 +
                                     int(nib[nibbles][3], 16)):
                         result = 'OK'
-                else:
+                else:                   # v1 sends the upper digit first.
                     if checksum == (int(nib[nibbles][3], 16) * 16 +
                                     int(nib[nibbles + 1][3], 16)):
                         result = 'OK'
             rx_check = (nib[nibbles + 1][3] + nib[nibbles][3]).upper()
+            if self.ver == 'v1':
+                rx_check = (nib[nibbles][3] + nib[nibbles + 1][3]).upper()
             details = '%s Calc %s Rx %s ' % (result, hex(checksum)[2:].upper(),
                                              rx_check)
             self.put(nib[nibbles][0], nib[nibbles + 1][1],
@@ -357,7 +375,7 @@ class Decoder(srd.Decoder):
         for i in range(nibbles):        # Add reversed nibbles.
             nibble = self.ookstring[i * 4 : i * 4 + 4]
             nibble = nibble[::-1]       # Reversed from right.
-            if 'E' in nibble:           # Abort checksum if there are errors.
+            if 'E' in nibble or len(nibble) < 4: # Abort checksum if there are errors.
                 checksum = -1
                 break
             checksum += int(nibble, 2)

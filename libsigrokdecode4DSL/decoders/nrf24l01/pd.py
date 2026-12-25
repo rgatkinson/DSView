@@ -111,8 +111,9 @@ class Decoder(srd.Decoder):
 
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
+        self.regs = dict(regs)
         if self.options['chip'] == 'xn297':
-            regs.update(xn297_regs)
+            self.regs.update(xn297_regs)
 
     def warn(self, pos, msg):
         '''Put a warning message 'msg' at 'pos'.'''
@@ -171,7 +172,7 @@ class Decoder(srd.Decoder):
     def format_command(self):
         '''Returns the label for the current command.'''
         if self.cmd == 'R_REGISTER':
-            reg = regs[self.dat][0] if self.dat in regs else 'unknown register'
+            reg = self.regs[self.dat][0] if self.dat in self.regs else 'unknown register'
             return 'Cmd R_REGISTER "{}"'.format(reg)
         else:
             return 'Cmd {}'.format(self.cmd)
@@ -187,11 +188,11 @@ class Decoder(srd.Decoder):
         '''
         buflen = 32
         if self.options['chip'] == 'xn297':
-            buglen = 64
+            buflen = 64
         if (b & 0xe0) in (0b00000000, 0b00100000):
             c = 'R_REGISTER' if not (b & 0xe0) else 'W_REGISTER'
             d = b & 0x1f
-            m = regs[d][1] if d in regs else 1
+            m = self.regs[d][1] if d in self.regs else 1
             return (c, d, 1, m)
         if b == 0b01010000:
             # nRF24L01 only
@@ -235,10 +236,10 @@ class Decoder(srd.Decoder):
 
         if type(regid) == int:
             # Get the name of the register.
-            if regid not in regs:
+            if regid not in self.regs:
                 self.warn(pos, 'unknown register')
                 return
-            name = regs[regid][0]
+            name = self.regs[regid][0]
         else:
             name = regid
 

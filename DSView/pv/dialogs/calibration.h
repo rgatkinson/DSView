@@ -80,6 +80,7 @@ private:
 
     void updateLangText();
     void BuildUI();
+    bool set_device_config(int key, const QString text, bool &is_done);
 
 private slots:
     void set_value(int value);

@@ -30,6 +30,9 @@ import math
 import sigrokdecode as srd
 from .lists import *
 
+class ChannelError(Exception):
+    pass
+
 class Decoder(srd.Decoder):
     api_version = 3
     id = 'ade77xx'
@@ -93,6 +96,8 @@ class Decoder(srd.Decoder):
         if ptype != 'DATA':
             return
         mosi, miso = data[1:]
+        if mosi is None:
+            raise ChannelError('MOSI pin required.')
 
         if len(self.mosi_bytes) == 0:
             self.ss_cmd = ss
@@ -114,23 +119,21 @@ class Decoder(srd.Decoder):
         self.expected = math.ceil(rblob[3] / 8)
         if len(self.mosi_bytes[1:]) != self.expected:
             return
-        valo, vali = None, None
         self.es_cmd = es
-        if self.expected == 3:
-            valo = self.mosi_bytes[1] << 16 | self.mosi_bytes[2] << 8 | \
-                   self.mosi_bytes[3]
-            vali = self.miso_bytes[1] << 16 | self.miso_bytes[2] << 8 | \
-                   self.miso_bytes[3]
-        elif self.expected == 2:
-            valo = self.mosi_bytes[1] << 8 | self.mosi_bytes[2]
-            vali = self.miso_bytes[1] << 8 | self.miso_bytes[2]
-        elif self.expected == 1:
-            valo = self.mosi_bytes[1]
-            vali = self.miso_bytes[1]
+        # A write has its value on MOSI, a read has it on MISO.
+        value_bytes = self.mosi_bytes[1:] if write else self.miso_bytes[1:]
+        self.reset_data()
+
+        if value_bytes[0] is None:
+            # A read, but MISO is not connected.
+            self.putx([0, [rblob[0]]])
+            return
+
+        value = 0
+        for b in value_bytes:
+            value = value << 8 | b
 
         if write:
-            self.putx([1, ['%s: {$}' % rblob[0], '@%02X' % valo]])
+            self.putx([1, ['%s: {$}' % rblob[0], '@%02X' % value]])
         else:
-            self.putx([0, ['%s: {$}' % rblob[0], '@%02X' % valo]])
-
-        self.reset_data()
+            self.putx([0, ['%s: {$}' % rblob[0], '@%02X' % value]])

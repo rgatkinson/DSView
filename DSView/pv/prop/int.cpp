@@ -118,8 +118,8 @@ QWidget* Int::get_widget(QWidget *parent, bool auto_commit)
     }
     else if (g_variant_type_equal(type, G_VARIANT_TYPE_UINT64))
     {
-        int_val = g_variant_get_uint64(_value);
-        range_min = 0, range_max = UINT64_MAX;
+        int_val = (int64_t)min((uint64_t)g_variant_get_uint64(_value), (uint64_t)INT64_MAX);
+        range_min = 0, range_max = INT64_MAX;
     }
     else
     {
@@ -132,14 +132,14 @@ QWidget* Int::get_widget(QWidget *parent, bool auto_commit)
     // 64-bit range on 32-bit machines. To solve the issue we need a
     // custom widget.
 
+    if (_range)
+        range_min = _range->first, range_max = _range->second;
+
     range_min = max(range_min, (int64_t)INT_MIN);
     range_max = min(range_max, (int64_t)INT_MAX);
+    int_val = min(max(int_val, range_min), range_max);
 
-    if (_range)
-        _spin_box->setRange((int)_range->first, (int)_range->second);
-    else
-        _spin_box->setRange((int)range_min, (int)range_max);
-
+    _spin_box->setRange((int)range_min, (int)range_max);
     _spin_box->setValue((int)int_val);
 
     if (auto_commit)
@@ -171,7 +171,7 @@ void Int::commit()
     else if (g_variant_type_equal(type, G_VARIANT_TYPE_INT32))
         new_value = g_variant_new_int32(_spin_box->value());
     else if (g_variant_type_equal(type, G_VARIANT_TYPE_UINT32))
-        new_value = g_variant_new_int32(_spin_box->value());
+        new_value = g_variant_new_uint32(_spin_box->value());
     else if (g_variant_type_equal(type, G_VARIANT_TYPE_INT64))
         new_value = g_variant_new_int64(_spin_box->value());
     else if (g_variant_type_equal(type, G_VARIANT_TYPE_UINT64))

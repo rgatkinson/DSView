@@ -26,11 +26,15 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <map>
+#include <atomic>
 #include <stdint.h> 
 #include <QString>
 #include <thread>
 #include <QDateTime>
 #include <list>
+#include <mutex>
+#include <condition_variable>
 
 #include "view/mathtrace.h"
 #include "data/mathstack.h"
@@ -140,7 +144,9 @@ public:
         Malloc_err, 
         Test_timeout_err,
         Pkt_data_err,
-        Data_overflow
+        Data_overflow,
+        File_err,
+        Data_incomplete
     };
 
 private:
@@ -169,7 +175,10 @@ public:
     bool set_file(QString name);
     void close_file(ds_device_handle dev_handle);
     bool start_capture(bool instant);
-    bool stop_capture();
+
+    // A DSLogic that still waits for its trigger only gets the order to send what it has, and
+    // the capture goes on until that has come. With @bForce it is over when this returns.
+    bool stop_capture(bool bForce = false);
     bool switch_work_mode(int mode);
 
     uint64_t cur_samplerate();
@@ -206,9 +215,21 @@ public:
 
     inline void clear_store_confirm_flag(){
         _confirm_store_time_id = _work_time_id;
+        _saved_time_id = _work_time_id;
+    }
+
+    // Ask about the capture again: it was to be saved, but is in no file yet.
+    inline void restore_store_confirm_flag(){
+        if (_saved_time_id != _work_time_id)
+            _confirm_store_time_id = _saved_time_id;
     }
 
 	std::vector<view::Signal*>& get_signals(); 
+
+    // The samples of a logic channel, or NULL if the channel is off. The decode thread asks for
+    // them, while the window may replace the signals.
+    data::LogicSnapshot* get_logic_channel_data(int index);
+
 
     bool add_decoder(srd_decoder *const dec, bool silent, DecoderStatus *dstatus, 
                         std::list<pv::data::decode::Decoder*> &sub_decoders, view::Trace* &out_trace);
@@ -415,6 +436,7 @@ public:
     }
 
     void on_load_config_end();
+    void decode_captured_data();
     void init_signals(); 
 
     inline bool is_doing_action(){
@@ -466,6 +488,9 @@ private:
 
     bool exec_capture();
     void exit_capture();
+    void repeat_capture();
+    void on_capture_failed();
+    void stop_capture_timers();
 
     inline void data_updated(){
         _callback->data_updated();
@@ -480,16 +505,14 @@ private:
     }
   
     void add_decode_task(view::DecodeTrace *trace);
-    void remove_decode_task(view::DecodeTrace *trace);
-    void clear_all_decode_task(int &runningDex);
-
-    inline void clear_all_decode_task2(){
-        int run_dex = 0;
-        clear_all_decode_task(run_dex);
-    }
+    void restart_decode_task(view::DecodeTrace *trace);
+    void restart_changed_decoders();
+    bool is_waiting_decode_task(view::DecodeTrace *trace);
+    void clear_all_decode_task2();
    
     void decode_task_proc();
     view::DecodeTrace* get_top_decode_task();    
+    bool end_decode_task(view::DecodeTrace *trace);
 
     void capture_init(); 
     void nodata_timeout();
@@ -498,7 +521,7 @@ private:
     void attach_data_to_signal(SessionData *data);
 
     bool action_start_capture(bool instant);
-    bool action_stop_capture();
+    bool action_stop_capture(bool bForce);
 
     inline void set_session_time(QDateTime time){
         _session_time = time;
@@ -544,6 +567,7 @@ private:
     void trig_check_timeout();
 
     void clear_signals(); 
+    void place_new_channels();
 
     inline void data_lock(){
         _data_lock = true;
@@ -554,14 +578,18 @@ private:
     }
 
     view::Trace* get_channel_by_index(int orgIndex);
-    void make_channels_view_index(int start_dex = -1);
+    void make_channels_view_index();
  
 private:
     mutable std::mutex      _sampling_mutex;
     mutable std::mutex      _data_mutex;
-    mutable std::mutex      _decode_task_mutex;  
+    mutable std::mutex      _decode_task_mutex;  // For _decode_tasks, _decoding_trace and _is_decoding.
+    mutable std::mutex      _signals_mutex;      // For _signals where the decoders are not stopped.
+    std::condition_variable _decode_task_cond;   // _decoding_trace has changed.
     std::thread             _decode_thread;
     volatile bool           _is_decoding;
+    view::DecodeTrace       *_decoding_trace; // The decode thread uses it, and the captured data.
+    bool                    _is_decode_live;  // The decoders follow the capture while it runs.
  
 	std::vector<view::Signal*>      _signals; 
     std::vector<view::DecodeTrace*> _decode_traces;
@@ -598,7 +626,7 @@ private:
     uint64_t    _save_start;
     uint64_t    _save_end; 
     volatile bool  _is_working;
-    double      _repeat_intvl; // The progress wait timer interval.
+    double      _repeat_intvl; // The pause that the user has set for the buffer mode, in seconds.
     int         _repeat_hold_prg; // The time sleep progress
     int         _repeat_wait_prog_step;
     bool        _is_saving;
@@ -607,6 +635,7 @@ private:
     int         _work_time_id;
     int         _capture_times; 
     int         _confirm_store_time_id;
+    int         _saved_time_id;
     uint64_t    _rt_refresh_time_id;
     uint64_t    _rt_ck_refresh_time_id;
     DEVICE_COLLECT_MODE    _clt_mode;
@@ -628,6 +657,9 @@ private:
     sr_status       _dso_status;
     bool            _dso_status_valid;
     uint64_t        _capture_work_time;
+    bool            _is_lib_failed;
+    std::atomic<bool> _is_device_too_slow;
+    std::map<ds_device_handle, QString> _file_paths; // Of the files in the device list.
    
 private:
 	// TODO: This should not be necessary. Multiple concurrent

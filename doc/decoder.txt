@@ -25,6 +25,7 @@ output types:
 	2.OUTPUT_PYTHON
 	3.OUTPUT_BINARY
 	4.OUTPUT_META
+	5.OUTPUT_LOGIC
 	
 default sample rate name: SRD_CONF_SAMPLERATE,value is 10000
 

@@ -19,6 +19,9 @@
 
 import sigrokdecode as srd
 
+class ChannelError(Exception):
+    pass
+
 class Decoder(srd.Decoder):
     api_version = 3
     id = 'nes_gamepad'
@@ -101,5 +104,7 @@ class Decoder(srd.Decoder):
 
         if ptype != 'DATA':
           return
+        if miso is None:
+            raise ChannelError('MISO pin required.')
 
         self.handle_data(miso)

@@ -21,6 +21,17 @@
       <DSViewData Include="$(DSViewRoot)NEWS25;$(DSViewRoot)NEWS31;$(DSViewRoot)ug25.pdf;$(DSViewRoot)ug31.pdf" />
     </ItemGroup>
     <Copy SourceFiles="@(DSViewData)" DestinationFiles="@(DSViewData->'$(OutDir)%(DeployTo)%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+
+    <!-- Delete what has no source any more, or DSView would still load a decoder that was renamed
+         or removed. With its folder goes the __pycache__ that Python made in it. -->
+    <ItemGroup>
+      <DeployedDSViewData Include="$(OutDir)res\**;$(OutDir)demo\**;$(OutDir)lang\**;$(OutDir)decoders\**" Exclude="$(OutDir)decoders\**\__pycache__\**" />
+      <DeployedDSViewData Remove="@(DSViewData->'$(OutDir)%(DeployTo)%(RecursiveDir)%(Filename)%(Extension)')" />
+      <DeployedDecoder Include="$([System.IO.Directory]::GetDirectories('$(OutDir)decoders'))" />
+      <RemovedDecoder Include="@(DeployedDecoder)" Condition="!Exists('$(DSViewRoot)libsigrokdecode4DSL\decoders\%(Filename)%(Extension)')" />
+    </ItemGroup>
+    <Delete Files="@(DeployedDSViewData)" />
+    <RemoveDir Directories="@(RemovedDecoder)" />
   </Target>
 
   <!-- python3.dll is what DSView.exe asks for. It passes every call on to the DLL of its

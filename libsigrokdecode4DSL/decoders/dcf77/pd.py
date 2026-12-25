@@ -75,6 +75,12 @@ class Decoder(srd.Decoder):
         self.datebits = []
         self.bitcount = 0 # Counter for the DCF77 bits (0..58)
         self.dcf77_bitnumber_is_known = 0
+        # Start of the last second that had a valid pulse, None as long as no
+        # minute mark was seen.
+        self.ss_second = None
+        # Whether a second minute mark came in the right place.
+        self.mark_is_confirmed = False
+        self.field_is_complete = False
 
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
@@ -90,6 +96,45 @@ class Decoder(srd.Decoder):
     def putb(self, data):
         # Annotation for a multi-bit DCF77 field.
         self.put(self.ss_block, self.samplenum, self.out_ann, data)
+
+    def seconds_passed(self):
+        return round((self.ss_bit - self.ss_second) / self.samplerate)
+
+    def update_bitcount(self):
+        '''Set bitcount to the second in which the current pulse began.
+
+        Before the first minute mark, the pulses are counted. After it, the
+        time counts, so that a lost pulse or one of invalid length doesn't
+        move the bits that follow it.
+
+        Returns False if there already was a valid pulse in this second.'''
+        if self.ss_second is None:
+            return True
+        lost = self.seconds_passed() - 1
+        if lost < 0:
+            return False
+        self.ss_second = self.ss_bit
+        if lost > 0:
+            self.field_is_complete = False
+
+        # Second 59 has no pulse. If there is a leap second, it has one, and
+        # second 60 has none.
+        seconds = 61 if self.bitcount == 60 else 60
+        self.bitcount += lost
+        if self.bitcount >= seconds:
+            # A new minute.
+            self.bitcount = (self.bitcount - seconds) % 60
+            self.datebits = []
+            if lost == 1:
+                self.dcf77_bitnumber_is_known = 1
+                self.mark_is_confirmed = True
+        elif self.bitcount == 60:
+            # There is no minute mark here. Look for another one.
+            self.bitcount = 0
+            self.dcf77_bitnumber_is_known = 0
+            self.ss_second = None
+            self.mark_is_confirmed = False
+        return True
 
     # TODO: Which range to use? Only the 100ms/200ms or full second?
     def handle_dcf77_bit(self, bit):
@@ -111,6 +156,14 @@ class Decoder(srd.Decoder):
         # Collect bits 36-58, we'll need them for a parity check later.
         if c in range(36, 58 + 1):
             self.datebits.append(bit)
+
+        # Decode a field (or its parity) only if no bit of it is missing.
+        if c in (0, 1, 15, 16, 17, 18, 19, 20, 21, 29, 36, 42, 45, 50, 59):
+            self.field_is_complete = True # The first bit of a field.
+        elif c == 58:
+            self.field_is_complete = len(self.datebits) == 58 - 36 + 1
+        if not self.field_is_complete:
+            return
 
         # Output specific "decoded" annotations for the respective DCF77 bits.
         if c == 0:
@@ -211,11 +264,11 @@ class Decoder(srd.Decoder):
                 self.tmp |= (bit << (c - 42))
             if c == 44:
                 d = bcd2int(self.tmp)
-                try:
+                if d in range(1, 7 + 1):
                     dn = calendar.day_name[d - 1] # day_name[0] == Monday
                     self.putb([13, ['Day of week: %d (%s)' % (d, dn),
                                     'DoW: %d (%s)' % (d, dn)]])
-                except IndexError:
+                else:
                     self.putb([19, ['Day of week: %d (%s)' % (d, 'invalid'),
                                     'DoW: %d (%s)' % (d, 'inv')]])
         elif c in range(45, 49 + 1):
@@ -227,11 +280,11 @@ class Decoder(srd.Decoder):
                 self.tmp |= (bit << (c - 45))
             if c == 49:
                 m = bcd2int(self.tmp)
-                try:
+                if m in range(1, 12 + 1):
                     mn = calendar.month_name[m] # month_name[1] == January
                     self.putb([14, ['Month: %d (%s)' % (m, mn),
                                     'Mon: %d (%s)' % (m, mn)]])
-                except IndexError:
+                else:
                     self.putb([19, ['Month: %d (%s)' % (m, 'invalid'),
                                     'Mon: %d (%s)' % (m, 'inv')]])
         elif c in range(50, 57 + 1):
@@ -256,6 +309,11 @@ class Decoder(srd.Decoder):
     def decode(self):
         if not self.samplerate:
             raise SamplerateError('Cannot decode without samplerate.')
+
+        # Decoding may start anywhere in a capture, and there was no edge yet.
+        self.wait()
+        self.ss_bit_old = self.samplenum
+
         while True:
             if self.state == 'WAIT FOR RISING EDGE':
                 # Wait until the next rising edge occurs.
@@ -274,10 +332,19 @@ class Decoder(srd.Decoder):
                 # minute) is around 2000ms. Thus, if we see an edge with a
                 # 2000ms distance to the last one, this edge marks the
                 # beginning of a new minute (and DCF77 bit 0 of that minute).
+                # A lost pulse leaves the same distance, but not in the place
+                # of the minute mark. As long as there was only one mark, it
+                # may have been a lost pulse, too. So don't decode any more
+                # until a mark comes in its place.
                 if len_edges_ms in range(1600, 2400 + 1):
-                    self.bitcount = 0
-                    self.ss_bit_old = self.ss_bit
-                    self.dcf77_bitnumber_is_known = 1
+                    if self.ss_second is None:
+                        self.bitcount = 0
+                        self.datebits = []
+                        self.ss_second = self.ss_bit - self.samplerate
+                        self.dcf77_bitnumber_is_known = 1
+                    elif not self.mark_is_confirmed and \
+                         self.bitcount + self.seconds_passed() <= 60:
+                        self.dcf77_bitnumber_is_known = 0
 
                 self.ss_bit_old = self.ss_bit
                 self.state = 'GET BIT'
@@ -302,7 +369,7 @@ class Decoder(srd.Decoder):
                 else:
                     bit = -1
 
-                if bit in (0, 1):
+                if bit in (0, 1) and self.update_bitcount():
                     self.handle_dcf77_bit(bit)
                     self.bitcount += 1
                 else:

@@ -253,8 +253,9 @@ class Decoder(srd.Decoder):
         # followed by four at 1kHz. We do not check the frequency but simply
         # check the lengths of successive pulses against the first. This means
         # we have no need to account for the accuracy (or lack of) of the
-        # host's oscillator.
-        if self.eseq_pairnum == 0 or abs(self.eseq_reflen - (end - start)) > 2:
+        # host's oscillator. The pulses may differ by 5 %, since not every host
+        # times them exactly and the target only looks at the ratio of 2:1.
+        if self.eseq_pairnum == 0 or abs(self.eseq_reflen - (end - start)) > max(2, self.eseq_reflen * 0.05):
             self.eseq_potential_start(start, end)
 
         elif self.eseq_pairnum < 4:

@@ -64,7 +64,13 @@ public:
 
 	bool is_numberic();
 
-	const std::vector<QString>& annotations() const;
+	std::vector<QString> annotations() const;
+
+	//the text that the decode list shows, empty if the annotation has none
+	QString first_text() const;
+
+private:
+	const std::vector<QString>& text_lines() const;
 
 private:
 	uint64_t 		_start_sample;

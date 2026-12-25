@@ -41,12 +41,19 @@ Decoder::Decoder(const srd_decoder *const dec):
 	_decode_end_back = 0;
 }
 
-Decoder::~Decoder()
+static void release_options(std::map<std::string, GVariant*> &options)
 {
-    for (auto i = _options_back.begin(); i != _options_back.end(); i++){
+    for (auto i = options.begin(); i != options.end(); i++){
         if ((*i).second)
             g_variant_unref((*i).second);
 	}
+    options.clear();
+}
+
+Decoder::~Decoder()
+{
+    release_options(_options_back);
+    release_options(_options);
 }
   
 void Decoder::set_probes(std::map<const srd_channel*, int> probes)
@@ -58,10 +65,10 @@ void Decoder::set_probes(std::map<const srd_channel*, int> probes)
 void Decoder::set_option(const char *id, GVariant *value)
 {
 	assert(value);
+	g_variant_ref_sink(value);
     if (_options_back[id]) {
         g_variant_unref(_options_back[id]);
     }
-	g_variant_ref(value);
     _options_back[id] = value;
     _setted = true;
 }
@@ -80,8 +87,14 @@ void Decoder::set_decode_region(uint64_t start, uint64_t end)
 bool Decoder::commit()
 {
     if (_setted) {
+        std::lock_guard<std::mutex> lock(_mutex);
+
         _probes = _probes_back;
+        release_options(_options);
         _options = _options_back;
+        for (auto i = _options.begin(); i != _options.end(); i++){
+            g_variant_ref((*i).second);
+        }
         _decode_start = _decode_start_back;
         _decode_end = _decode_end_back;
         _setted = false;
@@ -94,6 +107,8 @@ bool Decoder::commit()
 
 int Decoder::first_probe_index()
 {
+	std::lock_guard<std::mutex> lock(_mutex);
+
 	auto it = _probes.begin();
 	if (it != _probes.end()){
 		return (*it).second;
@@ -135,6 +150,8 @@ std::vector<const srd_channel*> Decoder::binded_probe_list()
 
 bool Decoder::have_required_probes()
 {
+	std::lock_guard<std::mutex> lock(_mutex);
+
 	for (GSList *l = _decoder->channels; l; l = l->next) {
 		const srd_channel *const pdch = (const srd_channel*)l->data;
 		assert(pdch);
@@ -150,33 +167,38 @@ srd_decoder_inst* Decoder::create_decoder_inst(srd_session *session)
 	GHashTable *const opt_hash = g_hash_table_new_full(g_str_hash,
 		g_str_equal, g_free, (GDestroyNotify)g_variant_unref);
 
-	for (auto i = _options.begin(); i != _options.end(); i++)
+	// Its keys belong to the channels
+	GHashTable *const probes = g_hash_table_new_full(g_str_hash,
+		g_str_equal, NULL, (GDestroyNotify)g_variant_unref);
+
 	{
-		GVariant *const value = (*i).second;
-		g_variant_ref(value);
-		g_hash_table_replace(opt_hash, (void*)g_strdup(
-			(*i).first.c_str()), value);
+		std::lock_guard<std::mutex> lock(_mutex);
+
+		for (auto i = _options.begin(); i != _options.end(); i++)
+		{
+			GVariant *const value = (*i).second;
+			g_variant_ref(value);
+			g_hash_table_replace(opt_hash, (void*)g_strdup(
+				(*i).first.c_str()), value);
+		}
+
+		for(auto it = _probes.begin(); it != _probes.end(); it++)
+		{
+			GVariant *const gvar = g_variant_new_int32((*it).second);
+			g_variant_ref_sink(gvar);
+			g_hash_table_insert(probes, (*it).first->id, gvar);
+		}
 	}
 
 	srd_decoder_inst *const decoder_inst = srd_inst_new(
 		session, _decoder->id, opt_hash);
 	g_hash_table_destroy(opt_hash);
 
-	if(!decoder_inst)
-		return NULL;
-
 	// Setup the probes
-	GHashTable *const probes = g_hash_table_new_full(g_str_hash,
-		g_str_equal, g_free, (GDestroyNotify)g_variant_unref);
+	if (decoder_inst)
+		srd_inst_channel_set_all(decoder_inst, probes);
 
-    for(auto it = _probes.begin(); it != _probes.end(); it++)
-	{
-        GVariant *const gvar = g_variant_new_int32((*it).second);
-		g_variant_ref_sink(gvar);
-		g_hash_table_insert(probes, (*it).first->id, gvar);
-	}
-
-    srd_inst_channel_set_all(decoder_inst, probes);
+	g_hash_table_destroy(probes);
 
 	return decoder_inst;
 }

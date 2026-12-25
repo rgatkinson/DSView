@@ -57,6 +57,13 @@ namespace pv
         const QString SamplingBar::RLEString = "(RLE)";
         const QString SamplingBar::DIVString = " / div";
 
+        // Is a duration as long as one of the list? The longest one there comes from the same
+        // numbers in another way, and must not be missed because of a rounding error.
+        static bool is_as_long_as(double duration, double sel_val)
+        {
+            return duration >= sel_val * (1 - 1e-9);
+        }
+
         SamplingBar::SamplingBar(SigSession *session, QWidget *parent) : QToolBar("Sampling Bar", parent),
                                                                          _device_type(this),
                                                                          _device_selector(this),
@@ -72,10 +79,10 @@ namespace pv
             _updating_sample_count = false;
             _is_run_as_instant = false;
 
-            _last_device_handle = NULL_HANDLE;
             _last_device_index = -1;
             _next_switch_device = NULL_HANDLE;
             _view = NULL;
+            _wanted_duration = SR_SEC(1);
 
             _session = session;
             _device_agent = _session->get_device();
@@ -262,11 +269,15 @@ namespace pv
             _session->broadcast_msg(DSV_MSG_BEGIN_DEVICE_OPTIONS);
 
             pv::dialogs::DeviceOptions dlg(this);
-            connect(_session->device_event_object(), SIGNAL(device_updated()), &dlg, SLOT(reject()));
+            connect(_session->device_event_object(), SIGNAL(device_updated()), &dlg, SLOT(on_device_updated()));
 
             ret = dlg.exec();
 
-            if (ret == QDialog::Accepted)
+            const bool is_accepted = ret == QDialog::Accepted;
+
+            // A new operation mode or channel mode is in use already, also if the dialog was closed
+            // without OK. The signals and the lists here must fit it.
+            if (is_accepted || dlg.is_mode_changed())
             {
                 if (_session->have_view_data() == false)
                     this->commit_settings();
@@ -280,7 +291,7 @@ namespace pv
                 bool test;
                 bool ret;
 
-                if (mode == DSO){
+                if (mode == DSO && is_accepted){
                     _device_agent->get_config_bool(SR_CONF_ZERO, zero);
                    
                     if (zero){
@@ -314,10 +325,14 @@ namespace pv
 
         void SamplingBar::zero_adj()
         { 
+            // The calibration needs all channels, and switches some off again on the way.
+            map<int, bool> enabled_status;
+
             for (auto s : _session->get_signals())
             {
                 if (s->signal_type() == SR_CHANNEL_DSO){
                     view::DsoSignal *dsoSig = (view::DsoSignal*)s;
+                    enabled_status[dsoSig->get_index()] = dsoSig->enabled();
                     dsoSig->set_enable(true);
                 }
             }
@@ -337,7 +352,13 @@ namespace pv
                 _session->start_capture(false);
 
             pv::dialogs::WaitingDialog wait(this, _session, SR_CONF_ZERO);
-            if (wait.start() == QDialog::Rejected)
+            const int ret = wait.start();
+
+            // The device is gone. What follows is not for the one that took its place.
+            if (wait.is_device_updated())
+                return;
+
+            if (ret == QDialog::Rejected)
             {
                 for (auto s : _session->get_signals())
                 {
@@ -350,6 +371,17 @@ namespace pv
 
             if (_session->is_working())
                 _session->stop_capture();
+
+            for (auto s : _session->get_signals())
+            {
+                if (s->signal_type() == SR_CHANNEL_DSO){
+                    view::DsoSignal *dsoSig = (view::DsoSignal*)s;
+                    // On first: at the end the driver has switched all channels on in the hardware,
+                    // also one that is off here, and set_enable() does nothing if nothing changes.
+                    dsoSig->set_enable(true);
+                    dsoSig->set_enable(enabled_status[dsoSig->get_index()]);
+                }
+            }
 
             set_sample_count_index(index_back);
             commit_hori_res();
@@ -435,7 +467,7 @@ namespace pv
             connect(&_sample_rate, SIGNAL(currentIndexChanged(int)),
                     this, SLOT(on_samplerate_sel(int)));
 
-            update_sample_count_selector();
+            update_sample_count_selector(true);
         }
 
         void SamplingBar::update_sample_rate_selector_value()
@@ -466,10 +498,12 @@ namespace pv
         {
             (void)index;
             if (_device_agent->get_work_mode() != DSO)
-                update_sample_count_selector();
+                update_sample_count_selector(false);
         }
 
-        void SamplingBar::update_sample_count_selector()
+        // Makes the list of durations for the present sample rate, and selects the duration that
+        // the device has, or the wanted one.
+        void SamplingBar::update_sample_count_selector(bool from_device)
         {
             bool stream_mode = false;
             uint64_t hw_depth = 0;
@@ -501,15 +535,15 @@ namespace pv
 
             if (mode == LOGIC)
             {
-#if defined(__x86_64__) || defined(_M_X64)
-                sw_depth = LogicMaxSWDepth64;
-#elif defined(__i386) || defined(_M_IX86)
                 int ch_num = _session->get_ch_num(SR_CHANNEL_LOGIC);
-                if (ch_num <= 0)
+
+                // It is the memory that can be addressed that counts, on any processor.
+                if (sizeof(void*) >= 8)
+                    sw_depth = LogicMaxSWDepth64;
+                else if (ch_num <= 0)
                     sw_depth = LogicMaxSWDepth32;
                 else
                     sw_depth = LogicMaxSWDepth32 / ch_num;
-#endif
             }
             else
             {
@@ -528,7 +562,9 @@ namespace pv
                 _device_agent->get_config_uint64(SR_CONF_MIN_TIMEBASE, min_timebase);
             }
 
-            if (0 != _sample_count.count())
+            if (!from_device)
+                pre_duration = _wanted_duration;
+            else if (0 != _sample_count.count())
                 pre_duration = _sample_count.itemData(
                                                 _sample_count.currentIndex())
                                    .value<double>();
@@ -606,7 +642,7 @@ namespace pv
                 for (int i = 0; i < _sample_count.count(); i++)
                 {
                     double sel_val = _sample_count.itemData(i).value<double>();
-                    if (pre_duration >= sel_val)
+                    if (is_as_long_as(pre_duration, sel_val))
                     {
                         set_sample_count_index(i);
                         break;
@@ -615,8 +651,12 @@ namespace pv
             }
             _updating_sample_count = false;
 
-            update_sample_count_selector_value();
-            on_samplecount_sel(_sample_count.currentIndex());
+            // The device learns of a new rate or duration only when a capture starts.
+            if (from_device)
+                update_sample_count_selector_value();
+
+            double hori_res = -1;
+            apply_sample_count(hori_res);
 
             connect(&_sample_count, SIGNAL(currentIndexChanged(int)), this, SLOT(on_samplecount_sel(int)));
         }
@@ -655,6 +695,8 @@ namespace pv
                 const uint64_t samplerate = _device_agent->get_sample_rate();
                 duration = duration / samplerate * SR_SEC(1);
             }
+            _wanted_duration = duration;
+
             assert(!_updating_sample_count);
             _updating_sample_count = true;
 
@@ -664,7 +706,7 @@ namespace pv
                 for (int i = 0; i < _sample_count.count(); i++)
                 {
                     double sel_val = _sample_count.itemData(i).value<double>();
-                    if (duration >= sel_val)
+                    if (is_as_long_as(duration, sel_val))
                     {
                         set_sample_count_index(i);
                         break;
@@ -694,6 +736,8 @@ namespace pv
         {
             (void)index;
 
+            _wanted_duration = get_hori_res();
+
             double hori_res = -1;
             apply_sample_count(hori_res);
         }
@@ -701,6 +745,18 @@ namespace pv
         double SamplingBar::get_hori_res()
         {
             return _sample_count.itemData(_sample_count.currentIndex()).value<double>();
+        }
+
+        // The length of the next capture. The device gets it at Start, from commit_settings().
+        uint64_t SamplingBar::get_sample_count()
+        {
+            const double sample_duration = _sample_count.itemData(_sample_count.currentIndex()).value<double>();
+            const uint64_t sample_rate = _sample_rate.itemData(_sample_rate.currentIndex()).value<uint64_t>();
+
+            // The longest duration was worked out from the memory of the device. The little that is
+            // taken off keeps a rounding error from becoming a sample, and with it a whole block,
+            // more than that holds.
+            return ((uint64_t)ceil(sample_duration / SR_SEC(1) * sample_rate - 0.001) + SAMPLES_ALIGN) & ~SAMPLES_ALIGN;
         }
 
         double SamplingBar::hori_knob(int dir)
@@ -794,14 +850,15 @@ namespace pv
 
                 _session->set_capture_work_time((uint64_t)sample_duration);
 
-                // A demo pattern file has a rate and a length of its own. The settings here are
-                // disabled then, and may still be those of the pattern before it.
+                // A demo pattern file has a rate and a length of its own. The settings here
+                // are disabled then, and may still be those of the pattern before it.
                 const bool is_pattern_file = _device_agent->have_instance()
                                              && _device_agent->is_demo()
                                              && _device_agent->get_work_mode() == LOGIC
                                              && _device_agent->get_demo_operation_mode() != "random";
 
-                if (_device_agent->have_instance() && !is_pattern_file)
+                // The same goes for a recording. Its length is rarely one that the list has.
+                if (_device_agent->have_instance() && !is_pattern_file && !_device_agent->is_file())
                 {
                     if (sample_rate != _device_agent->get_sample_rate())
                         _device_agent->set_config_uint64(
@@ -810,14 +867,12 @@ namespace pv
 
                     if (_device_agent->get_work_mode() != DSO)
                     {
-                        const uint64_t sample_count = ((uint64_t)ceil(sample_duration / SR_SEC(1) *
-                                                                      sample_rate) +
-                                                       SAMPLES_ALIGN) &
-                                                      ~SAMPLES_ALIGN;
+                        const uint64_t sample_count = get_sample_count();
                         if (sample_count != _device_agent->get_sample_limit())
                             _device_agent->set_config_uint64(
                                                       SR_CONF_LIMIT_SAMPLES,
                                                       sample_count);
+                        _wanted_duration = sample_duration;
 
                         bool rle_mode = _sample_count.currentText().contains(RLEString);
                         _device_agent->set_config_bool(
@@ -1077,7 +1132,9 @@ namespace pv
             {  
                 _session->set_collect_mode(COLLECT_SINGLE);
 
-                if (_device_agent->is_demo()){
+                // The same pattern again would only give the device new channels, which the message
+                // below doesn't tell.
+                if (_device_agent->is_demo() && _device_agent->get_demo_operation_mode() != "protocol"){
                     _device_agent->set_config_string(SR_CONF_PATTERN_MODE, "protocol");
                     _session->broadcast_msg(DSV_MSG_DEMO_OPERATION_MODE_CHNAGED);
                 }
@@ -1086,7 +1143,6 @@ namespace pv
             { 
                 if (_device_agent->is_stream_mode() || _device_agent->is_demo())
                 {
-                    _session->set_repeat_intvl(0.1);
                     _session->set_collect_mode(COLLECT_REPEAT);
                 }
                 else{
@@ -1139,7 +1195,6 @@ namespace pv
 
             _updating_device_list = true;
             struct ds_device_base_info *p = NULL;
-            ds_device_handle    cur_dev_handle = NULL_HANDLE;
 
             _device_selector.clear();
 
@@ -1147,22 +1202,14 @@ namespace pv
             {
                 p = (array + i);
                 _device_selector.addItem(QString(p->name), QVariant::fromValue((unsigned long long)p->handle));
-                
-                if (i == select_index)
-                    cur_dev_handle = p->handle;
             }
             g_free(array);
 
             _device_selector.setCurrentIndex(select_index);
 
-            if (cur_dev_handle != _last_device_handle){                
-                update_sample_rate_list();
-                _last_device_handle = cur_dev_handle;                
-            }
-
             _last_device_index = select_index;
             int width = _device_selector.sizeHint().width();
-            _device_selector.setFixedWidth(min(width + 15, _device_selector.maximumWidth()));
+            _device_selector.setFixedWidth(min(width + 15, (int)ComboBoxMaxWidth));
             _device_selector.view()->setMinimumWidth(width + 30);
 
             _updating_device_list = false;

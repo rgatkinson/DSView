@@ -140,7 +140,7 @@ class Decoder(srd.Decoder):
         self.pending_bit_pos = None
 
     def frame_error(self):
-        self.putx([7, ['Frame error', 'F error', 'FE']])
+        self.putx([12, ['Frame error', 'F error', 'FE']])
 
     def handle_start(self):
         self.wait({0: 'l', 1: 'h'})

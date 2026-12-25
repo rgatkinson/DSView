@@ -279,7 +279,7 @@ class Decoder(srd.Decoder):
                 self.insn_read_counts = 1
 
                 if self.insn_rep_count:
-                    self.insn_read_counts = self.insn_rep_count * self.insn_read_counts
+                    self.insn_read_counts = (self.insn_rep_count + 1) * self.insn_read_counts
                     self.insn_rep_count = 0
                 mnemonics = [
                     'Insn: LD {:s} m{:d}'.format(self.ptr_txt, self.width_data),
@@ -314,7 +314,7 @@ class Decoder(srd.Decoder):
                 self.insn_read_counts = 0
 
                 if self.insn_rep_count:
-                    self.insn_write_counts = self.insn_rep_count * self.insn_write_counts
+                    self.insn_write_counts = (self.insn_rep_count + 1) * self.insn_write_counts
                     self.insn_rep_count = 0
                 mnemonics = [
                     'Insn: ST {:s} i{:d}'.format(self.ptr_txt, self.width_data),
@@ -380,6 +380,9 @@ class Decoder(srd.Decoder):
                 # Writes a sequence of 8 bytes, fixed length.
 
                 self.width_data = 8
+
+                self.insn_write_counts = 1
+                self.insn_read_counts = 0
 
                 mnemonics = [
                     'Insn: KEY i{:d}'.format(self.width_data),

@@ -47,7 +47,9 @@ class Decoder(srd.Decoder):
         {'id': 'show_debug_bits', 'desc': 'Show debug bits',
             'default': 'no', 'values': ('yes', 'no'), 'idn':'dec_mdio_opt_show_debug_bits'},
         {'id': 'read_edge', 'desc': 'read edge',
-            'default': 'falling', 'values': ('rising', 'falling'), 'idn':'dec_mdio_opt_read_edge'},
+            'default': 'rising', 'values': ('rising', 'falling'), 'idn':'dec_mdio_opt_read_edge'},
+        {'id': 'suppressed_preamble', 'desc': 'Accept frames without preamble',
+            'default': 'no', 'values': ('yes', 'no'), 'idn':'dec_mdio_opt_suppressed_preamble'},
     )
     annotations = (
         ('bit-val', 'Bit value'),
@@ -72,11 +74,13 @@ class Decoder(srd.Decoder):
         self.illegal_bus = 0
         self.samplenum = -1
         self.clause45_addr = -1 # Clause 45 is context sensitive.       
+        self.frame_ended = True # A frame can follow without any idle bit.
         self.reset_decoder_state()
 
     def start(self):
         self.out_python = self.register(srd.OUTPUT_PYTHON)
         self.out_ann = self.register(srd.OUTPUT_ANN)
+        self.no_preamble = self.options['suppressed_preamble'] == 'yes'
 
     def putbit(self, mdio, ss, es):
         self.put(ss, es, self.out_ann, [0, ['%d' % mdio]])
@@ -148,6 +152,8 @@ class Decoder(srd.Decoder):
     def state_PRE(self, mdio):
         if self.illegal_bus:
             if mdio == 0:   # Stay in illegal bus state.
+                # Only the last bits are needed later on.
+                del self.mdiobits[33:]
                 return
             else:           # Leave and continue parsing.
                 self.illegal_bus = 0
@@ -162,8 +168,9 @@ class Decoder(srd.Decoder):
             self.preamble_len += 1
 
         # Valid MDIO can't clock more than 16 succeeding ones without being
-        # in either IDLE or PRE.
-        if self.preamble_len > 16:
+        # in either IDLE or PRE. If frames can do without a preamble, fewer
+        # than 32 ones are IDLE.
+        if self.preamble_len > (31 if self.no_preamble else 16):
             if self.preamble_len >= 10000 + 32:
                 self.put(self.ss_frame, self.mdiobits[32][1], self.out_ann,
                     [3, ['IDLE #%d' % (self.preamble_len - 32), 'IDLE', 'I']])
@@ -190,8 +197,17 @@ class Decoder(srd.Decoder):
                 self.ss_frame_field = self.samplenum
                 self.state = 'ST'
         elif mdio == 0:
+            if self.no_preamble and (self.preamble_len or self.frame_ended):
+                if self.preamble_len:
+                    self.put(self.ss_frame, self.samplenum, self.out_ann,
+                             [3, ['IDLE #%d' % self.preamble_len, 'IDLE', 'I']])
+                self.ss_frame = self.samplenum
+                self.ss_frame_field = self.samplenum
+                self.state = 'ST'
+            else:
                 self.ss_illegal = self.ss_frame
                 self.illegal_bus = 1
+                self.preamble_len = 0
 
     def state_ST(self, mdio):
         if mdio == 0:
@@ -216,7 +232,7 @@ class Decoder(srd.Decoder):
                 self.state = 'PRTAD'
                 self.opcode += mdio
             else:
-                if mdio == self.opcode:
+                if mdio == self.opcode >> 1:
                     self.op_invalid = 'invalid for Clause 22'
                 self.state = 'PRTAD'
 
@@ -226,6 +242,7 @@ class Decoder(srd.Decoder):
             if self.clause45:
                 if self.opcode == 0:
                     op = ['OP: ADDR', 'OP: A']
+                    self.is_read = False
                 elif self.opcode == 1:
                     op = ['OP: WRITE', 'OP: W']
                     self.is_read = False
@@ -298,6 +315,7 @@ class Decoder(srd.Decoder):
             self.bitcount += 1
             self.putbit(self.mdiobits[0][0], self.mdiobits[0][1], self.mdiobits[0][2])
             self.putdata()
+            self.frame_ended = not (self.ta_invalid or self.op_invalid)
             self.reset_decoder_state()
 
     def process_state(self, argument, mdio):
@@ -311,12 +329,13 @@ class Decoder(srd.Decoder):
     # readability in GUIs.
     def quartile_cycle_length(self):
         # 48 is the minimum number of samples we have to have at the end of a
-        # frame. The last sample only has a leading clock edge and is ignored.
+        # frame with a preamble, without one it is 31. The last sample only has
+        # a leading clock edge and is ignored.
         bitlen = []
-        for i in range(1, 49):
+        for i in range(1, min(49, len(self.mdiobits))):
             bitlen.append(self.mdiobits[i][2] - self.mdiobits[i][1])
         bitlen = sorted(bitlen)
-        return bitlen[12]
+        return bitlen[len(bitlen) // 4]
 
     def handle_bit(self, mdio):
         self.bitcount += 1
@@ -330,16 +349,29 @@ class Decoder(srd.Decoder):
         self.process_state(self.state, mdio)
 
     def decode(self):
-        find_flags = [{0: 'r'}, {0: 'f'}]
+        # A PHY changes MDIO between 0 and 300 ns after a rising MDC edge. Thus
+        # its bits are the levels just before the rising edges: the old level, if
+        # both lines change in the same sample.
+        find_flags = [{0: 'r'}, {0: 'f'}, [{0: 'r'}, {1: 'e'}]]
         flag_dex = 0 
         read_edge = self.options["read_edge"][0] 
 
         while True:
             # Process pin state upon rising MDC edge.
             (mdc, mdio) = self.wait(find_flags[flag_dex])
+            if flag_dex == 2:
+                if not (self.matched & (0b1 << 0)): # No MDC edge yet.
+                    continue
+                if self.matched & (0b1 << 1):
+                    mdio = 1 - mdio
             self.handle_bit(mdio)
         
             if self.state == 'DATA' and self.is_read and read_edge == 'f':
                 flag_dex = 1
+            elif self.state in ('TA', 'DATA') and self.is_read:
+                flag_dex = 2
             else:
+                if flag_dex == 1:
+                    # The rising edge of the last bit is still to come.
+                    self.wait({0: 'r'})
                 flag_dex = 0

@@ -37,14 +37,39 @@
 // Wait the device reconnect for 500ms.
 #define CHECK_DEV_RECONNECT_TIMES 5
 
+// Where the USB devices have to be polled, do it once a second.
+#define POLL_USB_DEVICES_TIMES 10
+
+// Windows may still be loading the driver of a new device for this time, in ms.
+#define USB_DEVICE_START_TIME 500
+
 #undef LOG_PREFIX
 #define LOG_PREFIX "lib_main: "
 
 // Have been encoding.
-char DS_RES_PATH[500];
+char DS_RES_PATH[DS_MAX_PATH_SIZE];
 
-char DS_USR_PATH[500];
+char DS_USR_PATH[DS_MAX_PATH_SIZE];
 
+// A USB device came or went.
+struct usb_hotplug_event
+{
+	struct libusb_device *dev; // With a reference, or NULL if the device has to be looked for.
+	int event;
+};
+
+// A USB device that went, but may be back at once.
+struct detached_usb_device
+{
+	struct libusb_device *dev; // With a reference.
+	int wait_times;
+};
+
+/**
+ * If several mutexes are needed, they are locked in this order: device_mutex, collect_mutex,
+ * the one of the session, mutext. The collect thread needs mutext to forward its data, so
+ * nobody may wait for the end of that thread while mutext is locked.
+ */
 struct sr_lib_context
 {
 	dslib_event_callback_t event_callback;
@@ -52,15 +77,16 @@ struct sr_lib_context
 	GSList *device_list; // All device instance, sr_dev_inst* type
 	pthread_mutex_t mutext;
 	int lib_exit_flag;
-	int attach_event_flag;
-	int detach_event_flag;
-	int is_waitting_reconnect;
-	int check_reconnect_times;
-	struct libusb_device *attach_device_handle;
-	struct libusb_device *detach_device_handle;
+	GMutex usb_event_mutex; // For usb_events only. Nothing else is done while it is locked.
+	GSList *usb_events; // usb_hotplug_event* type, for the hotplug thread
+	GSList *detached_usb_devices; // detached_usb_device* type
 	struct sr_dev_inst *actived_device_instance;
+	GMutex device_mutex; // To open or close a device, and to start a capture.
 	GThread *hotplug_thread;
-	GThread *collect_thread;
+	int is_collecting; // Set while device_mutex is locked, reset while collect_mutex is.
+	int collect_thread_count;
+	GMutex collect_mutex;
+	GCond collect_end_cond; // collect_thread_count is less.
 	ds_datafeed_callback_t data_forward_callback;
 	int callback_thread_count;
 	int is_delay_destory_actived_device;
@@ -69,9 +95,17 @@ struct sr_lib_context
 	int transaction_command;
 	int last_error;
 	int is_reloading_list;
+	int is_polling_usb_devices;
+	GSList *polled_usb_devices; // libusb_device* type, with a reference to each
 };
 
 static void hotplug_event_listen_callback(struct libusb_context *ctx, struct libusb_device *dev, int event);
+static void add_usb_event(struct libusb_device *dev, int event);
+static void free_usb_events();
+static void free_detached_usb_devices();
+static struct libusb_device* get_usb_device(const struct sr_dev_inst *dev);
+static struct sr_dev_inst* find_usb_device_instance(struct libusb_device *usb_dev);
+static int stop_collect(int bDetached);
 static gpointer usb_hotplug_process_proc(gpointer data);
 static void destroy_device_instance(struct sr_dev_inst *dev);
 static void close_device_instance(struct sr_dev_inst *dev);
@@ -81,9 +115,13 @@ static void post_event_async(int event);
 static void send_event(int event);
 static void make_demo_device_to_list();
 static void process_attach_event(int isEvent);
-static void process_detach_event();
+static void process_detach_event(GSList *usb_devs);
 static struct libusb_device* get_new_attached_usb_device();
 static struct libusb_device* get_new_detached_usb_device();
+static void get_polled_usb_devices();
+static void free_polled_usb_devices();
+static void poll_usb_devices();
+static void unref_usb_device(gpointer dev);
 
 static struct sr_lib_context lib_ctx = {
 	.event_callback = NULL,
@@ -91,15 +129,12 @@ static struct sr_lib_context lib_ctx = {
 	.device_list = NULL,
 	.hotplug_thread = NULL,
 	.lib_exit_flag = 0,
-	.attach_event_flag = 0,
-	.detach_event_flag = 0,
-	.is_waitting_reconnect = 0,
-	.check_reconnect_times = 0,
-	.attach_device_handle = NULL,
-	.detach_device_handle = NULL,
+	.usb_events = NULL,
+	.detached_usb_devices = NULL,
 	.actived_device_instance = NULL,
 	.data_forward_callback = NULL,
-	.collect_thread = NULL,
+	.is_collecting = 0,
+	.collect_thread_count = 0,
 	.callback_thread_count = 0,
 	.is_delay_destory_actived_device = 0,
 	.is_stop_by_detached = 0,
@@ -107,6 +142,8 @@ static struct sr_lib_context lib_ctx = {
 	.transaction_command = DEV_TRANS_NONE,
 	.last_error = SR_OK,
 	.is_reloading_list = 0,
+	.is_polling_usb_devices = 0,
+	.polled_usb_devices = NULL,
 };
 
 /**
@@ -127,15 +164,19 @@ SR_API int ds_lib_init()
 
 	sr_info("Init %s.", SR_LIB_NAME);
 
-	ret = sr_init(&lib_ctx.sr_ctx);
-	if (ret != SR_OK)
-	{
-		return ret;
-	}
-	lib_ctx.lib_exit_flag = 0;
+	pthread_mutex_init(&lib_ctx.mutext, NULL); // init locker
 
 	// Init trigger.
 	ds_trigger_init();
+
+	ret = sr_init(&lib_ctx.sr_ctx);
+	if (ret != SR_OK)
+	{
+		// Without USB, the demo device and files can still be used.
+		make_demo_device_to_list();
+		return ret;
+	}
+	lib_ctx.lib_exit_flag = 0;
 
 	// Initialise all libsigrok drivers
 	drivers = sr_driver_list();
@@ -147,7 +188,6 @@ SR_API int ds_lib_init()
 			return SR_ERR;
 		}
 	}
-	pthread_mutex_init(&lib_ctx.mutext, NULL); // init locker
 
 	make_demo_device_to_list();
 
@@ -167,11 +207,22 @@ SR_API int ds_lib_init()
 	#endif
 #endif
 
+	// Taken before the scan, so that a device plugged in after it counts as a new one.
+	get_polled_usb_devices();
+
 	// Scan the all hardware device.
 	sr_info("Scan all connected hardware device.");
 	process_attach_event(0);
 
-	sr_listen_hotplug(lib_ctx.sr_ctx, hotplug_event_listen_callback);
+	if (sr_listen_hotplug(lib_ctx.sr_ctx, hotplug_event_listen_callback) == SR_OK)
+	{
+		free_polled_usb_devices();
+	}
+	else
+	{
+		sr_info("There are no hotplug events, will poll the USB devices.");
+		lib_ctx.is_polling_usb_devices = 1;
+	}
 
 	/** Start usb hotplug thread */
 	lib_ctx.hotplug_thread = g_thread_new("hotplug_proc", usb_hotplug_process_proc, (gpointer)0);
@@ -211,6 +262,11 @@ SR_API int ds_lib_exit()
 		lib_ctx.hotplug_thread = NULL;
 	}
 
+	free_polled_usb_devices();
+	lib_ctx.is_polling_usb_devices = 0;
+	free_usb_events();
+	free_detached_usb_devices();
+
 	// The device is not in list.
 	if (lib_ctx.is_delay_destory_actived_device && lib_ctx.actived_device_instance != NULL)
 	{
@@ -226,6 +282,7 @@ SR_API int ds_lib_exit()
 		destroy_device_instance((struct sr_dev_inst *)l->data);
 	}
 	g_safe_free_list(lib_ctx.device_list);
+	lib_ctx.actived_device_instance = NULL;
 
 	pthread_mutex_destroy(&lib_ctx.mutext); // uninit locker
 
@@ -245,14 +302,23 @@ SR_API int ds_lib_exit()
 	return SR_OK;
 }
 
+static void set_path(char *buf, size_t size, const char *dir)
+{
+	memset(buf, 0, size);
+
+	if (dir && g_strlcpy(buf, dir, size) >= size){
+		// A cut path would be another folder.
+		sr_err("The path is too long: \"%s\"", dir);
+		buf[0] = '\0';
+	}
+}
+
 /**
  * Set the firmware binary file directory
  */
 SR_API void ds_set_firmware_resource_dir(const char *dir)
 {  
-	memset(DS_RES_PATH, 0, sizeof(DS_RES_PATH));
-	if (dir)
-		strcpy(DS_RES_PATH, dir);
+	set_path(DS_RES_PATH, sizeof(DS_RES_PATH), dir);
 }
 
 /**
@@ -260,9 +326,7 @@ SR_API void ds_set_firmware_resource_dir(const char *dir)
 */
 SR_API void ds_set_user_data_dir(const char *dir)
 { 
-	memset(DS_USR_PATH, 0, sizeof(DS_USR_PATH));
-	if (dir)
-		strcpy(DS_USR_PATH, dir);
+	set_path(DS_USR_PATH, sizeof(DS_USR_PATH), dir);
 }
 
 /**
@@ -365,6 +429,7 @@ SR_API int ds_active_device(ds_device_handle handle)
 		return SR_ERR_CALL_STATUS;
 	}
 
+	g_mutex_lock(&lib_ctx.device_mutex);
 	pthread_mutex_lock(&lib_ctx.mutext);
 
 	if (lib_ctx.actived_device_instance != NULL)
@@ -411,41 +476,44 @@ SR_API int ds_active_device(ds_device_handle handle)
 				lib_ctx.actived_device_instance = dev;
 				dev->actived_times++;
 			}
-			else
-			{  
-				// Failed to switch new device.
-				if(lib_ctx.device_list != NULL && old_dev == NULL){
-					old_dev = lib_ctx.device_list->data;					
-				}
-
-				if (old_dev != NULL){
-					if (old_dev->dev_type == DEV_TYPE_USB){
-						sr_err("Open device error! Will switch to \"%s\", handle:%p.",
-							old_dev->name,
-							old_dev->handle);
-					}
-					else{
-						sr_err("Open device error! Will switch to \"%s\".",
-							old_dev->name);
-					}
-				
-					lib_ctx.actived_device_instance = old_dev;
-					ret = open_device_instance(old_dev);
-				}	
-			}
 			break;
 		}
 	}
 
-	pthread_mutex_unlock(&lib_ctx.mutext);
-
-	sr_info("Activating device end.");
-
 	if (!bFind)
 	{
 		sr_err("Active device error, can't find the device.");
-		return SR_ERR_CALL_STATUS;
+		ret = SR_ERR_CALL_STATUS;
+		lib_ctx.last_error = ret;
 	}
+
+	if (ret != SR_OK)
+	{
+		// Failed to switch new device.
+		if(lib_ctx.device_list != NULL && old_dev == NULL){
+			old_dev = lib_ctx.device_list->data;
+		}
+
+		if (old_dev != NULL){
+			if (old_dev->dev_type == DEV_TYPE_USB){
+				sr_err("Open device error! Will switch to \"%s\", handle:%p.",
+					old_dev->name,
+					old_dev->handle);
+			}
+			else{
+				sr_err("Open device error! Will switch to \"%s\".",
+					old_dev->name);
+			}
+		
+			lib_ctx.actived_device_instance = old_dev;
+			ret = open_device_instance(old_dev);
+		}
+	}
+
+	pthread_mutex_unlock(&lib_ctx.mutext);
+	g_mutex_unlock(&lib_ctx.device_mutex);
+
+	sr_info("Activating device end.");
 
 	return ret;
 }
@@ -578,6 +646,7 @@ SR_API const GSList *ds_get_actived_device_mode_list()
 	if (dev == NULL)
 	{
 		sr_err("Have no actived device.");
+		return NULL;
 	}
 	if (dev->driver == NULL || dev->driver->dev_mode_list == NULL)
 	{
@@ -609,6 +678,8 @@ SR_API int ds_remove_device(ds_device_handle handle)
 		return SR_ERR_CALL_STATUS;
 	}
 
+	g_mutex_lock(&lib_ctx.device_mutex);
+
 	if (lib_ctx.actived_device_instance != NULL 
 		&& lib_ctx.is_delay_destory_actived_device 
 			&& lib_ctx.actived_device_instance->handle == handle)
@@ -639,6 +710,7 @@ SR_API int ds_remove_device(ds_device_handle handle)
 		}
 	}
 	pthread_mutex_unlock(&lib_ctx.mutext);
+	g_mutex_unlock(&lib_ctx.device_mutex);
 
 	if (bFind == 0)
 		return SR_ERR_CALL_STATUS;
@@ -663,6 +735,9 @@ SR_API int ds_get_actived_device_info(struct ds_device_full_info *fill_info)
 	ret = SR_ERR_CALL_STATUS;
 
 	p = fill_info;
+
+	// The strings that are cut below need their end.
+	memset(p, 0, sizeof(*p));
 
 	p->handle = NULL_HANDLE;
 	p->name[0] = '\0';
@@ -758,18 +833,28 @@ SR_API int ds_start_collect()
 	// Create new session.
 	sr_session_new();
 
+	// The hotplug thread may be just closing or opening it.
+	g_mutex_lock(&lib_ctx.device_mutex);
+
 	if (di->status != SR_ST_ACTIVE)
 	{
 		ret = open_device_instance(di); // open device
 		if (ret != SR_OK)
 		{
+			g_mutex_unlock(&lib_ctx.device_mutex);
 			sr_err("Open device error!");
 			return ret;
 		}
 	}
 
+	lib_ctx.is_stop_by_detached = 0;
+	g_atomic_int_inc(&lib_ctx.collect_thread_count);
+	g_atomic_int_set(&lib_ctx.is_collecting, 1);
 
-	lib_ctx.collect_thread = g_thread_new("collect_proc", collect_run_proc, (gpointer)0);
+	g_mutex_unlock(&lib_ctx.device_mutex);
+
+	// Nobody joins the thread, stop_collect() waits for its end.
+	g_thread_unref(g_thread_new("collect_proc", collect_run_proc, (gpointer)0));
 
 	return SR_OK;
 }
@@ -781,6 +866,7 @@ static gpointer collect_run_proc(gpointer data)
 	int ret;
 	struct sr_dev_inst *di;
 	int bError;
+	int bDetached;
 	
 	bError = 0;
 	di = lib_ctx.actived_device_instance;
@@ -821,16 +907,24 @@ static gpointer collect_run_proc(gpointer data)
 
 END:
 	sr_info("Collect thread end.");
-	lib_ctx.collect_thread = NULL;
+
+	// Before the event: whoever gets that may start the next task at once.
+	g_mutex_lock(&lib_ctx.collect_mutex);
+	bDetached = lib_ctx.is_stop_by_detached;
+	g_atomic_int_set(&lib_ctx.is_collecting, 0);
+	g_mutex_unlock(&lib_ctx.collect_mutex);
 
 	if (bError)
 		send_event(DS_EV_COLLECT_TASK_END_BY_ERROR);
-	else if (lib_ctx.is_stop_by_detached)
+	else if (bDetached)
         post_event_async(DS_EV_COLLECT_TASK_END_BY_DETACHED);
 	else
 		send_event(DS_EV_COLLECT_TASK_END); // Normal end.
 
-	lib_ctx.is_stop_by_detached = 0;
+	g_mutex_lock(&lib_ctx.collect_mutex);
+	g_atomic_int_add(&lib_ctx.collect_thread_count, -1);
+	g_cond_broadcast(&lib_ctx.collect_end_cond);
+	g_mutex_unlock(&lib_ctx.collect_mutex);
 
 	return NULL;
 }
@@ -840,21 +934,43 @@ END:
  */
 SR_API int ds_stop_collect()
 { 
+	return stop_collect(0);
+}
+
+/**
+ * Stop collect data, and wait for the end of the collect thread. The user's thread and the
+ * hotplug thread may do that at the same time.
+ */
+static int stop_collect(int bDetached)
+{
+	int bCollecting;
+
 	sr_info("Stop collect.");
 
-	if (!ds_is_collecting())
+	g_mutex_lock(&lib_ctx.collect_mutex);
+
+	bCollecting = ds_is_collecting();
+
+	if (bCollecting)
+	{
+		if (bDetached)
+			lib_ctx.is_stop_by_detached = 1;
+
+		// Stop current session.
+		sr_session_stop();
+
+		// Wait the collect thread ends.
+		while (g_atomic_int_get(&lib_ctx.collect_thread_count) > 0)
+			g_cond_wait(&lib_ctx.collect_end_cond, &lib_ctx.collect_mutex);
+	}
+
+	g_mutex_unlock(&lib_ctx.collect_mutex);
+
+	if (!bCollecting)
 	{
 		sr_err("It's not collecting now.");
 		return SR_ERR_CALL_STATUS;
 	}
-
-	// Stop current session.
-	sr_session_stop();
-
-	// Wait the collect thread ends.
-	if (lib_ctx.collect_thread != NULL)
-		g_thread_join(lib_ctx.collect_thread);
-	lib_ctx.collect_thread = NULL;
 
 	return SR_OK;
 }
@@ -864,11 +980,7 @@ SR_API int ds_stop_collect()
  */
 SR_API int ds_is_collecting()
 {
-	if (lib_ctx.collect_thread != NULL)
-	{
-		return 1;
-	}
-	return 0;
+	return g_atomic_int_get(&lib_ctx.is_collecting);
 }
 
 SR_API int ds_release_actived_device()
@@ -893,7 +1005,9 @@ SR_API int ds_release_actived_device()
 			lib_ctx.actived_device_instance->name);
 	}	
 
+	g_mutex_lock(&lib_ctx.device_mutex);
 	close_device_instance(lib_ctx.actived_device_instance);
+	g_mutex_unlock(&lib_ctx.device_mutex);
 
 	// Destroy current session.
 	sr_session_destroy();
@@ -1111,9 +1225,7 @@ GSList *ds_get_actived_device_channels()
  */
 SR_PRIV int sr_usb_device_is_exists(libusb_device *usb_dev)
 {
-	GSList *l;
-	struct sr_dev_inst *dev;
-	int bFind = 0;
+	int bFind;
 
 	if (lib_ctx.is_reloading_list){
 		return 0;
@@ -1126,20 +1238,31 @@ SR_PRIV int sr_usb_device_is_exists(libusb_device *usb_dev)
 	}
 
 	pthread_mutex_lock(&lib_ctx.mutext);
-
-	for (l = lib_ctx.device_list; l; l = l->next)
-	{
-		dev = l->data;
-		if (dev->handle == (ds_device_handle)usb_dev)
-		{
-			bFind = 1;
-			break;
-		}
-	}
-
+	bFind = find_usb_device_instance(usb_dev) != NULL;
 	pthread_mutex_unlock(&lib_ctx.mutext);
 
 	return bFind;
+}
+
+/**
+ * A device is about to leave the USB bus and come back, because it got its firmware.
+ */
+SR_PRIV void sr_usb_device_renumerates(libusb_device *usb_dev)
+{
+	GSList *l;
+
+	/*
+	 * On Windows libusb takes a device that comes back for the one it knows, with the
+	 * descriptors from before, for as long as somebody has a reference to that.
+	 */
+	pthread_mutex_lock(&lib_ctx.mutext);
+	l = g_slist_find(lib_ctx.polled_usb_devices, usb_dev);
+	if (l != NULL)
+	{
+		lib_ctx.polled_usb_devices = g_slist_delete_link(lib_ctx.polled_usb_devices, l);
+		libusb_unref_device(usb_dev);
+	}
+	pthread_mutex_unlock(&lib_ctx.mutext);
 }
 
 /**
@@ -1182,144 +1305,373 @@ SR_PRIV int current_device_acquisition_stop()
 
 /**-------------------private function ---------------*/
 
-static int update_device_handle(struct libusb_device *old_dev, struct libusb_device *new_dev)
+static struct libusb_device* get_usb_device(const struct sr_dev_inst *dev)
+{
+	const struct sr_usb_dev_inst *usb_dev_info = dev->conn;
+
+	if (dev->dev_type != DEV_TYPE_USB || usb_dev_info == NULL){
+		return NULL;
+	}
+	return usb_dev_info->usb_dev;
+}
+
+/**
+ * Find a USB device in the list. The caller has locked lib_ctx.mutext.
+ */
+static struct sr_dev_inst* find_usb_device_instance(struct libusb_device *usb_dev)
 {
 	GSList *l;
-	struct sr_dev_inst *dev;
-	struct sr_usb_dev_inst *usb_dev_info;
-	uint8_t bus;
-	uint8_t address;
-	int bFind = 0;
-
-	pthread_mutex_lock(&lib_ctx.mutext);
 
 	for (l = lib_ctx.device_list; l; l = l->next)
 	{
-		dev = l->data;
+		if (get_usb_device(l->data) == usb_dev){
+			return l->data;
+		}
+	}
+	return NULL;
+}
+
+/**
+ * A device in the list came back as another USB device. Its handle, which the user has, stays.
+ */
+static int update_device_handle(struct libusb_device *old_dev, struct libusb_device *new_dev)
+{
+	struct sr_dev_inst *dev;
+	struct sr_usb_dev_inst *usb_dev_info;
+
+	g_mutex_lock(&lib_ctx.device_mutex);
+
+	pthread_mutex_lock(&lib_ctx.mutext);
+	dev = find_usb_device_instance(old_dev);
+	pthread_mutex_unlock(&lib_ctx.mutext);
+
+	// Release the old device and the resource.
+	if (dev != NULL && dev == lib_ctx.actived_device_instance)
+	{
+		// Started after the device had gone, so it can't get any data.
+		if (ds_is_collecting())
+			stop_collect(1);
+
+		sr_info("To release the old device's resource.");
+		close_device_instance(dev);
+	}
+
+	if (dev != NULL)
+	{
+		pthread_mutex_lock(&lib_ctx.mutext);
+
 		usb_dev_info = dev->conn;
-		if (usb_dev_info != NULL && dev->handle == (ds_device_handle)old_dev)
+		libusb_ref_device(new_dev);
+		libusb_unref_device(usb_dev_info->usb_dev);
+		usb_dev_info->usb_dev = new_dev;
+		usb_dev_info->bus = libusb_get_bus_number(new_dev);
+		usb_dev_info->address = libusb_get_device_address(new_dev);
+
+		// Reopen the device by transaction.
+		if (dev == lib_ctx.actived_device_instance){
+			lib_ctx.transaction_id++;
+			lib_ctx.transaction_command = DEV_TRANS_OPEN;
+		}
+
+		pthread_mutex_unlock(&lib_ctx.mutext);
+	}
+
+	g_mutex_unlock(&lib_ctx.device_mutex);
+
+	return dev != NULL ? SR_OK : SR_ERR;
+}
+
+/**
+ * hotplug event
+ * libusb calls this on any thread that handles its events: also on the collect thread, and on
+ * one that waits for a USB transfer with the mutexes locked. So this only takes a note, and
+ * the hotplug thread does the work.
+ */
+static void hotplug_event_listen_callback(struct libusb_context *ctx, struct libusb_device *dev, int event)
+{
+	(void)ctx;
+
+	add_usb_event(dev, event);
+}
+
+static void add_usb_event(struct libusb_device *dev, int event)
+{
+	struct usb_hotplug_event *usb_event;
+
+	usb_event = g_try_malloc0(sizeof(struct usb_hotplug_event));
+	if (usb_event == NULL)
+	{
+		sr_err("%s,ERROR:failed to alloc memory.", __func__);
+		return;
+	}
+
+	usb_event->dev = dev != NULL ? libusb_ref_device(dev) : NULL;
+	usb_event->event = event;
+
+	g_mutex_lock(&lib_ctx.usb_event_mutex);
+	lib_ctx.usb_events = g_slist_append(lib_ctx.usb_events, usb_event);
+	g_mutex_unlock(&lib_ctx.usb_event_mutex);
+}
+
+static GSList* take_usb_events()
+{
+	GSList *events;
+
+	g_mutex_lock(&lib_ctx.usb_event_mutex);
+	events = lib_ctx.usb_events;
+	lib_ctx.usb_events = NULL;
+	g_mutex_unlock(&lib_ctx.usb_event_mutex);
+
+	return events;
+}
+
+static void free_usb_event(gpointer data)
+{
+	struct usb_hotplug_event *usb_event = data;
+
+	if (usb_event->dev != NULL)
+		libusb_unref_device(usb_event->dev);
+	g_free(usb_event);
+}
+
+static void free_usb_events()
+{
+	g_slist_free_full(take_usb_events(), free_usb_event);
+}
+
+static void free_detached_usb_device(gpointer data)
+{
+	struct detached_usb_device *detached = data;
+
+	libusb_unref_device(detached->dev);
+	g_free(detached);
+}
+
+static void free_detached_usb_devices()
+{
+	pthread_mutex_lock(&lib_ctx.mutext);
+	g_slist_free_full(lib_ctx.detached_usb_devices, free_detached_usb_device);
+	lib_ctx.detached_usb_devices = NULL;
+	pthread_mutex_unlock(&lib_ctx.mutext);
+}
+
+/**
+ * Whether two USB devices can be the same one, before and after it lost contact: the same
+ * product, at the same speed, on the same port. The profile of a device depends on product and
+ * speed.
+ */
+static int is_same_usb_device(struct libusb_device *dev1, struct libusb_device *dev2)
+{
+	struct libusb_device_descriptor des1;
+	struct libusb_device_descriptor des2;
+	uint8_t ports1[8];
+	uint8_t ports2[8];
+	int num1;
+	int num2;
+
+	if (dev1 == dev2){
+		return 1;
+	}
+
+	if (libusb_get_device_descriptor(dev1, &des1) != 0
+		|| libusb_get_device_descriptor(dev2, &des2) != 0
+		|| des1.idProduct != des2.idProduct
+		|| libusb_get_device_speed(dev1) != libusb_get_device_speed(dev2)
+		|| libusb_get_bus_number(dev1) != libusb_get_bus_number(dev2)){
+		return 0;
+	}
+
+	num1 = libusb_get_port_numbers(dev1, ports1, sizeof(ports1));
+	num2 = libusb_get_port_numbers(dev2, ports2, sizeof(ports2));
+
+	return num1 == num2 && (num1 <= 0 || memcmp(ports1, ports2, num1) == 0);
+}
+
+/**
+ * If the new device is one that has just gone, go on with that, and return 1.
+ */
+static int process_usb_reconnect(struct libusb_device *usb_dev)
+{
+	GSList *l;
+	struct detached_usb_device *detached = NULL;
+	int bListed;
+	int bDone = 0;
+
+	pthread_mutex_lock(&lib_ctx.mutext);
+
+	for (l = lib_ctx.detached_usb_devices; l; l = l->next)
+	{
+		detached = l->data;
+		if (is_same_usb_device(detached->dev, usb_dev))
 		{
-			// Release the old device and the resource.
-			if (dev == lib_ctx.actived_device_instance)
-			{
-				sr_info("To release the old device's resource.");
-				close_device_instance(dev);
-			}
-
-			bus = libusb_get_bus_number(new_dev);
-			address = libusb_get_device_address(new_dev);
-			usb_dev_info->usb_dev = new_dev;
-			usb_dev_info->bus = bus;
-			usb_dev_info->address = address;
-			dev->handle = (ds_device_handle)new_dev;
-			bFind = 1;
-
-			// Reopen the device by transaction.
-			if (dev == lib_ctx.actived_device_instance){
-				lib_ctx.transaction_id++;
-				lib_ctx.transaction_command = DEV_TRANS_OPEN;
-			}
+			lib_ctx.detached_usb_devices = g_slist_delete_link(lib_ctx.detached_usb_devices, l);
 			break;
+		}
+		detached = NULL;
+	}
+
+	// The scan for another device may have found this one before its event was processed.
+	bListed = detached != NULL && detached->dev != usb_dev && find_usb_device_instance(usb_dev) != NULL;
+
+	pthread_mutex_unlock(&lib_ctx.mutext);
+
+	if (detached == NULL){
+		return 0;
+	}
+
+	if (!bListed && dsl_check_conf_profile(usb_dev))
+	{
+		if (update_device_handle(detached->dev, usb_dev) == SR_OK)
+		{
+			bDone = 1;
+			sr_info("----------One device loose contact, but it reconnect success.");
+		}
+		else
+		{
+			sr_err("Update reconnected device handle error! can't find the old.");
+		}
+	}
+	else
+	{
+		// It is a new device. If it lost its power, and with that its firmware, only the scan
+		// for new devices uploads that, and the scan skips a device that is in the list.
+		GSList usb_devs = {detached->dev, NULL};
+		sr_info("----------One device reconnect as a new one.");
+		process_detach_event(&usb_devs);
+	}
+
+	free_detached_usb_device(detached);
+
+	return bDone;
+}
+
+static void process_usb_detached(struct libusb_device *usb_dev)
+{
+	struct sr_dev_inst *dev;
+	struct detached_usb_device *detached;
+
+	g_mutex_lock(&lib_ctx.device_mutex);
+
+	pthread_mutex_lock(&lib_ctx.mutext);
+	dev = find_usb_device_instance(usb_dev);
+	pthread_mutex_unlock(&lib_ctx.mutext);
+
+	if (dev != NULL && dev == lib_ctx.actived_device_instance && ds_is_collecting())
+	{
+		sr_info("The collecting device is detached, will stop the collect thread.");
+		stop_collect(1);
+		close_device_instance(dev);
+	}
+
+	g_mutex_unlock(&lib_ctx.device_mutex);
+
+	// It may have left to start its firmware.
+	if (dev == NULL){
+		return;
+	}
+
+	/**
+	 * Begin to wait the device reconnect, if timeout, will process the detach event.
+	 */
+	detached = g_try_malloc0(sizeof(struct detached_usb_device));
+	if (detached == NULL)
+	{
+		sr_err("%s,ERROR:failed to alloc memory.", __func__);
+		return;
+	}
+	detached->dev = libusb_ref_device(usb_dev);
+
+	pthread_mutex_lock(&lib_ctx.mutext);
+	lib_ctx.detached_usb_devices = g_slist_append(lib_ctx.detached_usb_devices, detached);
+	pthread_mutex_unlock(&lib_ctx.mutext);
+}
+
+/**
+ * Do what the hotplug events ask for. Returns 1 if there was a scan for new devices.
+ */
+static int process_usb_events()
+{
+	GSList *events;
+	GSList *l;
+	struct usb_hotplug_event *usb_event;
+	int bScan = 0;
+
+	events = take_usb_events();
+
+	for (l = events; l; l = l->next)
+	{
+		usb_event = l->data;
+
+		if (usb_event->dev == NULL){
+			if (usb_event->event == USB_EV_HOTPLUG_ATTACH)
+				usb_event->dev = get_new_attached_usb_device();
+			else
+				usb_event->dev = get_new_detached_usb_device();
+		}
+
+		if (usb_event->dev == NULL)
+		{
+			sr_err("process_usb_events(), the device handle is null.");
+		}
+		else if (usb_event->event == USB_EV_HOTPLUG_ATTACH)
+		{
+			sr_info("----------One device attached,handle:%p", usb_event->dev);
+
+			if (!process_usb_reconnect(usb_event->dev))
+				bScan = 1; // Is a new device attched.
+		}
+		else if (usb_event->event == USB_EV_HOTPLUG_DETTACH)
+		{
+			sr_info("----------One device detached,handle:%p", usb_event->dev);
+
+			process_usb_detached(usb_event->dev);
+		}
+		else
+		{
+			sr_err("Unknown usb device event");
+		}
+	}
+
+	g_slist_free_full(events, free_usb_event);
+
+	// A device that comes during the scan has its event in the queue, for the next time.
+	if (bScan)
+		process_attach_event(1);
+
+	return bScan;
+}
+
+/**
+ * The devices that did not come back in time are gone.
+ */
+static void check_detached_usb_devices()
+{
+	GSList *l;
+	GSList *next;
+	GSList *usb_devs = NULL;
+	struct detached_usb_device *detached;
+
+	pthread_mutex_lock(&lib_ctx.mutext);
+
+	for (l = lib_ctx.detached_usb_devices; l; l = next)
+	{
+		next = l->next;
+		detached = l->data;
+
+		if (detached->wait_times++ >= CHECK_DEV_RECONNECT_TIMES)
+		{
+			lib_ctx.detached_usb_devices = g_slist_delete_link(lib_ctx.detached_usb_devices, l);
+			usb_devs = g_slist_append(usb_devs, detached->dev); // With its reference.
+			g_free(detached);
 		}
 	}
 
 	pthread_mutex_unlock(&lib_ctx.mutext);
 
-	if (bFind)
+	if (usb_devs != NULL)
 	{
-		return SR_OK;
-	}
-
-	return SR_ERR;
-}
-
-/**
- * hotplug event
- */
-static void hotplug_event_listen_callback(struct libusb_context *ctx, struct libusb_device *dev, int event)
-{
-	int bDone = 0;
-
-	(void)ctx;
-
-	if (dev == NULL){
-		if (event == USB_EV_HOTPLUG_ATTACH)
-			dev = get_new_attached_usb_device();
-		else
-			dev = get_new_detached_usb_device();
-	}	
-
-	if (dev == NULL){
-		sr_err("hotplug_event_listen_callback(), the device handle is null.");
-		return;
-	}
-
-	if (event == USB_EV_HOTPLUG_ATTACH)
-	{
-		sr_info("----------One device attached,handle:%p", dev);
-
-		if (lib_ctx.is_waitting_reconnect)
-		{
-			if (lib_ctx.attach_device_handle != NULL)
-			{
-				sr_err("One attached device haven't processed complete,handle:%p",
-					   lib_ctx.attach_device_handle);
-			}
-
-			if (lib_ctx.detach_device_handle == NULL)
-			{
-				sr_err("The detached device handle is null, but the status is waitting for reconnect.");
-			}
-			else
-			{
-				if (update_device_handle(lib_ctx.detach_device_handle, dev) == SR_OK)
-				{
-					bDone = 1;
-					sr_info("----------One device loose contact, but it reconnect success.");
-				}
-				else
-				{
-					sr_err("Update reconnected device handle error! can't find the old.");
-				}
-				lib_ctx.detach_device_handle = NULL;
-			}
-		}
-		if (bDone == 0)
-		{
-			lib_ctx.attach_event_flag = 1; // Is a new device attched.
-			lib_ctx.attach_device_handle = dev;
-		}
-		lib_ctx.is_waitting_reconnect = 0;
-	}
-	else if (event == USB_EV_HOTPLUG_DETTACH)
-	{
-		sr_info("----------One device detached,handle:%p", dev);
-
-		if (lib_ctx.detach_device_handle != NULL)
-		{
-			sr_err("One detached device haven't processed complete,handle:%p",
-				   lib_ctx.detach_device_handle);
-		}
-
-		if (lib_ctx.actived_device_instance != NULL 
-			&& lib_ctx.actived_device_instance->handle == (ds_device_handle)dev 
-			&& ds_is_collecting())
-		{
-			sr_info("The collecting device is detached, will stop the collect thread.");
-			lib_ctx.is_stop_by_detached = 1;
-			ds_release_actived_device();
-		}
-
-		/**
-		 * Begin to wait the device reconnect, if timeout, will process the detach event.
-		 */
-		lib_ctx.is_waitting_reconnect = 1;
-		lib_ctx.check_reconnect_times = 0;
-		lib_ctx.detach_device_handle = dev;
-	}
-	else
-	{
-		sr_err("Unknown usb device event");
+		process_detach_event(usb_devs);
+		g_slist_free_full(usb_devs, unref_usb_device);
 	}
 }
 
@@ -1328,12 +1680,9 @@ static void process_attach_event(int isEvent)
 	struct sr_dev_driver **drivers;
 	GSList *dev_list;
 	GSList *l;
-	GSList *l_check;
 	struct sr_dev_driver *dr;
-	struct sr_dev_inst *sdi;
 	struct sr_dev_inst *new_sdi;
 	int num = 0;
-	int bFind;
 
 	if (isEvent){
 		sr_info("Process device attach event.");
@@ -1354,24 +1703,14 @@ static void process_attach_event(int isEvent)
 				  
 				for (l = dev_list; l; l = l->next)
 				{
-					bFind = 0;
 					new_sdi = l->data;
 
-					for (l_check = lib_ctx.device_list; l_check; l_check = l_check->next)
-					{
-						sdi = l_check->data;
-						if (sdi->handle == new_sdi->handle){
-							bFind = 1;
-							break;
-						}
-					}
-
-					if (!bFind){
+					if (find_usb_device_instance(get_usb_device(new_sdi)) == NULL){
 						lib_ctx.device_list = g_slist_append(lib_ctx.device_list, l->data);
 						num++;
 					}
 					else{
-						sr_dev_inst_free(new_sdi); //Not append to list, so free it.						
+						destroy_device_instance(new_sdi); //Not append to list, so free it.
 					}					
 				}
 				pthread_mutex_unlock(&lib_ctx.mutext);
@@ -1386,63 +1725,59 @@ static void process_attach_event(int isEvent)
 	if (num > 0 && isEvent){
 		post_event_async(DS_EV_NEW_DEVICE_ATTACH);
 	}
-
-	lib_ctx.attach_device_handle = NULL;
 }
 
-static void process_detach_event()
+/**
+ * Remove devices that are gone from the list.
+ *
+ * @param usb_devs Their libusb_device* pointers.
+ */
+static void process_detach_event(GSList *usb_devs)
 {
 	GSList *l;
 	struct sr_dev_inst *dev;
-	libusb_device *ev_dev;
-	int ev;
-	int bFind;
+	int bCurrent;
+	int num;
 
 	sr_info("Process device detach event.");
 
-	ev = DS_EV_INACTIVE_DEVICE_DETACH;
-	ev_dev = lib_ctx.detach_device_handle;
-
-	if (ev_dev == NULL)
-	{
-		sr_err("The detached device handle is null.");
-		return;
-	}
-	lib_ctx.detach_device_handle = NULL;
-
-	bFind = 0;
+	bCurrent = 0;
+	num = 0;
 	pthread_mutex_lock(&lib_ctx.mutext);
 
-	for (l = lib_ctx.device_list; l; l = l->next)
+	// All of them are removed first: after the event for the current device, the user may
+	// switch to the last one in the list at once.
+	for (l = usb_devs; l; l = l->next)
 	{
-		dev = l->data;
+		dev = find_usb_device_instance(l->data);
 
-		if (dev->handle == (ds_device_handle)ev_dev)
+		if (dev != NULL)
 		{
 			// Found the device, and remove it from list.
-			lib_ctx.device_list = g_slist_remove(lib_ctx.device_list, l->data);
+			lib_ctx.device_list = g_slist_remove(lib_ctx.device_list, dev);
 
 			if (dev == lib_ctx.actived_device_instance)
 			{
 				sr_info("The current device will be delayed for destruction, handle:%p", dev->handle);
 				lib_ctx.is_delay_destory_actived_device = 1;
-				ev = DS_EV_CURRENT_DEVICE_DETACH;
+				bCurrent = 1;
 			}
 			else
 			{
 				destroy_device_instance(dev);
+				num++;
 			}
-
-			bFind = 1;
-			break;
 		}
 	}
 	pthread_mutex_unlock(&lib_ctx.mutext);
 
 	// Tell user a new device detached, and the list is updated.
-	if (bFind){
-		post_event_async(ev);
-	}	
+	for (; num > 0; num--){
+		post_event_async(DS_EV_INACTIVE_DEVICE_DETACH);
+	}
+	if (bCurrent){
+		post_event_async(DS_EV_CURRENT_DEVICE_DETACH);
+	}
 }
 
 static gpointer usb_hotplug_process_proc(gpointer data)
@@ -1452,34 +1787,28 @@ static gpointer usb_hotplug_process_proc(gpointer data)
 	sr_info("Hotplug thread start!");
 
 	int cur_trans_id = 0;
+	int poll_times = 0;
 
 	while (!lib_ctx.lib_exit_flag)
 	{
-		sr_hotplug_wait_timout(lib_ctx.sr_ctx);
-
-		if (lib_ctx.attach_event_flag){
-			process_attach_event(1);
-			lib_ctx.attach_event_flag = 0;
-		}
-
-		if (lib_ctx.detach_event_flag){
-			process_detach_event();
-			lib_ctx.detach_event_flag = 0;
-		}
-
 		xsleep(100);
 
-		if (lib_ctx.is_waitting_reconnect)
+		sr_hotplug_wait_timout(lib_ctx.sr_ctx);
+
+		if (lib_ctx.is_polling_usb_devices
+			&& (++poll_times >= POLL_USB_DEVICES_TIMES || lib_ctx.detached_usb_devices != NULL))
 		{
-			lib_ctx.check_reconnect_times++;
-			// 500ms
-			if (lib_ctx.check_reconnect_times == CHECK_DEV_RECONNECT_TIMES)
-			{
-				// Device loose contact,wait for it reconnection timeout.
-				lib_ctx.detach_event_flag = 1; // use detach event
-				lib_ctx.is_waitting_reconnect = 0;
-			}
+			poll_times = 0;
+			poll_usb_devices();
 		}
+
+		if (process_usb_events()){
+			// A device that got its firmware needs some time to leave.
+			poll_times = 0;
+		}
+
+		// After the events, for a device that is back already.
+		check_detached_usb_devices();
 		
 		// The event command is changed.
 		if (lib_ctx.transaction_id != cur_trans_id)
@@ -1487,10 +1816,14 @@ static gpointer usb_hotplug_process_proc(gpointer data)
 			cur_trans_id = lib_ctx.transaction_id;
 
 			if (lib_ctx.transaction_command == DEV_TRANS_OPEN){
-				if (lib_ctx.actived_device_instance != NULL){
+				g_mutex_lock(&lib_ctx.device_mutex);
+				// The user may have opened it by starting a capture.
+				if (lib_ctx.actived_device_instance != NULL
+					&& lib_ctx.actived_device_instance->status != SR_ST_ACTIVE){
 					sr_info("To reopen the current device.");
 					open_device_instance(lib_ctx.actived_device_instance);
 				}
+				g_mutex_unlock(&lib_ctx.device_mutex);
 			}
 		}
 	}
@@ -1611,7 +1944,7 @@ static void post_event_async(int event)
 	lib_ctx.callback_thread_count++;
 	pthread_mutex_unlock(&lib_ctx.mutext);
 
-	g_thread_new("callback_thread", post_event_proc, (gpointer)((unsigned long)event));
+	g_thread_unref(g_thread_new("callback_thread", post_event_proc, (gpointer)((unsigned long)event)));
 }
 
 static void send_event(int event)
@@ -1622,15 +1955,104 @@ static void send_event(int event)
 	}
 }
 
+static void unref_usb_device(gpointer dev)
+{
+	libusb_unref_device((libusb_device *)dev);
+}
+
+/**
+ * Remember the connected USB devices, for poll_usb_devices().
+ */
+static void get_polled_usb_devices()
+{
+	struct libusb_device* array[MAX_DEVCIE_LIST_LENGTH];
+	int num;
+	int i;
+
+	num = 0;
+	ds_scan_all_device_list(lib_ctx.sr_ctx->libusb_ctx, (struct libusb_device **)array, MAX_DEVCIE_LIST_LENGTH, &num);
+
+	pthread_mutex_lock(&lib_ctx.mutext);
+	for (i = 0; i < num; i++){
+		lib_ctx.polled_usb_devices = g_slist_append(lib_ctx.polled_usb_devices, array[i]);
+	}
+	pthread_mutex_unlock(&lib_ctx.mutext);
+}
+
+static void free_polled_usb_devices()
+{
+	pthread_mutex_lock(&lib_ctx.mutext);
+	g_slist_free_full(lib_ctx.polled_usb_devices, unref_usb_device);
+	lib_ctx.polled_usb_devices = NULL;
+	pthread_mutex_unlock(&lib_ctx.mutext);
+}
+
+/**
+ * Take the place of the hotplug events where libusb has none, as on Windows: report the USB
+ * devices that came or went since the last call.
+ */
+static void poll_usb_devices()
+{
+	struct libusb_device* array[MAX_DEVCIE_LIST_LENGTH];
+	int num;
+	int i;
+	int bAttached;
+	GSList *l;
+	GSList *next;
+
+	// If the device of a running capture is gone, the capture ends by itself.
+	if (ds_is_collecting()){
+		return;
+	}
+
+	num = 0;
+	if (ds_scan_all_device_list(lib_ctx.sr_ctx->libusb_ctx, (struct libusb_device **)array, MAX_DEVCIE_LIST_LENGTH, &num) != SR_OK){
+		return;
+	}
+
+	bAttached = 0;
+
+	pthread_mutex_lock(&lib_ctx.mutext);
+
+	for (l = lib_ctx.polled_usb_devices; l; l = next){
+		next = l->next;
+		for (i = 0; i < num && array[i] != l->data; i++);
+
+		if (i == num){
+			add_usb_event(l->data, USB_EV_HOTPLUG_DETTACH);
+			libusb_unref_device(l->data);
+			lib_ctx.polled_usb_devices = g_slist_delete_link(lib_ctx.polled_usb_devices, l);
+		}
+	}
+
+	for (i = 0; i < num; i++){
+		if (g_slist_find(lib_ctx.polled_usb_devices, array[i]) == NULL){
+			add_usb_event(array[i], USB_EV_HOTPLUG_ATTACH);
+			bAttached = 1;
+			lib_ctx.polled_usb_devices = g_slist_append(lib_ctx.polled_usb_devices, libusb_ref_device(array[i]));
+		}
+	}
+
+	pthread_mutex_unlock(&lib_ctx.mutext);
+
+	for (i = 0; i < num; i++){
+		libusb_unref_device(array[i]);
+	}
+
+	if (bAttached){
+		xsleep(USB_DEVICE_START_TIME);
+	}
+}
+
+/**
+ * The caller gets a reference to the device.
+ */
 static struct libusb_device* get_new_attached_usb_device()
 {
 	struct libusb_device* array[MAX_DEVCIE_LIST_LENGTH];
 	int num;
 	int i;
-	GSList *l;
-	int bFind;
 	struct libusb_device* dev;
-	struct sr_dev_inst *dev_ins;
 
 	dev = NULL;
 	num = 0;
@@ -1639,23 +2061,19 @@ static struct libusb_device* get_new_attached_usb_device()
 	pthread_mutex_lock(&lib_ctx.mutext);
 
 	for (i = 0; i < num; i++){
-		bFind = 0;
-
-		for (l = lib_ctx.device_list; l; l = l->next){
-			dev_ins = l->data;
-			if (dev_ins->handle == (ds_device_handle)array[i]){
-				bFind = 1;
-				break;
-			}
-		}
-
-		if (bFind == 0){
+		if (find_usb_device_instance(array[i]) == NULL){
 			dev = array[i];
 			break;
 		}
 	}
 
 	pthread_mutex_unlock(&lib_ctx.mutext);
+
+	for (i = 0; i < num; i++){
+		if (array[i] != dev){
+			libusb_unref_device(array[i]);
+		}
+	}
 
 	if (dev == NULL){
 		sr_info("Not found attached device.");
@@ -1664,6 +2082,24 @@ static struct libusb_device* get_new_attached_usb_device()
 	return dev;
 }
 
+/**
+ * Whether the device is one that is waited for already. The caller has locked lib_ctx.mutext.
+ */
+static int is_detached_usb_device(struct libusb_device *usb_dev)
+{
+	GSList *l;
+
+	for (l = lib_ctx.detached_usb_devices; l; l = l->next){
+		if (((struct detached_usb_device *)l->data)->dev == usb_dev){
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/**
+ * The caller gets a reference to the device.
+ */
 static struct libusb_device* get_new_detached_usb_device()
 {
     struct libusb_device* array[MAX_DEVCIE_LIST_LENGTH];
@@ -1685,24 +2121,28 @@ static struct libusb_device* get_new_detached_usb_device()
 		bFind = 0;
 		dev_ins = l->data;
 
-		if (dev_ins->dev_type != DEV_TYPE_USB){
+		if (dev_ins->dev_type != DEV_TYPE_USB || is_detached_usb_device(get_usb_device(dev_ins))){
 			continue;
 		}
 
 		for (i = 0; i < num; i++){
-			if (dev_ins->handle == (ds_device_handle)array[i]){
+			if (get_usb_device(dev_ins) == array[i]){
 				bFind = 1;
 				break;
 			}			
 		}
 
 		if (bFind == 0){
-			dev = (libusb_device*)dev_ins->handle;
+			dev = libusb_ref_device(get_usb_device(dev_ins));
 			break;
 		}
 	}		
 
 	pthread_mutex_unlock(&lib_ctx.mutext);
+
+	for (i = 0; i < num; i++){
+		libusb_unref_device(array[i]);
+	}
 
 	if (dev == NULL){
 		sr_info("Not found detached device.");
@@ -1742,10 +2182,14 @@ SR_API int ds_reload_device_list()
 {
 	sr_info("Reload device list.");
 
+	if (lib_ctx.sr_ctx == NULL)
+	{
+		return SR_ERR_CALL_STATUS;
+	}
+
 	lib_ctx.is_reloading_list = 1;
 	lib_ctx.is_delay_destory_actived_device = 0;
-	lib_ctx.detach_device_handle = NULL;
-	lib_ctx.detach_event_flag = 0;
+	free_detached_usb_devices();
 	process_attach_event(0);
 	lib_ctx.is_reloading_list = 0;
 
@@ -1759,6 +2203,12 @@ SR_API int ds_close_all_device()
 	GSList *l;
 	struct sr_dev_inst *dev;
 
+	// A capture has transfers under way, and needs the open device to end.
+	if (ds_is_collecting()){
+		ds_stop_collect();
+	}
+
+	g_mutex_lock(&lib_ctx.device_mutex);
 	pthread_mutex_lock(&lib_ctx.mutext);
 
 	for (l = lib_ctx.device_list; l; l = l->next)
@@ -1770,6 +2220,7 @@ SR_API int ds_close_all_device()
 	}
 
 	pthread_mutex_unlock(&lib_ctx.mutext);
+	g_mutex_unlock(&lib_ctx.device_mutex);
 
 	return SR_OK;
 }

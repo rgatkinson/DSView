@@ -70,6 +70,8 @@ class Decoder(srd.Decoder):
         self.run_start = -1
         self.state = 'FIND BREAK'
         self.bit_pos = [[0, 0, 0] for _ in range(11)]
+        self.pause = None           # Start and end of a pause without a label yet
+        self.slot_or_break = False  # bit_pos is a damaged slot or a break's start
 
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
@@ -83,6 +85,28 @@ class Decoder(srd.Decoder):
     def putr(self, data):
         self.put(self.run_start, self.samplenum, self.out_ann, data)
 
+    # The label of a pause depends on what follows it, a slot or a break.
+    def put_pause(self, data):
+        if self.pause:
+            self.put(self.pause[0], self.pause[1], self.out_ann, data)
+            self.pause = None
+
+    def put_slot_bits(self):
+        self.put_pause([7, ['Interframe']])
+        for index, value in enumerate(self.bit_pos):
+            if index == 0:
+                if value[2] == 0:
+                    self.put(value[0], value[1],self.out_ann, [3, ['Start bit']])
+                else:
+                    self.put(value[0], value[1],self.out_ann, [10, ['Invalid start bit']])
+            elif index >= 9:
+                if value[2] == 1:
+                    self.put(value[0], value[1],self.out_ann, [4, ['Stop bit']])
+                else:
+                    self.put(value[0], value[1],self.out_ann, [10, ['Invalid stop bit']])
+            else:
+                self.put(value[0], value[1],self.out_ann, [0, [str(value[2])]])
+
     def decode(self):
         if not self.samplerate:
             raise SamplerateError('Cannot decode without samplerate.')
@@ -94,20 +118,27 @@ class Decoder(srd.Decoder):
 
         while True:
             # Seek for an interval with no state change with a length between
-            # 88 and 1000000 us (BREAK).
+            # 80 and 1000000 us (BREAK). The shortest break allowed is 88 us,
+            # but sampling and the sender's clock can make it a bit shorter.
             if self.state == 'FIND BREAK':
                 (dmx,) = self.wait({0: 'f' if inv else 'r'})
                 runlen = (self.samplenum - self.run_start) * self.sample_usec
-                if runlen > 88 and runlen < 1000000:
+                if runlen > 80 and runlen < 1000000:
+                    self.put_pause([8, ['Interpacket']])
                     self.putr([1, ['Break']])
                     self.state = 'MARK MAB'
                     self.channel = 0
-                elif runlen >= 1000000:
-                    # Error condition.
-                    self.putr([10, ['Invalid break length']])
                 else:
+                    if runlen >= 1000000:
+                        # Error condition.
+                        self.put_pause([8, ['Interpacket']])
+                        self.putr([10, ['Invalid break length']])
+                    elif self.slot_or_break:
+                        # Too short for a break.
+                        self.put_slot_bits()
                     (dmx,) = self.wait({0: 'h' if inv else 'l'})
                     self.run_start = self.samplenum
+                self.slot_or_break = False
             # Directly following the BREAK is the MARK AFTER BREAK.
             elif self.state == 'MARK MAB':
                 self.run_start = self.samplenum
@@ -124,7 +155,7 @@ class Decoder(srd.Decoder):
                 bit_start = self.samplenum
                 bit_end = self.run_start + (self.bit + 1) * self.skip_per_bit
                 (dmx,) = self.wait({'skip': round(self.skip_per_bit/2)})
-                bit_value = not dmx if inv else dmx
+                bit_value = int(not dmx) if inv else dmx
 
                 self.bit_pos[self.bit] = [bit_start,bit_end,bit_value]
                 
@@ -142,6 +173,13 @@ class Decoder(srd.Decoder):
                         if self.bit == 10:
                             # On invalid 2nd stop bit, search for new break.
                             self.state = 'FIND BREAK'
+                            ones = [value for value in self.bit_pos if value[2] == 1]
+                            if ones:
+                                # This is a slot. A break can begin after its last 1.
+                                self.put_slot_bits()
+                                self.run_start = ones[-1][1]
+                            else:
+                                self.slot_or_break = True
                 else:
                     # Label and process one bit.
                     # self.put(bit_start, bit_end,self.out_ann, [0, [str(bit_value)]])
@@ -149,20 +187,13 @@ class Decoder(srd.Decoder):
 
                 # Label a complete byte.
                 if self.state == 'READ BYTE' and self.bit == 10:
+                    # If the sender is a bit fast, the start edge of the next
+                    # slot comes before the calculated end of this one.
+                    (dmx,) = self.wait([{0: 'h' if inv else 'l'}, {'skip': round(bit_end - self.samplenum)}])
+                    bit_end = self.samplenum
+                    self.bit_pos[10][1] = bit_end
 
-                    for index, value in enumerate(self.bit_pos):
-                        if index == 0:
-                            if value[2] == 0:
-                                self.put(value[0], value[1],self.out_ann, [3, ['Start bit']])
-                            else:
-                                self.put(value[0], value[1],self.out_ann, [10, ['Invalid start bit']])
-                        elif index >= 9:
-                            if value[2] == 1:
-                                self.put(value[0], value[1],self.out_ann, [4, ['Stop bit']])
-                            else:
-                                self.put(value[0], value[1],self.out_ann, [10, ['Invalid stop bit']])
-                        else:
-                            self.put(value[0], value[1],self.out_ann, [0, [str(value[2])]])
+                    self.put_slot_bits()
 
                     if self.channel == 0:
                         d = [5, ['Start code']]
@@ -170,7 +201,7 @@ class Decoder(srd.Decoder):
                         d = [6, ['Channel ' + str(self.channel)]]
                     self.put(self.run_start, bit_end, self.out_ann, d)
                     self.put(self.run_start + self.skip_per_bit,
-                        bit_end - 2 * self.skip_per_bit,
+                        self.run_start + 9 * self.skip_per_bit,
                         self.out_ann, [9, [str(self.byte) + ' / ' + \
                         str(hex(self.byte))]])
                     # Continue by scanning the IFT.
@@ -178,8 +209,9 @@ class Decoder(srd.Decoder):
                     self.run_start = self.samplenum
                     self.state = 'MARK IFT'
 
+                if self.bit < 10:
+                    (dmx,) = self.wait({'skip': round(bit_end - self.samplenum)})
                 self.bit += 1
-                (dmx,) = self.wait({'skip': round(bit_end - self.samplenum)})
             # Mark the INTERFRAME-TIME between bytes / INTERPACKET-TIME between packets.
             elif self.state == 'MARK IFT':
                 self.run_start = self.samplenum
@@ -191,7 +223,7 @@ class Decoder(srd.Decoder):
                 else:
                     if (not dmx if inv else dmx):
                         (dmx,) = self.wait({0: 'h' if inv else 'l'})
-                        self.putr([7, ['Interframe']])
+                        self.pause = (self.run_start, self.samplenum)
                     self.state = 'READ BYTE'
                     self.bit = 0
                     self.run_start = self.samplenum

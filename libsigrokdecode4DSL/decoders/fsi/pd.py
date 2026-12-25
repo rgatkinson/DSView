@@ -74,8 +74,11 @@ class Decoder(srd.Decoder):
         self.crc_calculating = 0
         self.busy_seq_count = 0
         self.valid_response = 0
+        self.direction = 0
+        self.data_size = None
         self.prev_address = {}
         self.prev_address_valid = {0: False, 1: False, 2: False, 3: False}
+        self.address_slave_id = None # The slave that the last address is for, None if it is not known
         self.ss_block = None
         self.es_block = None
 
@@ -120,6 +123,7 @@ class Decoder(srd.Decoder):
                         self.valid_response = 0
                         self.prev_address = {}
                         self.prev_address_valid = {0: False, 1: False, 2: False, 3: False}
+                        self.address_slave_id = None
                         self.ss_block = current_sample_number
                 else:
                     if (self.break_counter > 256):
@@ -157,7 +161,8 @@ class Decoder(srd.Decoder):
             elif (self.state == 'TX_SLAVE_ID'):
                 self.crc_calculating = 1
                 if (self.data_count > 0):
-                    self.tx_slave_id = (self.tx_slave_id >> 1) | (self.fsi_data_prev << 1)
+                    # MSB first, as all fields. The ID of the last command may still be there.
+                    self.tx_slave_id = ((self.tx_slave_id << 1) | self.fsi_data_prev) & 0b11
                     self.data_count = self.data_count - 1
                     if (self.data_count == 0):
                         self.es_block = current_sample_number
@@ -267,10 +272,12 @@ class Decoder(srd.Decoder):
                         if (self.command == 'SAME_ADR'):
                             self.address = (self.prev_address[self.tx_slave_id] & ~0b11) | (self.address_raw & 0b11)
                         elif (self.command == 'REL_ADR'):
+                            # Counts from the last word address. The low two bits are not part
+                            # of it, they hold the data size, which each command brings along.
                             if (self.relative_address_negative):
-                                self.address = self.prev_address[self.tx_slave_id] - (0x100 - self.address_raw)
+                                self.address = (self.prev_address[self.tx_slave_id] & ~0b11) - (0x100 - self.address_raw)
                             else:
-                                self.address = self.prev_address[self.tx_slave_id] + self.address_raw
+                                self.address = (self.prev_address[self.tx_slave_id] & ~0b11) + self.address_raw
                     self.es_block = current_sample_number
                     if (((self.command == 'SAME_ADR') or (self.command == 'REL_ADR'))):
                         self.putb([5, ['Address: 0x%06x (0x%03x)' % (self.address, self.address_raw)]])
@@ -283,6 +290,7 @@ class Decoder(srd.Decoder):
 
             elif (self.state == 'DATA_SIZE'):
                 self.crc_calculating = 1
+                self.address_slave_id = None
                 if (self.direction and ((self.address_raw & 3) == 3) and self.fsi_data_prev):
                     # OpenFSI suffers from an unfortunate conflict between the SAME_ADR command
                     # and the TERM command.  Both start with 2'b11 and since both are variable
@@ -321,6 +329,8 @@ class Decoder(srd.Decoder):
                         self.state = 'IDLE'
                     else:
                         self.putb([3, ['Data Size: %s' % self.data_size]])
+                        if ((self.command == 'ABS_ADR') or self.prev_address_valid[self.tx_slave_id]):
+                            self.address_slave_id = self.tx_slave_id
                         if (self.direction == 1):
                             self.crc = 0
                             self.crc_count = 0
@@ -367,7 +377,12 @@ class Decoder(srd.Decoder):
                     if (self.crc == self.computed_crc_tx_end):
                         self.putb([7, ['CRC: 0x%01x (GOOD)' % self.crc]])
                         if (self.response_received):
-                            if (((self.command == 'ABS_ADR') or (self.command == 'REL_ADR') or (self.command == 'SAME_ADR'))
+                            # A transfer that was answered with BUSY ends with the answer to a
+                            # D_POLL, one whose answer had a CRC error with that to an E_POLL.
+                            # These commands have no address of their own.
+                            if (((self.command == 'ABS_ADR') or (self.command == 'REL_ADR') or (self.command == 'SAME_ADR')
+                                or (self.command == 'D_POLL') or (self.command == 'E_POLL'))
+                                and (self.address_slave_id == self.tx_slave_id)
                                 and ((self.response == 'ACK_D') or (self.response == 'ACK'))):
                                 self.prev_address[self.tx_slave_id] = self.address
                                 self.prev_address_valid[self.tx_slave_id] = True
@@ -438,7 +453,7 @@ class Decoder(srd.Decoder):
                 self.crc_calculating = 1
                 self.response_received = 1
                 if (self.data_count > 0):
-                    self.rx_slave_id = (self.rx_slave_id >> 1) | (self.fsi_data_prev << 1)
+                    self.rx_slave_id = ((self.rx_slave_id << 1) | self.fsi_data_prev) & 0b11
                     self.data_count = self.data_count - 1
                     if (self.data_count == 0):
                         self.es_block = current_sample_number

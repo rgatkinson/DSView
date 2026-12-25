@@ -21,8 +21,10 @@
 This decoder stacks on top of the 'uart' PD and decodes Modbus RTU,
 a protocol with a single a client and one or more servers.
 
-The RX channel will be checked for both client->server and server->client
-communication, the TX channel only for client->server.
+By default the RX channel, the only one that the '1:uart' PD has, is checked for
+both client->server and server->client communication. Each message is then shown
+in both rows, with errors in the wrong one. If the signal only carries one of
+the two, set the channel of the other one to TX.
 '''
 
 from .pd import Decoder

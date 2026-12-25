@@ -40,6 +40,12 @@
 namespace pv {
 namespace data {
 namespace decode {
+
+//The library puts a line feed in the place of the text that it took for the number.
+static bool is_number_mark(const srd_proto_data_annotation *pda, const char *text)
+{
+	return pda->str_number_hex[0] && strcmp(text, "\n") == 0;
+}
  
 Annotation::Annotation(const srd_proto_data *const pdata, DecoderStatus *status)
 {
@@ -56,13 +62,17 @@ Annotation::Annotation(const srd_proto_data *const pdata, DecoderStatus *status)
 	_resIndex 	= -1;
 	_status 	= status;
  
-	//make resource find key
-	std::string key;
+	std::lock_guard<std::mutex> lock(_status->m_resTable.m_mutex);
+
+	//make resource find key, with the end of each text, which tells the texts from each other
+	//and from the number
+	std::string &key = _status->m_resTable.m_key;
+	key.clear();
 
     char **annotations = pda->ann_text;
     while(annotations && *annotations) {
-		if ((*annotations)[0] != '\n'){
-			key.append(*annotations, strlen(*annotations));
+		if (!is_number_mark(pda, *annotations)){
+			key.append(*annotations, strlen(*annotations) + 1);
 		}		
 		annotations++;  
 	}
@@ -79,7 +89,7 @@ Annotation::Annotation(const srd_proto_data *const pdata, DecoderStatus *status)
 	if (resItem != NULL){ 
         char **annotations = pda->ann_text;
     	while(annotations && *annotations) {
-			if ((*annotations)[0] != '\n'){
+			if (!is_number_mark(pda, *annotations)){
 				resItem->src_lines.push_back(QString::fromUtf8(*annotations));
 			}
 			annotations++;  
@@ -114,10 +124,28 @@ Annotation::~Annotation()
 {     
 }
   
-const std::vector<QString>& Annotation::annotations() const
+std::vector<QString> Annotation::annotations() const
+{
+	std::lock_guard<std::mutex> lock(_status->m_resTable.m_mutex);
+	return text_lines();
+}
+
+QString Annotation::first_text() const
+{
+	std::lock_guard<std::mutex> lock(_status->m_resTable.m_mutex);
+	const std::vector<QString> &lines = text_lines();
+	return lines.empty() ? QString() : lines.front();
+}
+
+//the caller holds the mutex of the table
+const std::vector<QString>& Annotation::text_lines() const
 {  
+	 static const std::vector<QString> no_lines;
 	 AnnotationSourceItem *pobj = _status->m_resTable.GetItem(_resIndex);	 
-	 assert(pobj);
+
+	 if (pobj == NULL){
+		return no_lines;
+	 }
 	
      AnnotationSourceItem &resItem = *pobj;
 
@@ -135,44 +163,21 @@ const std::vector<QString>& Annotation::annotations() const
 		 resItem.cur_display_format = _status->m_format;
 		 resItem.cvt_lines.clear();
 
+		 const QString num_str(_status->m_resTable.format_numberic(resItem.str_number_hex, resItem.cur_display_format));
+
 		 if (resItem.src_lines.size() > 0)
 		 { 
-			 int 	text_format_buf_len = 0;
-			 char  *text_format_buf = NULL;
-
-			 //have custom string
-			 for (QString &rd_src : resItem.src_lines)
+			 //have custom string, which can hold captured data: never take it for a printf format
+			 for (const QString &rd_src : resItem.src_lines)
 			 {			
-				 QString src = rd_src.replace("{$}", "%s");
-
-				 const char *num_str = _status->m_resTable.format_numberic(resItem.str_number_hex, resItem.cur_display_format);
-				 QByteArray byteArray = src.toUtf8();
-				 const char *src_str = byteArray.data();
-				
-				 int textlen = strlen(src_str) + strlen(num_str);
-				 assert(textlen > 0);
-
-				 if (textlen >= text_format_buf_len)
-				 {
-					if (text_format_buf)
-						free(text_format_buf);
-					text_format_buf = (char*)malloc(textlen + 8);
-					text_format_buf_len = textlen + 8;
-
-					assert(text_format_buf);
-				 }
-				 
-				 sprintf(text_format_buf, src_str, num_str);
-				 resItem.cvt_lines.push_back(QString(text_format_buf));
+				 QString src = rd_src; //the original keeps its placeholder for the next format
+				 src.replace("{$}", num_str);
+				 resItem.cvt_lines.push_back(src);
 			 }
-
-			 if (text_format_buf)
-				free(text_format_buf);
 		 }
 		 else{
 			 //have only numberic value
-			 const char *num_str = _status->m_resTable.format_numberic(resItem.str_number_hex, resItem.cur_display_format);
-			 resItem.cvt_lines.push_back(QString(num_str));
+			 resItem.cvt_lines.push_back(num_str);
 		 }
 	 }
 
@@ -181,8 +186,9 @@ const std::vector<QString>& Annotation::annotations() const
 
 bool Annotation::is_numberic()
 {
+    std::lock_guard<std::mutex> lock(_status->m_resTable.m_mutex);
     AnnotationSourceItem *resItem = _status->m_resTable.GetItem(_resIndex);
-	return resItem->is_numeric;
+	return resItem != NULL && resItem->is_numeric;
 } 
 
 } // namespace decode

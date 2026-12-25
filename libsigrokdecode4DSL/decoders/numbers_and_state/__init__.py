@@ -30,8 +30,10 @@ Python runtime, and may not universally be available.)
 
 User provided text mapping files can either use the JSON format:
   {"one": 1, "two": 2, "four": 4}
-or the Python programming language:
+or the syntax of the Python programming language:
   enumtext = { 1: "one", 2: "two", 3: "three", }
+The latter is not executed, only literal numbers and texts are supported.
+On Windows the files must not be on a network path (\\\\server\\share).
 
 In addition to all enum values on one row (sequential presentation of
 the data), a limited number of enum values also are shown in tabular

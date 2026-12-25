@@ -45,14 +45,21 @@ class Decoder(srd.Decoder):
         self.reset()
 
     def reset(self):
-        # Received data items, used as an index into samplenum/data
+        # Memory address of the last byte that was read or written, used as
+        # an index into samplenum, and of the byte after it
         self.cnt = -1
-        # Start/end sample numbers per data item
-        self.sn = []
-        # Multi-byte structure buffer
+        self.next_cnt = 0
+        # Start/end sample numbers per memory address
+        self.sn = [None] * 256
+        # Multi-byte structure buffer, and the memory address of its last byte
         self.buf = []
-        # Filled in by address 0x7f in low memory
-        self.cur_highmem_page = 0
+        self.buf_end = -1
+        # Whether the current transfer is with the module, and whether the
+        # next byte that the host writes is a memory address
+        self.selected = False
+        self.expect_address = False
+        # Filled in by address 0x7f in low memory, table 1 after power-up
+        self.cur_highmem_page = 0x01
         # Filled in by extended ID value in table 2
         self.have_clei = False
         # Handlers for each field in the structure, keyed by the end
@@ -62,14 +69,14 @@ class Decoder(srd.Decoder):
         self.MAP_LOWER_MEMORY = {
             0:  self.module_id,
             1:  self.signal_cc,
-            57: self.alarm_warnings,
+            17: self.ignore,
             59: self.vps,
             69: self.ignore,
             71: self.ber,
             75: self.wavelength_cr,
             79: self.fec_cr,
             95: self.int_ctrl,
-            109: self.ad_readout,
+            99: self.ignore,
             111: self.gcs,
             117: self.ignore,
             118: self.ignore,
@@ -77,6 +84,11 @@ class Decoder(srd.Decoder):
             126: self.ignore,
             127: self.page_select,
         }
+        # Two bytes each
+        for i in ALARM_THRESHOLDS:
+            self.MAP_LOWER_MEMORY[2 + i + 1] = self.alarm_warnings
+        for i in AD_READOUTS:
+            self.MAP_LOWER_MEMORY[96 + i + 1] = self.ad_readout
         self.MAP_HIGH_TABLE_1 = {
             128: self.module_id,
             129: self.ext_module_id,
@@ -116,22 +128,59 @@ class Decoder(srd.Decoder):
     def decode(self, ss, es, data):
         cmd, data = data
 
+        if cmd in ('ADDRESS READ', 'ADDRESS WRITE'):
+            # Slave address 0x50, or 0xa0/0xa1 if the read/write bit is included.
+            self.selected = data in (0x50, 0xa0, 0xa1)
+            self.expect_address = cmd == 'ADDRESS WRITE'
+            return
+
+        if not self.selected:
+            return
+
+        if cmd == 'DATA WRITE':
+            if self.expect_address:
+                # Reading goes on from here. Without an address it goes on
+                # after the last byte.
+                self.next_cnt = data
+                self.expect_address = False
+            else:
+                self.count_address()
+                self.buf.clear()
+                if self.cnt == 0x7f:
+                    self.page_select([data])
+            return
+
         # We only care about actual data bytes that are read (for now).
         if cmd != 'DATA READ':
             return
 
-        self.cnt += 1
-        self.sn.append([ss, es])
-
-        self.buf.append(data)
+        self.count_address()
         if self.cnt < 0x80:
-            if self.cnt in self.MAP_LOWER_MEMORY:
-                self.MAP_LOWER_MEMORY[self.cnt](self.buf)
-                self.buf.clear()
+            self.handle_byte(ss, es, data, self.MAP_LOWER_MEMORY)
         elif self.cnt < 0x0100 and self.cur_highmem_page == 0x01:
             # Serial ID memory map
-            if self.cnt in self.MAP_HIGH_TABLE_1:
-                self.MAP_HIGH_TABLE_1[self.cnt](self.buf)
+            self.handle_byte(ss, es, data, self.MAP_HIGH_TABLE_1)
+
+    def count_address(self):
+        # From the last byte of a page of 128 bytes the address goes back to
+        # the first byte of the same page (INF-8077i, 4.5.2).
+        self.cnt = self.next_cnt
+        self.next_cnt = (self.cnt & 0x80) | ((self.cnt + 1) & 0x7f)
+
+    def handle_byte(self, ss, es, data, fields):
+        self.sn[self.cnt] = [ss, es]
+        if self.cnt != self.buf_end + 1:
+            self.buf.clear()
+        self.buf.append(data)
+        self.buf_end = self.cnt
+
+        if self.cnt in fields:
+            # A field is skipped if the host did not read its first bytes.
+            first = max([end for end in fields if end < self.cnt], default=(self.cnt & 0x80) - 1) + 1
+            try:
+                if self.cnt - len(self.buf) + 1 == first:
+                    fields[self.cnt](self.buf)
+            finally:
                 self.buf.clear()
 
     # Annotation helper
@@ -154,7 +203,7 @@ class Decoder(srd.Decoder):
     def maybe_ascii(self, data):
         for i in range(len(data)):
             if data[i] >= 0x20 and data[i] < 0x7f:
-                cnt = self.cnt - len(data) + 1
+                cnt = self.cnt - len(data) + 1 + i
                 self.annotate("Vendor ID", chr(data[i]), cnt, cnt)
 
     # Convert 16-bit two's complement values, with each increment
@@ -165,9 +214,9 @@ class Decoder(srd.Decoder):
         temp = value / 256.0
         return "%.1f C" % temp
 
-    # TX bias current in uA. Each increment represents 0.2uA
+    # TX bias current in mA. Each increment represents 2uA
     def to_current(self, value):
-        current = value / 500000.0
+        current = value / 500.0
         return "%.1f mA" % current
 
     # Power in mW, with each increment representing 0.1uW
@@ -194,28 +243,18 @@ class Decoder(srd.Decoder):
             self.annotate("Signal Conditioner Control", "%.2x" % data[0])
 
     def alarm_warnings(self, data):
-        cnt_idx = self.cnt - len(data)
-        idx = 0
-        while idx < 56:
-            if idx == 8:
-                # Skip over reserved A/D flag thresholds
-                idx += 8
-            value = (data[idx] << 8) | data[idx + 1]
-            if value != 0:
-                name = ALARM_THRESHOLDS.get(idx, "...")
-                if idx in (0, 2, 4, 6):
-                    self.annotate(name, self.to_temp(value),
-                            cnt_idx + idx, cnt_idx + idx + 1)
-                elif idx in (16, 18, 20, 22):
-                    self.annotate(name, self.to_current(value),
-                            cnt_idx + idx, cnt_idx + idx + 1)
-                elif idx in (24, 26, 28, 30, 32, 34, 36, 38):
-                    self.annotate(name, self.to_power(value),
-                            cnt_idx + idx, cnt_idx + idx + 1)
-                else:
-                    self.annotate(name, "%d" % name, value, cnt_idx + idx,
-                            cnt_idx + idx + 1)
-            idx += 2
+        idx = self.cnt - 1 - 2
+        value = (data[0] << 8) | data[1]
+        if value != 0:
+            name = ALARM_THRESHOLDS[idx]
+            if idx in (0, 2, 4, 6):
+                self.annotate(name, self.to_temp(value))
+            elif idx in (16, 18, 20, 22):
+                self.annotate(name, self.to_current(value))
+            elif idx in (24, 26, 28, 30, 32, 34, 36, 38):
+                self.annotate(name, self.to_power(value))
+            else:
+                self.annotate(name, "%d" % value)
 
     def vps(self, data):
         # No good data available.
@@ -244,28 +283,18 @@ class Decoder(srd.Decoder):
         self.annotate("Interrupt bits", ' '.join(out))
 
     def ad_readout(self, data):
-        cnt_idx = self.cnt - len(data) + 1
-        idx = 0
-        while idx < 14:
-            if idx == 2:
-                # Skip over reserved field
-                idx += 2
-            value = (data[idx] << 8) | data[idx + 1]
-            name = AD_READOUTS.get(idx, "...")
-            if value != 0:
-                if idx == 0:
-                    self.annotate(name, self.to_temp(value),
-                            cnt_idx + idx, cnt_idx + idx + 1)
-                elif idx == 4:
-                    self.annotate(name, self.to_current(value),
-                            cnt_idx + idx, cnt_idx + idx + 1)
-                elif idx in (6, 8):
-                    self.annotate(name, self.to_power(value),
-                            cnt_idx + idx, cnt_idx + idx + 1)
-                else:
-                    self.annotate(name, str(value), cnt_idx + idx,
-                            cnt_idx + idx + 1)
-            idx += 2
+        idx = self.cnt - 1 - 96
+        value = (data[0] << 8) | data[1]
+        name = AD_READOUTS[idx]
+        if value != 0:
+            if idx == 0:
+                self.annotate(name, self.to_temp(value))
+            elif idx == 4:
+                self.annotate(name, self.to_current(value))
+            elif idx in (6, 8):
+                self.annotate(name, self.to_power(value))
+            else:
+                self.annotate(name, str(value))
 
     def gcs(self, data):
         allbits = (data[0] << 8) | data[1]
@@ -317,18 +346,18 @@ class Decoder(srd.Decoder):
                     out.append("(unknown)")
                 else:
                     out.append(SERIAL_ENCODING[b])
-                value <<= 1
+            value <<= 1
         self.annotate("Serial encoding support", ', '.join(out))
 
     def br_min(self, data):
         # Increments represent 100Mb/s
         rate = data[0] / 10.0
-        self.annotate("Minimum bit rate", "%.3f GB/s" % rate)
+        self.annotate("Minimum bit rate", "%.3f Gb/s" % rate)
 
     def br_max(self, data):
         # Increments represent 100Mb/s
         rate = data[0] / 10.0
-        self.annotate("Maximum bit rate", "%.3f GB/s" % rate)
+        self.annotate("Maximum bit rate", "%.3f Gb/s" % rate)
 
     def link_length_smf(self, data):
         if data[0] == 0:
@@ -372,7 +401,7 @@ class Decoder(srd.Decoder):
         elif data[0] == 255:
             length = "> 254 m"
         else:
-            length = "%d m" % (data[0] * 2)
+            length = "%d m" % data[0]
         self.annotate("Link length (copper)", length)
 
     def device_tech(self, data):
@@ -386,7 +415,7 @@ class Decoder(srd.Decoder):
         self.annotate("Device technology", ', '.join(out))
 
     def vendor(self, data):
-        name = bytes(data).strip().decode('ascii').strip('\x00')
+        name = bytes(data).strip().decode('ascii', 'replace').strip('\x00')
         if name:
             self.annotate("Vendor", name)
 
@@ -404,12 +433,12 @@ class Decoder(srd.Decoder):
             self.annotate("Vendor OUI", "%.2X-%.2X-%.2X" % tuple(data))
 
     def vendor_pn(self, data):
-        name = bytes(data).strip().decode('ascii').strip('\x00')
+        name = bytes(data).strip().decode('ascii', 'replace').strip('\x00')
         if name:
             self.annotate("Vendor part number", name)
 
     def vendor_rev(self, data):
-        name = bytes(data).strip().decode('ascii').strip('\x00')
+        name = bytes(data).strip().decode('ascii', 'replace').strip('\x00')
         if name:
             self.annotate("Vendor revision", name)
 
@@ -444,19 +473,24 @@ class Decoder(srd.Decoder):
                 "%.3f A" % value, self.cnt, self.cnt)
 
     def vendor_sn(self, data):
-        name = bytes(data).strip().decode('ascii').strip('\x00')
+        name = bytes(data).strip().decode('ascii', 'replace').strip('\x00')
         if name:
             self.annotate("Vendor serial number", name)
 
     def manuf_date(self, data):
-        y = int(bytes(data[0:2])) + 2000
-        m = int(bytes(data[2:4]))
-        d = int(bytes(data[4:6]))
-        mnf = "%.4d-%.2d-%.2d" % (y, m, d)
-        lot = bytes(data[6:]).strip().decode('ascii').strip('\x00')
+        try:
+            y = int(bytes(data[0:2])) + 2000
+            m = int(bytes(data[2:4]))
+            d = int(bytes(data[4:6]))
+            mnf = "%.4d-%.2d-%.2d" % (y, m, d)
+        except ValueError:
+            # Blank, or not the date format of the specification
+            mnf = bytes(data[0:6]).strip().decode('ascii', 'replace').strip('\x00')
+        lot = bytes(data[6:]).strip().decode('ascii', 'replace').strip('\x00')
         if lot:
             mnf += " lot " + lot
-        self.annotate("Manufacturing date", mnf)
+        if mnf:
+            self.annotate("Manufacturing date", mnf)
 
     def diag_mon(self, data):
         out = []

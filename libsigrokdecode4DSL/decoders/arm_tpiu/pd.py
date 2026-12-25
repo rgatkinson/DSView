@@ -65,6 +65,10 @@ class Decoder(srd.Decoder):
             self.stream = stream
             self.ss_stream = ss
 
+    def end(self):
+        # Show the last stream, up to the last byte.
+        self.stream_changed(self.prevsample, 0)
+
     def emit_byte(self, ss, es, byte):
         if self.stream == self.options['stream']:
             self.put(ss, es, self.out_ann, [1, ['0x%02x' % byte]])
@@ -113,7 +117,7 @@ class Decoder(srd.Decoder):
         # Allow skipping N first bytes of the data. By adjusting the sync
         # value, one can get initial synchronization as soon as the trace
         # starts.
-        if self.bytenum < self.options['sync_offset']:
+        if self.bytenum <= self.options['sync_offset']:
             self.buf = []
             return
 

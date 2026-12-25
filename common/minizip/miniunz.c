@@ -185,6 +185,33 @@ int makedir (newdir)
   return 1;
 }
 
+/* is_inside_name : 1 if a file or directory of this name is created in the
+   directory that is extracted to, or below it */
+int is_inside_name(const char* name)
+{
+    const char* p = name;
+
+    if ((*p=='/') || (*p=='\\'))
+        return 0;
+#ifdef _WIN32
+    /* a drive */
+    if ((*p!='\0') && (p[1]==':'))
+        return 0;
+#endif
+
+    while ((*p)!='\0')
+    {
+        /* a part of the name begins here */
+        if ((p[0]=='.') && (p[1]=='.') && ((p[2]=='\0') || (p[2]=='/') || (p[2]=='\\')))
+            return 0;
+        while (((*p)!='\0') && ((*p)!='/') && ((*p)!='\\'))
+            p++;
+        while (((*p)=='/') || ((*p)=='\\'))
+            p++;
+    }
+    return 1;
+}
+
 void do_banner()
 {
     printf("MiniUnz 1.01b, demo of zLib + Unz package written by Gilles Vollant\n");
@@ -250,12 +277,14 @@ int do_list(uf)
         uLong ratio=0;
         const char *string_method;
         char charCrypt=' ';
-        err = unzGetCurrentFileInfo64(uf,&file_info,filename_inzip,sizeof(filename_inzip),NULL,0,NULL,0);
+        err = unzGetCurrentFileInfo64(uf,&file_info,filename_inzip,sizeof(filename_inzip)-1,NULL,0,NULL,0);
         if (err!=UNZ_OK)
         {
             printf("error %d with zipfile in unzGetCurrentFileInfo\n",err);
             break;
         }
+        /* a name that is too long is cut, and not terminated */
+        filename_inzip[sizeof(filename_inzip)-1]='\0';
         if (file_info.uncompressed_size>0)
             ratio = (uLong)((file_info.compressed_size*100)/file_info.uncompressed_size);
 
@@ -332,6 +361,12 @@ int do_extract_currentfile(uf,popt_extract_without_path,popt_overwrite,password)
         printf("error %d with zipfile in unzGetCurrentFileInfo\n",err);
         return err;
     }
+    if (file_info.size_filename>=sizeof(filename_inzip))
+    {
+        /* the other files are extracted, as after "error opening" */
+        printf("error: a name in the zipfile is too long\n");
+        return UNZ_OK;
+    }
 
     size_buf = WRITEBUFFERSIZE;
     buf = (void*)malloc(size_buf);
@@ -347,6 +382,13 @@ int do_extract_currentfile(uf,popt_extract_without_path,popt_overwrite,password)
         if (((*p)=='/') || ((*p)=='\\'))
             filename_withoutpath = p+1;
         p++;
+    }
+
+    if (!is_inside_name((*popt_extract_without_path)==0 ? filename_inzip : filename_withoutpath))
+    {
+        printf("error: %s is outside the directory to extract into\n",filename_inzip);
+        free(buf);
+        return UNZ_OK;
     }
 
     if ((*filename_withoutpath)=='\0')

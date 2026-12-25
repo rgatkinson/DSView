@@ -68,10 +68,7 @@ Viewport::Viewport(View &parent, View_type type) :
     _cur_preX(0),
     _cur_aftX(1),
     _cur_midY(0),
-    _hover_index(0),
-    _hover_hit(false),
     _dso_xm_valid(false),
-    _dso_ym_valid(false),
     _waiting_trig(0),
     _dso_trig_moved(false),
     _curs_moved(false),
@@ -93,6 +90,13 @@ Viewport::Viewport(View &parent, View_type type) :
   
     _sample_received = 0;
     _is_checked_trig = false;
+
+    _mouse_point = QPoint(-1, -1);
+    _mouse_down_scale = 0;
+    _click_index = 0;
+    _wheel_delta = 0;
+    _measure_scale = 0;
+    _measure_offset = 0;
 
     _lst_wait_tigger_time = high_resolution_clock::now();
     _tigger_wait_times = 0;
@@ -173,6 +177,14 @@ void Viewport::doPaint()
     p.setFont(font);
 
     _view.session().check_update();
+
+    // The view can move while the mouse rests: by a key, or to follow new data.
+    if (_type == TIME_VIEW && _mouse_point != QPoint(-1, -1) &&
+            (_view.scale() != _measure_scale || _view.offset() != _measure_offset)) {
+        _measure_type = NO_MEASURE;
+        measure();
+    }
+
     QColor fore(QWidget::palette().color(QWidget::foregroundRole()));
     QColor back(QWidget::palette().color(QWidget::backgroundRole()));
     fore.setAlpha(View::ForeAlpha);
@@ -249,14 +261,15 @@ void Viewport::paintCursors(QPainter &p)
     auto &cursor_list = _view.get_cursorList();
 
     if (_view.cursors_shown() && _type == TIME_VIEW) {
+        const bool has_hoff = _view.session().is_stopped_status();
 
         for (auto cursor : cursor_list) {            
-            const int64_t cursorX = _view.index2pixel(cursor->index());
+            const int64_t cursorX = _view.index2pixel(cursor->index(), has_hoff);
             if (xrect.contains(_view.hover_point().x(), _view.hover_point().y()) &&
                     qAbs(cursorX - _view.hover_point().x()) <= HitCursorMargin)
-                cursor->paint(p, xrect, 1, _view.session().is_stopped_status());
+                cursor->paint(p, xrect, 1, has_hoff);
             else
-                cursor->paint(p, xrect, 0, _view.session().is_stopped_status());
+                cursor->paint(p, xrect, 0, has_hoff);
         }
     }
 }
@@ -291,15 +304,20 @@ void Viewport::paintSignals(QPainter &p, QColor fore, QColor back)
         }
     } 
     else {
+        // On a high-resolution screen, one unit of the widget is more than one pixel.
+        const qreal pixel_ratio = devicePixelRatioF();
+
         if (_view.scale() != _curScale ||
             _view.offset() != _curOffset ||
             _view.get_signalHeight() != _curSignalHeight ||
+            _pixmap.devicePixelRatio() != pixel_ratio ||
             _need_update) {
             _curScale = _view.scale();
             _curOffset = _view.offset();
             _curSignalHeight = _view.get_signalHeight();
 
-            _pixmap = QPixmap(size());
+            _pixmap = QPixmap(size() * pixel_ratio);
+            _pixmap.setDevicePixelRatio(pixel_ratio);
             _pixmap.fill(Qt::transparent);
 
             QPainter dbp(&_pixmap);
@@ -643,8 +661,14 @@ void Viewport::mousePressEvent(QMouseEvent *event)
     
 	_mouse_down_point = event->pos();
 	_mouse_down_offset = _view.offset();
+    _mouse_down_scale = _view.scale();
+    _click_marker = NULL;
     _drag_strength = 0;
     _elapsed_time.restart();
+
+    // Cursors, trigger levels and the zoom area are in the time view only.
+    if (_type != TIME_VIEW)
+        return;
 
     if (_action_type == NO_ACTION
         && event->button() == Qt::RightButton
@@ -652,14 +676,6 @@ void Viewport::mousePressEvent(QMouseEvent *event)
     {
         if (_view.session().get_device()->get_work_mode() == LOGIC) {
             set_action(LOGIC_ZOOM);
-        }
-        else if (_view.session().get_device()->get_work_mode() == DSO) {
-            if (_hover_hit) {
-                const int64_t index = _view.pixel2index(event->pos().x());
-                auto &cursor_list = _view.get_cursorList();
-                _view.add_cursor(index);
-                _view.show_cursors(true);
-            }
         }
     }
 
@@ -690,23 +706,22 @@ void Viewport::mousePressEvent(QMouseEvent *event)
                 _view.get_ruler()->rel_grabbed_cursor();
             }
             else if (qAbs(searchX - event->pos().x()) <= HitCursorMargin) {
-                _view.get_ruler()->set_grabbed_cursor(_view.get_search_cursor());
-                set_action(CURS_MOVE);
+                grab_cursor(_view.get_search_cursor());
             }    
         }
  
         if (_action_type == NO_ACTION && _view.cursors_shown()) {
             auto &cursor_list = _view.get_cursorList();
             auto i = cursor_list.begin();
+            const bool has_hoff = _view.session().is_stopped_status();
 
             while (i != cursor_list.end()) {
-                const int64_t cursorX = _view.index2pixel((*i)->index());
+                const int64_t cursorX = _view.index2pixel((*i)->index(), has_hoff);
                 if ((*i)->grabbed()) {
                     _view.get_ruler()->rel_grabbed_cursor();
                 }
                 else if (qAbs(cursorX - event->pos().x()) <= HitCursorMargin) {
-                    _view.get_ruler()->set_grabbed_cursor(*i);
-                    set_action(CURS_MOVE);
+                    grab_cursor(*i);
                     break;
                 }
                 i++;
@@ -788,12 +803,17 @@ void Viewport::mousePressEvent(QMouseEvent *event)
 void Viewport:: mouseMoveEvent(QMouseEvent *event)
 {
 	assert(event);
-    _hover_hit = false;
     int mode = _view.session().get_device()->get_work_mode();
 
     if (event->buttons() & Qt::LeftButton) {
         if (_type == TIME_VIEW) {
             if (_action_type == NO_ACTION) {
+                if (_view.scale() != _mouse_down_scale) {
+                    // The view was zoomed during the drag: go on from where it is now.
+                    _mouse_down_offset = _view.offset() - (_mouse_down_point - _mouse_point).x();
+                    _mouse_down_scale = _view.scale();
+                }
+
                 int64_t x = _mouse_down_offset + (_mouse_down_point - event->pos()).x();
                 _view.set_scale_offset(_view.scale(), x);
             }
@@ -824,26 +844,21 @@ void Viewport:: mouseMoveEvent(QMouseEvent *event)
             if (_action_type == CURS_MOVE) {
                 TimeMarker* grabbed_marker = _view.get_ruler()->get_grabbed_cursor();
                 if (grabbed_marker) {
-                    int curX = _view.hover_point().x();
+                    // With a button held, the mouse can leave the view. The cursor stays in it.
+                    const int curX = _view.limit_to_view(_view.hover_point().x());
+                    const QPoint mouse_pos(_view.limit_to_view(event->pos().x()), event->pos().y());
                     uint64_t index0 = 0, index1 = 0, index2 = 0;
                     bool logic = false;
 
                    for(auto s : _view.session().get_signals()) {                     
                         if (mode == LOGIC && s->signal_type() == SR_CHANNEL_LOGIC) {
                             view::LogicSignal *logicSig = (view::LogicSignal*)s;
-                            if (logicSig->measure(event->pos(), index0, index1, index2)) {
+                            if (logicSig->measure(mouse_pos, index0, index1, index2)) {
+                                // Behind the last edge it is the number of samples.
+                                index1 = min(index1, logicSig->data()->get_ring_sample_count() - 1);
                                 logic = true;
                                 break;
                             }
-                        }
-                        if (mode == DSO && s->signal_type() == SR_CHANNEL_DSO) {
-                            view::DsoSignal *dsoSig = (view::DsoSignal*)s;
-                            curX = min(dsoSig->get_view_rect().right(), curX);
-
-                            if (curX < dsoSig->get_view_rect().left()){
-                                curX = dsoSig->get_view_rect().left();
-                            }
-                            break;
                         }
                     }
 
@@ -918,9 +933,6 @@ void Viewport:: mouseMoveEvent(QMouseEvent *event)
                     break;
                 }
             }
-
-            if (_action_type == DSO_YM)
-                _dso_ym_end = event->pos().y();
         }
     }
 
@@ -929,6 +941,42 @@ void Viewport:: mouseMoveEvent(QMouseEvent *event)
     measure();
    
     update(UpdateEventType::UPDATE_EV_MS_MOVE);
+}
+
+void Viewport::grab_cursor(TimeMarker *marker)
+{
+    _view.get_ruler()->set_grabbed_cursor(marker);
+    set_action(CURS_MOVE);
+    _curs_moved = false;
+
+    _click_marker = marker;
+    _click_index = marker->index();
+}
+
+// A double click adds a cursor. If its first click picked up another one close by, that one
+// goes back to its place.
+void Viewport::put_back_cursor()
+{
+    TimeMarker *marker = _click_marker;
+    if (marker == NULL)
+        return;
+
+    _view.get_ruler()->rel_grabbed_cursor();
+    marker->set_index(_click_index);
+    if (marker == _view.get_search_cursor())
+        _view.set_search_pos(_click_index, false);
+    _click_marker = NULL;
+
+    // The button's release then ends this action, and starts none.
+    set_action(CURS_MOVE);
+    _curs_moved = true;
+}
+
+void Viewport::end_cursor_move()
+{
+    if (_action_type == CURS_MOVE)
+        set_action(NO_ACTION);
+    _curs_moved = false;
 }
 
 void Viewport::set_action(ActionType action)
@@ -1021,6 +1069,14 @@ void Viewport::onLogicMouseRelease(QMouseEvent *event)
                             if (abs(event->pos().y() - s->get_y()) < _view.get_signalHeight()) {
                                 set_action(LOGIC_EDGE);
                                 _edge_start = _view.pixel2index(event->pos().x());
+
+                                // These are still those of the last count.
+                                _em_edges.clear();
+                                _em_rising.clear();
+                                _em_falling.clear();
+                                _cur_preX = event->pos().x();
+                                _cur_aftX = _cur_preX;
+                                _cur_midY = s->get_y() - s->get_totalHeight()/2 - 5;
                                 break;
                             }
                         }
@@ -1092,30 +1148,7 @@ void Viewport::onDsoMouseRelease(QMouseEvent *event)
     switch (_action_type)
     {
         case NO_ACTION:
-        {
-            if (event->button() == Qt::LeftButton && _hover_hit)
-            {
-                set_action(DSO_YM);
-                _dso_ym_valid = true;
-                _dso_ym_sig_index = _hover_sig_index;
-                _dso_ym_sig_value = _hover_sig_value;
-                _dso_ym_index = _hover_index;
-                _dso_ym_start = event->pos().y();
-            }
             break;
-        }
-        case DSO_YM:
-        {
-            if (event->button() == Qt::LeftButton) {
-                _dso_ym_end = event->pos().y();
-                set_action(NO_ACTION);
-            }
-            else if (event->button() == Qt::RightButton) {
-                set_action(NO_ACTION);
-                _dso_ym_valid = false;
-            }
-            break;
-        }
         case DSO_TRIG_MOVE:
         {
             if (_dso_trig_moved && event->button() == Qt::LeftButton) {
@@ -1246,10 +1279,16 @@ void Viewport::mouseDoubleClickEvent(QMouseEvent *event)
 {
     assert (event);
 
+    if (_type != TIME_VIEW)
+        return;
+
     if (!_view.get_view_rect().contains(event->pos()))
         return;
 
     int mode = _view.session().get_device()->get_work_mode();
+
+    if (mode != DSO && event->button() == Qt::LeftButton)
+        put_back_cursor();
 
     if (mode == LOGIC)
     {
@@ -1289,7 +1328,6 @@ void Viewport::mouseDoubleClickEvent(QMouseEvent *event)
                 index = _view.pixel2index(curX);
             }
 
-            auto &cursor_list = _view.get_cursorList();
             _view.add_cursor(index);
             _view.show_cursors(true);
         }
@@ -1319,7 +1357,6 @@ void Viewport::mouseDoubleClickEvent(QMouseEvent *event)
             uint64_t index;
             const double curX = event->pos().x();
             index = _view.pixel2index(curX);
-            auto &cursor_list = _view.get_cursorList();
             _view.add_cursor(index);
             _view.show_cursors(true);
         }
@@ -1357,19 +1394,20 @@ void Viewport::wheelEvent(QWheelEvent *event)
     isVertical = event->orientation() == Qt::Vertical;
 #endif
 
-    double zoom_scale = delta / 80;
-
-    if (ABS_VAL(delta) <= 80){
-        zoom_scale = delta > 0 ? 1.5 : -1.5;
+    // Touchpads send an event without a movement when a scroll begins, and when it ends.
+    if (delta == 0){
+        return;
     }
 
     if (_type == FFT_VIEW)
     {
+        const int steps = wheel_steps(delta);
+
         for (auto t : _view.session().get_spectrum_traces())
         { 
-            if (t->enabled())
+            if (steps != 0 && t->enabled())
             {
-                t->zoom(zoom_scale, x);
+                t->zoom(steps, x);
                 break;
             }
         }
@@ -1381,6 +1419,8 @@ void Viewport::wheelEvent(QWheelEvent *event)
         if (isVertical)
         {
             // Vertical scrolling is interpreted as zooming in/out
+            int steps = 0;
+
 #ifdef Q_OS_DARWIN
             static int64_t last_time;
 
@@ -1402,11 +1442,14 @@ void Viewport::wheelEvent(QWheelEvent *event)
             }
             else
             {
-                _view.zoom(-zoom_scale, x);
+                steps = -wheel_steps(delta);
             }
 #else
-            _view.zoom(zoom_scale, x);
+            steps = wheel_steps(delta);
 #endif
+
+            if (steps != 0)
+                _view.zoom(steps, x);
         }
         else
         {   
@@ -1431,8 +1474,24 @@ void Viewport::wheelEvent(QWheelEvent *event)
     measure();
 }
 
+// One step is a notch of 120 units. Touchpads and high-resolution wheels send parts of it,
+// which add up.
+int Viewport::wheel_steps(int delta)
+{
+    if ((delta > 0) != (_wheel_delta > 0))
+        _wheel_delta = 0;
+
+    _wheel_delta += delta;
+    const int steps = _wheel_delta / 120;
+    _wheel_delta %= 120;
+    return steps;
+}
+
 bool Viewport::gestureEvent(QNativeGestureEvent *event)
 {
+    if (_type != TIME_VIEW)
+        return QWidget::event(event);
+
     static double total_scale = 0;
     switch(event->gestureType()) {
         case Qt::BeginNativeGesture:
@@ -1478,10 +1537,6 @@ void Viewport::leaveEvent(QEvent *)
     }
     else if (_action_type == DSO_XM_STEP1 || _action_type == DSO_XM_STEP2) {
         clear_dso_xm();
-    }
-    else if (_action_type == DSO_YM) {
-        _dso_ym_valid = false;
-        set_action(NO_ACTION);
     }
 
     clear_measure();
@@ -1564,6 +1619,27 @@ void Viewport::update(int event)
 void Viewport::clear_measure()
 {
     _measure_type = NO_MEASURE;
+
+    // The traces keep the point that they mark. A place outside of the view clears it.
+    const QPoint nowhere(-1, -1);
+
+    if (_type == TIME_VIEW) {
+        for(auto s : _view.session().get_signals()) {
+            if (s->signal_type() == SR_CHANNEL_DSO)
+                ((view::DsoSignal*)s)->measure(nowhere);
+            else if (s->signal_type() == SR_CHANNEL_ANALOG)
+                ((view::AnalogSignal*)s)->measure(nowhere);
+        }
+
+        const auto mathTrace = _view.session().get_math_trace();
+        if (mathTrace)
+            mathTrace->measure(nowhere);
+    }
+    else {
+        for(auto t : _view.session().get_spectrum_traces())
+            t->measure(nowhere);
+    }
+
     update(UpdateEventType::UPDATE_EV_GENERIC);
 }
 
@@ -1586,6 +1662,8 @@ void Viewport::measure()
         return;
         
     _measure_type = NO_MEASURE;
+    _measure_scale = _view.scale();
+    _measure_offset = _view.offset();
 
     if (_type == TIME_VIEW) {
         const uint64_t sample_rate = _view.session().cur_snap_samplerate();
@@ -1595,10 +1673,11 @@ void Viewport::measure()
                 view::LogicSignal *logicSig  = (view::LogicSignal*)s;
                 
                 if (_action_type == NO_ACTION) {
-                    if (logicSig->measure(_mouse_point, _cur_sample, _nxt_sample, _thd_sample)) {
+                    bool width_known;
+                    if (logicSig->measure(_mouse_point, _cur_sample, _nxt_sample, _thd_sample, &width_known)) {
                         _measure_type = LOGIC_FREQ;
 
-                        _mm_width = _view.get_ruler()->format_real_time(_nxt_sample - _cur_sample, sample_rate);
+                        _mm_width = width_known ? _view.get_ruler()->format_real_time(_nxt_sample - _cur_sample, sample_rate) : View::Unknown_Str;
                         _mm_period = _thd_sample != 0 ? _view.get_ruler()->format_real_time(_thd_sample - _cur_sample, sample_rate) : View::Unknown_Str;
                         _mm_freq = _thd_sample != 0 ? _view.get_ruler()->format_real_freq(_thd_sample - _cur_sample, sample_rate) : View::Unknown_Str;
 
@@ -1633,6 +1712,8 @@ void Viewport::measure()
                     }
                 }
                 else if (_action_type == LOGIC_JUMP) {
+                    _cur_preX = _view.index2pixel(_edge_start);
+
                     if (logicSig->edge(_view.hover_point(), _edge_end, 10)) {
                         _cur_aftX = _view.index2pixel(_edge_end);
                         _cur_aftY = logicSig->get_y();
@@ -1640,7 +1721,6 @@ void Viewport::measure()
                         break;
                     }
                     else {
-                        _cur_preX = _view.index2pixel(_edge_start);
                         _cur_aftX = _view.hover_point().x();
                         _cur_aftY = _view.hover_point().y();
                         _edge_end = _view.pixel2index(_cur_aftX);
@@ -1672,7 +1752,9 @@ void Viewport::measure()
         }
         const auto mathTrace = _view.session().get_math_trace();
         if (mathTrace && mathTrace->enabled()) {
-            if (_measure_en && mathTrace->measure(_view.hover_point())) {
+            // Like the signals, only while the device is stopped: the point is painted then.
+            if (_measure_en && _view.session().is_stopped_status()
+                    && mathTrace->measure(_view.hover_point())) {
                 _measure_type = DSO_VALUE;
             } else {
                 _measure_type = NO_MEASURE;
@@ -1693,7 +1775,6 @@ void Viewport::measure()
 void Viewport::paintMeasure(QPainter &p, QColor fore, QColor back)
 {
     QColor active_color = back.black() > 0x80 ? View::Orange : View::Purple;
-    _hover_hit = false;
     if (_action_type == NO_ACTION &&
         _measure_type == LOGIC_FREQ) {
         p.setPen(active_color);
@@ -1781,62 +1862,14 @@ void Viewport::paintMeasure(QPainter &p, QColor fore, QColor back)
         }
     }
 
-    if (_dso_ym_valid) {
-        for(auto s : _view.session().get_signals()) {          
-            if (s->signal_type() == SR_CHANNEL_DSO) {
-                view::DsoSignal *dsoSig = (view::DsoSignal*)s;
-                if (dsoSig->get_index() == _dso_ym_sig_index) {
-                    p.setPen(QPen(dsoSig->get_colour(), 1, Qt::DotLine));
-                    const int text_height = p.boundingRect(0, 0, INT_MAX, INT_MAX,
-                        Qt::AlignLeft | Qt::AlignTop, "W").height();
-                    const int64_t x = _view.index2pixel(_dso_ym_index);
-                    p.drawLine(x-10, _dso_ym_start,
-                               x+10, _dso_ym_start);
-                    p.drawLine(x, _dso_ym_start,
-                               x, _dso_ym_end);
-                    p.drawLine(0, _dso_ym_end,
-                               _view.get_view_width(), _dso_ym_end);
-
-                    // -- vertical delta value
-                    double hrate = (_dso_ym_start - _dso_ym_end) * 1.0f / _view.get_view_height();
-                    double value = hrate  * dsoSig->get_vDialValue() * dsoSig->get_factor() * DS_CONF_DSO_VDIVS;
-                    QString value_str = abs(value) > 1000 ? QString::number(value/1000.0, 'f', 2) + "V" : QString::number(value, 'f', 2) + "mV";
-                    int value_rect_width = p.boundingRect(0, 0, INT_MAX, INT_MAX,
-                                                      Qt::AlignLeft | Qt::AlignVCenter, value_str).width();
-                    p.drawText(QRect(x+10, abs(_dso_ym_start+_dso_ym_end)/2, value_rect_width, text_height),
-                               value_str);
-
-                    // -- start value
-                    value_str = abs(_dso_ym_sig_value) > 1000 ? QString::number(_dso_ym_sig_value/1000.0, 'f', 2) + "V" : QString::number(_dso_ym_sig_value, 'f', 2) + "mV";
-                    value_rect_width = p.boundingRect(0, 0, INT_MAX, INT_MAX,
-                                                      Qt::AlignLeft | Qt::AlignVCenter, value_str).width();
-                    int str_y = value > 0 ? _dso_ym_start : _dso_ym_start - text_height;
-                    p.drawText(QRect(x-0.5*value_rect_width, str_y, value_rect_width, text_height),
-                               value_str);
-
-                    // -- end value
-                    double end_value = _dso_ym_sig_value + value;
-                    value_str = abs(end_value) > 1000 ? QString::number(end_value/1000.0, 'f', 2) + "V" : QString::number(end_value, 'f', 2) + "mV";
-                    value_rect_width = p.boundingRect(0, 0, INT_MAX, INT_MAX,
-                                                      Qt::AlignLeft | Qt::AlignVCenter, value_str).width();
-                    str_y = value > 0 ? _dso_ym_end-text_height : _dso_ym_end;
-                    p.drawText(QRect(x-0.5*value_rect_width, str_y, value_rect_width, text_height),
-                               value_str);
-                    break;
-                }
-            }
-        }
-    }
-
     if (_dso_xm_valid) {
         p.setPen(QPen(Qt::red, 1, Qt::DotLine));
-        int measure_line_count = 6;
+        int measure_line_count = 0;
         const int text_height = p.boundingRect(0, 0, INT_MAX, INT_MAX,
             Qt::AlignLeft | Qt::AlignTop, "W").height();
         const uint64_t sample_rate = _view.session().cur_snap_samplerate();
-        QLineF *line;
-        QLineF *const measure_lines = new QLineF[measure_line_count];
-        line = measure_lines;
+        QLineF measure_lines[6];
+        QLineF *line = measure_lines;
         int64_t x[DsoMeasureStages];
         int dso_xm_stage = 0;
         if (_action_type == DSO_XM_STEP1)
@@ -1846,10 +1879,11 @@ void Viewport::paintMeasure(QPainter &p, QColor fore, QColor back)
         else
             dso_xm_stage = 3;
 
+        // As for the cursors, see pixel2index().
+        const bool has_hoff = _view.session().is_stopped_status();
         for (int i = 0; i < dso_xm_stage; i++) {
-            x[i] = _view.index2pixel(_dso_xm_index[i]);
+            x[i] = _view.index2pixel(_dso_xm_index[i], has_hoff);
         }
-        measure_line_count = 0;
         if (dso_xm_stage > 0) {
             *line++ = QLine(x[0], _dso_xm_y - 10,
                            x[0], _dso_xm_y + 10);
@@ -1878,7 +1912,9 @@ void Viewport::paintMeasure(QPainter &p, QColor fore, QColor back)
                            x[2], _dso_xm_y + 40);
             _mm_period = _view.get_ruler()->format_real_time(_dso_xm_index[2] - _dso_xm_index[0], sample_rate);
             _mm_freq = _view.get_ruler()->format_real_freq(_dso_xm_index[2] - _dso_xm_index[0], sample_rate);
-            _mm_duty = QString::number((_dso_xm_index[1] - _dso_xm_index[0]) * 100.0 / (_dso_xm_index[2] - _dso_xm_index[0]), 'f', 2)+"%";
+            const uint64_t period = _dso_xm_index[2] - _dso_xm_index[0];
+            _mm_duty = period != 0 ? QString::number((_dso_xm_index[1] - _dso_xm_index[0]) * 100.0 / period, 'f', 2)+"%" :
+                                     View::Unknown_Str;
 
             // -- period show
             const QString p_ctr = "P="+_mm_period;
@@ -2081,6 +2117,8 @@ void Viewport::on_drag_timer()
         _drag_strength /= DragDamping;
         if (_drag_strength != 0)
             _drag_timer.start(DragTimerInterval);
+        else
+            set_action(NO_ACTION);
     }
     else if (offset == _view.get_max_offset() ||
              offset == _view.get_min_offset()) {
@@ -2119,7 +2157,7 @@ bool Viewport::get_dso_trig_moved()
 
 void Viewport::show_contextmenu(const QPoint& pos)
 {
-    if(_cmenu &&
+    if(_cmenu && _type == TIME_VIEW &&
        _view.session().get_device()->get_work_mode() == DSO)
     {
         _cur_preX = pos.x();

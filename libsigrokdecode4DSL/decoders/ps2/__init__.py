@@ -18,9 +18,11 @@
 ##
 
 '''
-This protocol decoder can decode PS/2 device -> host communication.
+This protocol decoder can decode PS/2 communication in both directions,
+device -> host and host -> device.
 
-Host -> device communication is currently not supported.
+For each direction there is an option that selects the clock edge at which the
+data line is sampled.
 '''
 
 from .pd import Decoder

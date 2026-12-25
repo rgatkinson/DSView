@@ -40,9 +40,10 @@ Enum::Enum(QString name, QString label,
 	_values(values),
 	_selector(NULL)
 {
+    // Takes over a value that nobody owns yet, and shares the others.
     for (std::vector< pair<GVariant*, QString> >::const_iterator i =
         _values.begin(); i != _values.end(); i++)
-        g_variant_ref((*i).first);
+        g_variant_ref_sink((*i).first);
 }
 
 Enum::~Enum()
@@ -52,10 +53,7 @@ Enum::~Enum()
             g_variant_unref(_values[i].first);
 	}
 
-	if (_selector != NULL){
-		delete _selector;
-		_selector = NULL;
-	}
+	// The widget belongs to its parent, which may have deleted it already.
 }
 
 QWidget* Enum::get_widget(QWidget *parent, bool auto_commit)
@@ -73,11 +71,9 @@ QWidget* Enum::get_widget(QWidget *parent, bool auto_commit)
 	for (unsigned int i = 0; i < _values.size(); i++) {
 		const pair<GVariant*, QString> &v = _values[i];
         _selector->addItem(v.second, QVariant::fromValue((void*)v.first));
-		
-		if (value && g_variant_compare(v.first, value) == 0)
-			_selector->setCurrentIndex(i);
 	}
 
+	select_value(value);
 	g_variant_unref(value);
 
     if (auto_commit) {
@@ -86,6 +82,27 @@ QWidget* Enum::get_widget(QWidget *parent, bool auto_commit)
     }
 
 	return _selector;
+}
+
+void Enum::select_value(GVariant *const value)
+{
+	for (unsigned int i = 0; i < _values.size(); i++) {
+		if (g_variant_compare(_values[i].first, value) == 0)
+			_selector->setCurrentIndex(i);
+	}
+}
+
+void Enum::update_widget()
+{
+	if (!_selector)
+		return;
+
+	GVariant *const value = _getter ? _getter() : NULL;
+
+	if (value) {
+		select_value(value);
+		g_variant_unref(value);
+	}
 }
 
 void Enum::commit()

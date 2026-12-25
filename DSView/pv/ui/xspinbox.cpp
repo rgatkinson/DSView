@@ -54,3 +54,32 @@ QString XDoubleSpinBox::textFromValue(double val) const
     int digit = decimals();
     return QString::number(val, 'f', digit);
 }
+
+// textFromValue() writes a decimal point in every country, but Qt reads the text by the rules
+// of the user's country, where the point can stand between thousands, or mean nothing. So the
+// functions that read the text give Qt the separator that it expects. The user can type both.
+
+QValidator::State XDoubleSpinBox::validate(QString &input, int &pos) const
+{
+    const QString separator(locale().decimalPoint());
+
+    input.replace(QString("."), separator);
+    const QValidator::State state = QDoubleSpinBox::validate(input, pos);
+    input.replace(separator, QString("."));
+    return state;
+}
+
+double XDoubleSpinBox::valueFromText(const QString &text) const
+{
+    const QString separator(locale().decimalPoint());
+    return QDoubleSpinBox::valueFromText(QString(text).replace(QString("."), separator));
+}
+
+void XDoubleSpinBox::fixup(QString &input) const
+{
+    const QString separator(locale().decimalPoint());
+
+    input.replace(QString("."), separator);
+    QDoubleSpinBox::fixup(input);
+    input.replace(separator, QString("."));
+}

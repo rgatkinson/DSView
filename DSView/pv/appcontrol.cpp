@@ -90,6 +90,7 @@ bool AppControl::Init()
     dsv_info("GetDecodeScriptDir:\"%s\"", cs.c_str());
     //---------------end print directorys.
 
+    // If this fails, files and the demo device can still be used. The session tells the user.
     _session->init();
 
     srd_log_set_context(dsv_log_context());
@@ -106,12 +107,10 @@ bool AppControl::Init()
 #endif
     
     //the python script path of decoder
-    char path[256] = {0};
-    QString dir = GetDecodeScriptDir();   
-    strcpy(path, dir.toUtf8().data());
+    QByteArray path = GetDecodeScriptDir().toUtf8();
 
     // Initialise libsigrokdecode
-    if (srd_init(path) != SRD_OK)
+    if (srd_init(path.data()) != SRD_OK)
     { 
         dsv_err("ERROR: libsigrokdecode init failed.");
         return false;

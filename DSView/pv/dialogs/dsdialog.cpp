@@ -28,6 +28,12 @@
 #include <QMouseEvent>
 #include <QVBoxLayout>
 #include <QAbstractButton>
+#include <QCloseEvent>
+#include <QFuture>
+#include <QFutureWatcher>
+#include <QProgressDialog>
+#include <QtConcurrent/QtConcurrent>
+#include "../appcontrol.h"
 #include "../dsvdef.h"
 #include "../config/appconfig.h"
 #include "../ui/fn.h"
@@ -35,6 +41,31 @@
 
 namespace pv {
 namespace dialogs {
+
+namespace
+{
+    // Neither Escape nor closing its window ends this box, only cancel().
+    class WorkBox : public QProgressDialog
+    {
+    public:
+        WorkBox(const QString &text, QWidget *parent) :
+            QProgressDialog(text, QString(), 0, 0, parent, Qt::CustomizeWindowHint)
+        {
+        }
+
+        void reject() override
+        {
+        }
+
+    protected:
+        void closeEvent(QCloseEvent *event) override
+        {
+            event->ignore();
+        }
+    };
+
+    QFuture<bool> device_work;
+}
 
 DSDialog::DSDialog() : 
  DSDialog(NULL, false, false)
@@ -74,6 +105,12 @@ DSDialog::DSDialog(QWidget *parent, bool hasClose, bool bBaseButton) :
     
     setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint | Qt::WindowSystemMenuHint);
     setAttribute(Qt::WA_TranslucentBackground);
+
+#ifdef Q_OS_LINUX
+    // Without a parent it counts as a main window. The program must end with the real one, also if
+    // a dialog that is not modal is still open.
+    setAttribute(Qt::WA_QuitOnClose, false);
+#endif
 
     build_base(hasClose); 
 }
@@ -199,6 +236,33 @@ void DSDialog::show()
     update_font();
     
     QWidget::show();
+}
+
+bool DSDialog::do_device_work(const QString text, std::function<bool()> work)
+{
+    const QFuture<bool> future = QtConcurrent::run(work);
+    device_work = future;
+
+    // The parent is not the calling dialog, which may be deleted before the box. With the main
+    // window as parent, that is blocked on every system.
+    WorkBox dlg(text, AppControl::Instance()->GetTopWindow());
+    dlg.setWindowModality(Qt::WindowModal);
+    dlg.setWindowFlags(Qt::Dialog | Qt::FramelessWindowHint | Qt::WindowSystemMenuHint |
+                       Qt::WindowMinimizeButtonHint | Qt::WindowMaximizeButtonHint);
+
+    QFutureWatcher<bool> watcher;
+    connect(&watcher, SIGNAL(finished()), &dlg, SLOT(cancel()));
+    watcher.setFuture(future);
+
+    dlg.exec();
+
+    // exec() returns early if the program is told to quit. This waits for the end of the work.
+    return future.result();
+}
+
+void DSDialog::wait_device_work()
+{
+    device_work.waitForFinished();
 }
 
 } // namespace dialogs

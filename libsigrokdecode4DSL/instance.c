@@ -131,6 +131,7 @@ SRD_API int srd_inst_option_set(struct srd_decoder_inst *di,
 
 	ret = SRD_ERR_PYTHON;
 	py_optval = NULL;
+	py_di_options = NULL;
 
 	/*
 	 * The 'options' tuple is a class variable, but we need to
@@ -168,7 +169,7 @@ SRD_API int srd_inst_option_set(struct srd_decoder_inst *di,
 			}
 		} else if (g_variant_is_of_type(value, G_VARIANT_TYPE_INT64)) {
 			val_int = g_variant_get_int64(value);
-			if (!(py_optval = PyLong_FromLong(val_int))) {
+			if (!(py_optval = PyLong_FromLongLong(val_int))) {
 				/* ValueError Exception */
 				PyErr_Clear();
 				srd_err("Option '%s' has invalid integer value.", sdo->id);
@@ -184,8 +185,11 @@ SRD_API int srd_inst_option_set(struct srd_decoder_inst *di,
 				goto err_out;
 			}
 		}
-		if (PyDict_SetItemString(py_di_options, sdo->id, py_optval) == -1)
+		/* An option without a default has no value yet. */
+		if (PyDict_SetItemString(py_di_options, sdo->id,
+				py_optval ? py_optval : Py_None) == -1)
 			goto err_out;
+		Py_CLEAR(py_optval);
 		/* Not harmful even if we used the default. */
 		g_hash_table_remove(options, sdo->id);
 	}
@@ -196,6 +200,7 @@ SRD_API int srd_inst_option_set(struct srd_decoder_inst *di,
 
 err_out:
 	Py_XDECREF(py_optval);
+	Py_XDECREF(py_di_options);
 	if (PyErr_Occurred()) {
         srd_exception_catch(NULL, "Stray exception in srd_inst_option_set()");
 		ret = SRD_ERR_PYTHON;
@@ -231,7 +236,8 @@ SRD_API int srd_inst_channel_set_all(struct srd_decoder_inst *di,
 		GHashTable *new_channels)
 {
 	GVariant *channel_val;
-	GList *l;
+	GHashTableIter iter;
+	gpointer key, value;
 	GSList *sl;
 	struct srd_channel *pdch;
 	int *new_channelmap, new_channelnum, num_required_channels, i;
@@ -264,9 +270,10 @@ SRD_API int srd_inst_channel_set_all(struct srd_decoder_inst *di,
 	for (i = 0; i < di->dec_num_channels; i++)
 		new_channelmap[i] = -1;
 
-	for (l = g_hash_table_get_keys(new_channels); l; l = l->next) {
-		channel_id = l->data;
-		channel_val = g_hash_table_lookup(new_channels, channel_id);
+	g_hash_table_iter_init(&iter, new_channels);
+	while (g_hash_table_iter_next(&iter, &key, &value)) {
+		channel_id = key;
+		channel_val = value;
 		if (!g_variant_is_of_type(channel_val, G_VARIANT_TYPE_INT32)) {
 			/* Channel name was specified without a value. */
 			srd_err("No channel number was specified for %s.",
@@ -455,7 +462,11 @@ SRD_API struct srd_decoder_inst *srd_inst_new(struct srd_session *sess,
 	return di;
 
 err:
+    Py_XDECREF(di->py_inst);
+    Py_XDECREF(di->py_pinvalues);
     PyGILState_Release(gstate);
+    oldpins_array_free(di);
+    g_free(di->inst_id);
     g_free(di->dec_channelmap);
     g_free(di);
     return NULL;
@@ -898,16 +909,14 @@ static gboolean term_matches(struct srd_decoder_inst *di,
 	/* Caller ensures di, di->dec_channelmap, term, sample_pos != NULL. */
 
     *skip_allow = FALSE;
-    if (term->type == SRD_TERM_SKIP) {
-        if (di->abs_cur_matched && term->num_samples_to_skip == 0)
-            di->skip_zero = TRUE;
+	if (term->type == SRD_TERM_SKIP)
 		return sample_matches(0, 0, term);
-    }
 
 	ch = term->channel;
     if (*(di->inbuf + ch) == NULL) {
         sample = *(di->inbuf_const + ch) ? 1 : 0;
-        *skip_allow = TRUE;
+        /* What fails now fails in the whole chunk. Only "no edge" can hold after its first sample. */
+        *skip_allow = (term->type != SRD_TERM_NO_EDGE);
     } else {
         sample_pos = *(di->inbuf + ch) + ((di->abs_cur_samplenum - di->abs_start_samplenum) / 8);
         bit_offset = (di->abs_cur_samplenum - di->abs_start_samplenum) % 8;
@@ -932,11 +941,48 @@ static gboolean all_terms_match(struct srd_decoder_inst *di,
 			return FALSE;
 	}
 
-    if (di->skip_zero) {
-        di->abs_cur_samplenum--;
-        di->skip_zero = FALSE;
-    }
 	return TRUE;
+}
+
+/*
+ * Check the conditions at the sample that the last wait() returned, for a wait() with a skip of
+ * zero samples. Only a condition with such a skip can match there, the others get their bit in
+ * match_array if they hold as well. The levels of that sample are in old_pins_array.
+ */
+static gboolean zero_skip_matches(struct srd_decoder_inst *di)
+{
+    uint64_t j;
+    uint8_t sample;
+    GSList *l, *ll;
+    struct srd_term *term;
+    gboolean holds, zero_skip;
+    gboolean found = FALSE;
+
+    for (l = di->condition_list, j = 0; l; l = l->next, j++) {
+        holds = (l->data != NULL);
+        zero_skip = FALSE;
+
+        for (ll = l->data; ll && holds; ll = ll->next) {
+            term = ll->data;
+            if (term->type == SRD_TERM_SKIP) {
+                holds = zero_skip = (term->num_samples_to_skip == 0);
+            } else {
+                sample = di->old_pins_array->data[term->channel];
+                holds = sample_matches(sample, sample, term);
+            }
+        }
+
+        if (holds) {
+            di->match_array |= (1ULL << j);
+            if (zero_skip)
+                found = TRUE;
+        }
+    }
+
+    if (!found)
+        di->match_array = 0;
+
+    return found;
 }
 
 static gboolean 
@@ -970,8 +1016,18 @@ find_match(struct srd_decoder_inst *di)
 		update_old_pins_array_initial_pins(di);
     }
 
-    if (di->abs_cur_matched)
+    if (di->abs_cur_matched) {
+        /*
+         * The last wait() ended at this sample, so this one goes on with the next, which can be
+         * the first of the next chunk. Only a skip of zero samples stays here, and does so on the
+         * last sample of the capture too.
+         */
+        if (di->skip_zero && zero_skip_matches(di))
+            return TRUE;
+
+        di->abs_cur_matched = FALSE;
         di->abs_cur_samplenum++;
+    }
 
     while (di->abs_cur_samplenum < di->abs_end_samplenum) {
 
@@ -985,11 +1041,18 @@ find_match(struct srd_decoder_inst *di)
             /* All terms in 'cond' must match (logical AND). */
             if (all_terms_match(di, cond, &skip_allow)) {
                 all_skip_allow = FALSE;
-                di->match_array |= (1 << j);
+                di->match_array |= (1ULL << j);
             } else {
                 all_skip_allow &= skip_allow;
             }
         }
+
+        /*
+         * If nothing can match in the rest of the chunk, skip to its last sample: other channels
+         * can change before that, and its levels are the old ones for the next chunk.
+         */
+        if (all_skip_allow)
+            di->abs_cur_samplenum = di->abs_end_samplenum - 1;
 
         update_old_pins_array(di);
 
@@ -998,10 +1061,7 @@ find_match(struct srd_decoder_inst *di)
         if (di->abs_cur_matched)
             return TRUE;
 
-        if (all_skip_allow)
-            di->abs_cur_samplenum = di->abs_end_samplenum;
-        else
-            di->abs_cur_samplenum++;
+        di->abs_cur_samplenum++;
     }
 
 	return FALSE;
@@ -1122,7 +1182,7 @@ static gpointer di_thread(gpointer data)
 	*/
 	if (!py_res && !is_task_stop_signal)
 	{
-		srd_exception_catch(&di->python_proc_error, "Protocol decoder instance %s: ", di->inst_id);
+		srd_exception_catch(&di->python_proc_error, "Protocol decoder instance %s", di->inst_id);
 	}
 
 	/*
@@ -1370,7 +1430,8 @@ SRD_PRIV void srd_inst_free(struct srd_decoder_inst *di)
 
 	g_free(di->inst_id);
 	g_free(di->dec_channelmap);
-	g_slist_free(di->next_di);
+	/* The session does not know the stacked instances, srd_inst_stack() took them off its list. */
+	g_slist_free_full(di->next_di, (GDestroyNotify)srd_inst_free);
 	for (l = di->pd_output; l; l = l->next) {
 		pdo = l->data;
 		g_free(pdo->proto_id);

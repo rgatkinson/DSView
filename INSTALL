@@ -8,7 +8,7 @@ Requirements
  - gcc (>= 4.0)
  - g++
  - make
- - cmake >= 2.6
+ - cmake >= 3.12
  - Qt >= 5.0
  - libglib >= 2.32.0
  - zlib

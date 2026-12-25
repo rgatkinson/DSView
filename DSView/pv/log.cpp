@@ -61,8 +61,6 @@ void dsv_log_level(int l)
 void dsv_log_enalbe_logfile(bool append)
 {
     if (!b_logfile && log_ctx){
-        b_logfile = true; 
-        
         QString lf = get_dsv_log_path();
         
         dsv_info("%s\"%s\"", "Store log to file: ", lf.toUtf8().data());
@@ -81,6 +79,7 @@ void dsv_log_enalbe_logfile(bool append)
         if (ret != 0){
             dsv_err("Create log file error!");
         }
+        b_logfile = (ret == 0);
     }
 }
 

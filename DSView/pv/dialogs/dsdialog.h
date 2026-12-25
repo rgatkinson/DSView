@@ -27,6 +27,7 @@
 #include <QWidget>
 #include <QVBoxLayout>
 #include <QDialogButtonBox>
+#include <functional>
 
 #include "../toolbars/titlebar.h"
 #include "../interface/icallbacks.h"
@@ -71,9 +72,22 @@ public:
 
     void show();
 
+    /**
+     * Blocks until the work of do_device_work() is done, if there is any. To be called before the
+     * device is closed.
+     */
+    static void wait_device_work();
+
 protected:
     void accept();
     void reject();
+
+    /**
+     * Does work that keeps the device busy in another thread, and shows a text until it is done.
+     * The user can't close that box before. Returns what the work returned. If the device goes
+     * away meanwhile, the dialog that calls this may be deleted when it returns.
+     */
+    static bool do_device_work(const QString text, std::function<bool()> work);
 
 private:
     void build_base(bool hasClose); 

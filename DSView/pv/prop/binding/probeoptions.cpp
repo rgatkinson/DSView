@@ -143,6 +143,10 @@ void ProbeOptions::bind_enum(const QString &name, const QString label, int key,
         new Enum(name, label, values,
             bind(config_getter, _probe, key),
             bind(config_setter,  _probe, key, _1)));
+
+	// The property has references of its own.
+	for (auto &v : values)
+		g_variant_unref(v.first);
 }
 
 void ProbeOptions::bind_int(const QString &name, const QString label, int key, QString suffix,

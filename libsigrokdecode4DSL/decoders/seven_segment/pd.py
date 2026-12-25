@@ -79,7 +79,7 @@ class Decoder(srd.Decoder):
         self.reset()
 
     def reset(self):
-        pass
+        self.oldpins = None
 
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
@@ -90,6 +90,32 @@ class Decoder(srd.Decoder):
     def pins_to_hex(self, pins):
         return digits.get(pins, None)
 
+    def put_digit(self, es):
+        # Show the digit that the display showed up to sample number 'es'.
+        oldpins = self.oldpins
+
+        if self.options['polarity'] == 'common-anode':
+            # Invert all data lines if a common anode display is used.
+            if self.have_dp:
+                oldpins = tuple((1 - state for state in oldpins))
+            else:
+                oldpins = tuple((1 - state for state in oldpins[:7]))
+
+        # Convert to character string.
+        digit = self.pins_to_hex(oldpins[:7])
+
+        if digit is not None:
+            # Check if decimal point is present and active.
+            if self.have_dp and oldpins[7] == 1:
+                digit += '.'
+
+            self.putb(self.lastpos, es, [0, [digit]])
+
+    def end(self):
+        # The last digit stays until the end of the capture.
+        if self.oldpins is not None:
+            self.put_digit(self.last_samplenum)
+
     def decode(self):
         (s0, s1, s2, s3, s4, s5, s6, dp) = self.wait()
         oldpins = (s0, s1, s2, s3, s4, s5, s6, dp)
@@ -98,7 +124,8 @@ class Decoder(srd.Decoder):
         if False in [p in (0, 1) for p in oldpins[:7]]:
             raise ChannelError('7 or 8 pins have to be present.')
 
-        lastpos = self.samplenum
+        self.lastpos = self.samplenum
+        self.oldpins = oldpins
 
         self.have_dp = self.has_channel(7)
 
@@ -112,25 +139,7 @@ class Decoder(srd.Decoder):
             (s0, s1, s2, s3, s4, s5, s6, dp) = self.wait(conditions)
             pins = (s0, s1, s2, s3, s4, s5, s6, dp)
 
-            if self.options['polarity'] == 'common-anode':
-                # Invert all data lines if a common anode display is used.
-                if self.have_dp:
-                    oldpins = tuple((1 - state for state in oldpins))
-                else:
-                    oldpins = tuple((1 - state for state in oldpins[:7]))
+            self.put_digit(self.samplenum)
 
-            # Convert to character string.
-            digit = self.pins_to_hex(oldpins[:7])
-
-            if digit is not None:
-                dp = oldpins[7]
-
-                # Check if decimal point is present and active.
-                if self.have_dp and dp == 1:
-                    digit += '.'
-
-                self.putb(lastpos, self.samplenum, [0, [digit]])
-
-            lastpos = self.samplenum
-
-            oldpins = pins
+            self.lastpos = self.samplenum
+            self.oldpins = pins
