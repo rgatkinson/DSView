@@ -369,9 +369,14 @@ WRONG = [("0", EDGE, "a.csv"), ("99", EDGE, "a.csv"), ("1,2,1", EDGE, "a.csv"), 
 @test
 def same_as_clcapture():
     """The same messages and exit codes for wrong arguments, and the same usage but for what is known to differ."""
-    clcapture = options.clcapture or ROOT.parent / "logicanalyzer/Software/LogicAnalyzer/CLCapture/bin/Release/net8.0/CLCapture.exe"
-    if not Path(clcapture).exists():
-        return f"skipped: there is no {clcapture}"
+    # The framework that it is built for changes, and builds for an earlier one stay where they are
+    project = ROOT.parent / "logicanalyzer/Software/LogicAnalyzer/CLCapture/CLCapture.csproj"
+    clcapture = options.clcapture
+    if not clcapture and project.exists():
+        framework = re.search(r"<TargetFramework>(.*?)</TargetFramework>", project.read_text(encoding="utf-8")).group(1)
+        clcapture = project.parent / "bin/Release" / framework / "CLCapture.exe"
+    if not clcapture or not Path(clcapture).exists():
+        return f"skipped: there is no {clcapture or project}"
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DEVICEMAP\SERIALCOMM") as key:
