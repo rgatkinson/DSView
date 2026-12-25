@@ -488,6 +488,7 @@ SR_PRIV int sr_option_value_to_code(int config_id, const char *value, const stru
 
 /*--- dslogic.c ------------------------------------------------------------*/
 SR_PRIV int sr_dslogic_option_value_to_code(const struct sr_dev_inst *sdi, int config_id, const char *value);
+SR_PRIV int sr_dslogic_channel_modes(const struct sr_dev_inst *sdi, struct ds_channel_mode_info *modes, int max_count);
 
 /*--- dscope.c ------------------------------------------------------------*/
 SR_PRIV int sr_dscope_option_value_to_code(const struct sr_dev_inst *sdi, int config_id, const char *value);

@@ -19,6 +19,8 @@ struct libusb_device {
     uint16_t product;
     int speed;
     int configured; /* the FPGA has its configuration */
+    int port;
+    double comes_back; /* when it is there again, with its firmware; 0: it did not leave */
 };
 
 struct libusb_device_handle {
@@ -27,8 +29,10 @@ struct libusb_device_handle {
 
 struct fake_usb fake_usb;
 
-static struct libusb_device device;
-static int has_device;
+#define MAX_DEVICES 2
+
+static struct libusb_device devices[MAX_DEVICES];
+static int device_count;
 static unsigned char nvm[NVM_SIZE];
 
 /* What the next read is about, for each thread. */
@@ -44,6 +48,12 @@ static int aborted;
 static int header_sent;
 static uint64_t bytes_sent;
 static double last_ms;
+/* With play_signals. The trigger's place counts from the first sample that is sent. */
+static struct DSL_setting setting;
+static int places[32]; /* the channels that are on */
+static int place_count;
+static uint64_t first_sample;
+static uint64_t trigger_place;
 
 static double now_ms(void)
 {
@@ -56,21 +66,35 @@ static double now_ms(void)
     return now.QuadPart * 1000.0 / frequency.QuadPart;
 }
 
+static void add_device(uint16_t product, int speed)
+{
+    struct libusb_device *device = &devices[device_count];
+
+    if (device_count == MAX_DEVICES)
+        return;
+    memset(nvm, 0xff, sizeof(nvm));
+    memset(device, 0, sizeof(*device));
+    device->references = 1;
+    device->present = 1;
+    device->product = product;
+    device->speed = speed;
+    device->port = 5 + device_count++;
+    fake_usb.bytes_per_ms = 20000;
+}
+
 void fake_usb_add(uint16_t product, int slow_port)
 {
-    memset(nvm, 0xff, sizeof(nvm));
-    memset(&device, 0, sizeof(device));
-    device.references = 1;
-    device.present = 1;
-    device.product = product;
-    device.speed = slow_port ? LIBUSB_SPEED_FULL : LIBUSB_SPEED_HIGH;
-    has_device = 1;
-    fake_usb.bytes_per_ms = 20000;
+    add_device(product, slow_port ? LIBUSB_SPEED_FULL : LIBUSB_SPEED_HIGH);
+}
+
+void fake_usb_add_usb3(uint16_t product)
+{
+    add_device(product, LIBUSB_SPEED_SUPER);
 }
 
 void fake_usb_plug(int plugged_in)
 {
-    device.present = plugged_in;
+    devices[0].present = plugged_in;
 }
 
 /*---- the library and its devices */
@@ -123,13 +147,20 @@ const struct libusb_pollfd **LIBUSB_CALL libusb_get_pollfds(libusb_context *ctx)
 
 ssize_t LIBUSB_CALL libusb_get_device_list(libusb_context *ctx, libusb_device ***list)
 {
-    int count = 0;
+    int i, count = 0;
 
     (void)ctx;
-    *list = calloc(2, sizeof(**list));
-    if (has_device && device.present) {
-        device.references++;
-        (*list)[count++] = &device;
+    *list = calloc(MAX_DEVICES + 1, sizeof(**list));
+    for (i = 0; i < device_count; i++) {
+        if (devices[i].comes_back && now_ms() >= devices[i].comes_back) {
+            devices[i].comes_back = 0;
+            devices[i].present = 1;
+            fake_usb.needs_firmware = 0;
+        }
+        if (devices[i].present) {
+            devices[i].references++;
+            (*list)[count++] = &devices[i];
+        }
     }
     return count;
 }
@@ -183,14 +214,13 @@ uint8_t LIBUSB_CALL libusb_get_bus_number(libusb_device *dev)
 
 uint8_t LIBUSB_CALL libusb_get_device_address(libusb_device *dev)
 {
-    (void)dev;
-    return 5;
+    return (uint8_t)dev->port;
 }
 
 int LIBUSB_CALL libusb_get_port_numbers(libusb_device *dev, uint8_t *numbers, int length)
 {
-    (void)dev, (void)length;
-    numbers[0] = 5;
+    (void)length;
+    numbers[0] = (uint8_t)dev->port;
     return 1;
 }
 
@@ -253,7 +283,120 @@ int LIBUSB_CALL libusb_detach_kernel_driver(libusb_device_handle *handle, int nu
 int LIBUSB_CALL libusb_get_string_descriptor_ascii(libusb_device_handle *handle, uint8_t index, unsigned char *data, int length)
 {
     (void)handle;
-    return snprintf((char *)data, length, "%s", index == 1 ? "DreamSourceLab" : "USB-based DSL Instrument v2");
+    return snprintf((char *)data, length, "%s", index == 1 && !fake_usb.needs_firmware ? "DreamSourceLab" : "USB-based DSL Instrument v2");
+}
+
+/*---- a DSLogic that does what it is told */
+
+static uint64_t time_of(uint64_t sample)
+{
+    return (uint64_t)(sample * (1e12 / fake_usb.rate) + 0.5);
+}
+
+static int level(int channel, uint64_t sample)
+{
+    const struct fake_signal *signal = &fake_usb.waves[channel];
+    const uint64_t time = time_of(sample);
+    const int high = signal->period && time >= signal->start && (time - signal->start) % signal->period < signal->period / 2;
+
+    return high != signal->inverted;
+}
+
+/* Whether the first stage of the trigger, which is all of a simple one, matches here. */
+static int triggers(uint64_t sample)
+{
+    /* At the highest rates the device compares two samples of 8 channels at a time. */
+    const int channels = setting.mode & (1 << QUAR_MODE_BIT) ? 8 : 16;
+    int i;
+
+    for (i = 0; i < channels; i++) {
+        const int value = setting.trig_value0[0] >> i & 1;
+
+        if (setting.trig_mask0[0] >> i & 1)
+            continue;
+        if (level(i, sample) != value)
+            return 0;
+        if ((setting.trig_edge0[0] >> i & 1) && level(i, sample - 1) == value)
+            return 0;
+    }
+    return 1;
+}
+
+static const struct DSL_profile *profile_of(const struct libusb_device *dev)
+{
+    int i;
+
+    for (i = 0; supported_DSLogic[i].vid; i++)
+        if (supported_DSLogic[i].pid == dev->product && (int)supported_DSLogic[i].usb_speed == dev->speed)
+            return &supported_DSLogic[i];
+    return NULL;
+}
+
+/* The settings for the next capture have come. */
+static void take_settings(const struct libusb_device *dev, const unsigned char *data)
+{
+    const struct DSL_profile *profile = profile_of(dev);
+    uint32_t channels, divider, place;
+    uint64_t sample, last;
+    int i;
+
+    memcpy(&setting, data, sizeof(setting));
+    fake_usb.triggered = 0;
+
+    channels = setting.ch_en_l | (uint32_t)setting.ch_en_h << 16;
+    divider = ((setting.div_h >> 8) + 1) * (setting.div_l | (uint32_t)(setting.div_h & 0xff) << 16);
+    place = setting.tpos_l | (uint32_t)setting.tpos_h << 16;
+    fake_usb.channels = channels;
+    fake_usb.depth = (uint64_t)(setting.cnt_l | (uint32_t)setting.cnt_h << 16) << 4;
+    fake_usb.filter = setting.mode >> FILTER_BIT & 1;
+    fake_usb.rate = setting.mode & (1 << QUAR_MODE_BIT) ? profile->dev_caps.quarter_samplerate :
+                    setting.mode & (1 << HALF_MODE_BIT) ? profile->dev_caps.half_samplerate :
+                    (profile->dev_caps.feature_caps & CAPS_FEATURE_ADF4360 ? 500000000 : 100000000) / divider;
+
+    place_count = 0;
+    for (i = 0; i < 32; i++)
+        if (channels >> i & 1)
+            places[place_count++] = i;
+
+    if (!place_count || !fake_usb.depth || fake_usb.depth * place_count > profile->dev_caps.hw_depth || place >= fake_usb.depth ||
+        !(setting.mode & (1 << TRIG_EN_BIT)) || (setting.mode & (1 << STREAM_MODE_BIT | 1 << RLE_MODE_BIT))) {
+        fake_usb.wrong_settings++;
+        return;
+    }
+
+    sample = fake_usb.early_trigger ? 1 : place;
+    for (last = sample + 4000000; sample < last && !triggers(sample); sample++)
+        ;
+    if (sample == last)
+        return;
+    trigger_place = sample < place ? sample : place;
+    first_sample = sample - trigger_place;
+    fake_usb.triggered = 1;
+}
+
+/* The device takes 64 samples of the first channel, 64 of the next, and so on. */
+static void fill_with_signals(struct libusb_transfer *transfer)
+{
+    uint64_t *words = (uint64_t *)transfer->buffer;
+    int i, bit;
+
+    for (i = 0; i < transfer->length / 8; i++) {
+        const uint64_t at = bytes_sent / 8 + i;
+        const int channel = places[at % place_count];
+        const uint64_t first = first_sample + at / place_count * 64;
+        uint64_t word = 0;
+
+        /* The driver asks for whole blocks, and takes no notice of what is beyond the depth. */
+        if (at >= fake_usb.depth / 64 * place_count)
+            word = 0;
+        else if (fake_usb.waves[channel].period / 2 > time_of(64) && level(channel, first) == level(channel, first + 63))
+            word = level(channel, first) ? ~0ULL : 0;
+        else
+            for (bit = 0; bit < 64; bit++)
+                word |= (uint64_t)level(channel, first + bit) << bit;
+        words[i] = word;
+    }
+    bytes_sent += transfer->length;
 }
 
 /*---- commands to the device */
@@ -271,7 +414,8 @@ static int write_command(const struct ctl_header *to, const uint8_t *data)
             break;
         }
         fake_usb.captures_started++;
-        fake_usb.triggered = fake_usb.auto_trigger;
+        if (!fake_usb.play_signals)
+            fake_usb.triggered = fake_usb.auto_trigger;
         armed = 1;
         forced_stop = aborted = header_sent = 0;
         bytes_sent = 0;
@@ -294,6 +438,8 @@ static int write_command(const struct ctl_header *to, const uint8_t *data)
             if (data[0] & bmFORCE_STOP)
                 forced_stop = 1;
         }
+        if ((to->offset & 0xff) == VTH_ADDR)
+            fake_usb.threshold = data[0];
         break;
 
     case DSL_CTL_I2C_DSO:
@@ -348,7 +494,7 @@ int LIBUSB_CALL libusb_control_transfer(libusb_device_handle *handle, uint8_t ty
     const struct ctl_wr_cmd *command;
     int result;
 
-    (void)type, (void)value, (void)index, (void)timeout;
+    (void)type, (void)index, (void)timeout;
 
     if (!handle) {
         printf("  WRONG: a command to a device that is closed\n");
@@ -358,6 +504,13 @@ int LIBUSB_CALL libusb_control_transfer(libusb_device_handle *handle, uint8_t ty
         return LIBUSB_ERROR_NO_DEVICE;
 
     switch (request) {
+    case 0xA0: /* the firmware; its last part starts the processor, at 0xE600 */
+        if (value == 0xE600 && data[0] == 0) {
+            handle->dev->present = 0;
+            handle->dev->comes_back = now_ms() + 800;
+        }
+        return length;
+
     case CMD_CTL_WR:
         command = (const struct ctl_wr_cmd *)data;
         result = write_command(&command->header, command->data);
@@ -383,6 +536,8 @@ int LIBUSB_CALL libusb_bulk_transfer(libusb_device_handle *handle, unsigned char
         return LIBUSB_ERROR_NO_DEVICE;
     if (length > 100000)
         handle->dev->configured = 1;
+    if (fake_usb.play_signals && length == sizeof(struct DSL_setting))
+        take_settings(handle->dev, data);
     *transferred = length;
     return 0;
 }
@@ -460,6 +615,8 @@ static void fill_header(struct libusb_transfer *transfer)
     header->remain_cnt_l = (uint32_t)missing;
     header->remain_cnt_h = (uint32_t)(missing >> 32);
     header->status = fake_usb.triggered ? 1 : 0;
+    if (fake_usb.play_signals)
+        header->real_pos = (uint32_t)(trigger_place + fake_usb.trigger_error);
 }
 
 /* A square wave with a period of 200 samples on each of 16 channels. */
@@ -503,7 +660,12 @@ static int finish(int at, enum libusb_transfer_status *status, int *length)
         } else {
             if ((now_ms() - last_ms) * fake_usb.bytes_per_ms < transfer->length)
                 return 0;
-            fill_samples(transfer);
+            if (fake_usb.stops_after && bytes_sent >= fake_usb.stops_after)
+                return 0;
+            if (fake_usb.play_signals)
+                fill_with_signals(transfer);
+            else
+                fill_samples(transfer);
         }
         last_ms = now_ms();
         *length = transfer->length;

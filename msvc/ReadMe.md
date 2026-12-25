@@ -30,6 +30,10 @@ Linux and macOS, is separate, and `INSTALL` describes it.
   the newest; for another version, or to choose one, set `PythonDir` in `DSView.local.props`,
   beside `QtDir`.
 
+- **The .NET 11 SDK,** for `DSCapture` only, from
+  [Microsoft](https://dotnet.microsoft.com/download). The one that Visual Studio brings is enough
+  if it is that version.
+
 The other libraries need no installing: the first build gets them and builds them, which takes
 about 35 minutes. See "The libraries from vcpkg".
 
@@ -40,7 +44,9 @@ one.
 
 Open `DSView.sln`, choose Release or Debug, and build. Or, from a Developer PowerShell:
 
-    msbuild DSView.sln -m -p:Configuration=Release -p:Platform=x64
+    msbuild DSView.sln -m -restore -p:Configuration=Release -p:Platform=x64
+
+`-restore` gets the two .NET packages that `DSCapture` uses; Visual Studio does that by itself.
 
 DSView goes to `bin\x64\Release\DSView\` or `bin\x64\Debug\DSView\`, and each of the other
 projects to a folder beside that. Everything `DSView.exe` needs is put with it, so it runs from
@@ -55,6 +61,8 @@ installs it.
 | Project | What it makes |
 |---|---|
 | `DSView` | `DSView.exe`, the program |
+| `DSCapture` | `DSCapture.exe`, captures from the command line; `DSCapture/ReadMe.md` describes it |
+| `dslcapture` | The DLL that `DSCapture` captures with |
 | `common` | The zip library (minizip) and the log, which the others share |
 | `libsigrok4DSL` | The hardware library, which drives the devices over USB |
 | `libsigrokdecode4DSL` | The protocol decoder library, which runs the decoders, written in Python |
@@ -62,6 +70,7 @@ installs it.
 | `DSView-tests` | The tests of the program; `DSView/tests/ReadMe.md` describes them |
 | `libsigrokdecode4DSL-tests` | Runs the decoders on recorded signals; `libsigrokdecode4DSL/tests/ReadMe.md` describes it |
 | `libsigrok4DSL-tests` | The hardware library's unit tests; they need no device |
+| `dslcapture-tests`, `dslcapture-fake` | The tests of `DSCapture`, and what they need |
 | `libsigrok4DSL-test_main` | A program that starts the hardware library, to try it by hand |
 
 The libraries are static, so another program can use one without the rest of DSView: refer to

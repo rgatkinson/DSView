@@ -1360,6 +1360,19 @@ struct ds_device_full_info
 	struct sr_dev_inst *di;
 };
 
+/**
+ * A channel mode of a logic analyzer: with fewer channels it is faster.
+ */
+struct ds_channel_mode_info
+{
+	int id;                  // The value for SR_CONF_CHANNEL_MODE
+	int is_stream;           // The samples go to the computer at once, not to the device's memory
+	int channel_count;       // Channels 0 to channel_count - 1 can be used...
+	int valid_channel_count; // ...but no more than this many of them
+	uint64_t min_samplerate;
+	uint64_t max_samplerate;
+};
+
 struct ds_task_progress
 {
 	int progress;
@@ -1521,6 +1534,24 @@ SR_API struct sr_config *ds_new_config(int key, GVariant *data);
 SR_API void ds_free_config(struct sr_config *src);
 
 SR_API int ds_get_actived_device_init_status(int *status);
+
+/**
+ * Get where a device is plugged in, such as "1-4.2": the USB bus, then the port of each hub on
+ * the way. It stays the same as long as the device stays in the same socket.
+ */
+SR_API int ds_get_device_usb_port(ds_device_handle handle, char *buf, int size);
+
+/**
+ * Get how many devices were given their firmware since ds_lib_init(). Such a device leaves the
+ * USB bus, and gets into the list when it is back, some seconds later.
+ */
+SR_API int ds_get_firmware_upload_count();
+
+/**
+ * Get the channel modes of the current device, if it is a logic analyzer: of both operation
+ * modes, whichever is set. Returns how many there are, and stores no more than max_count.
+ */
+SR_API int ds_get_actived_device_channel_modes(struct ds_channel_mode_info *modes, int max_count);
 
 /**
   The session file options value text,convert to code.

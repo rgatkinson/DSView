@@ -4,6 +4,10 @@
  * reach a real device, whatever is plugged in. It can play a DSLogic or a DSCope, which carry out
  * captures as far as the drivers can see. Like the real library on Windows, it has no list of
  * files to wait for and sends no hotplug events.
+ *
+ * By default a DSLogic sends the same square wave on all channels, whatever it was told. With
+ * play_signals it does what the settings from the driver say: it samples the given signals at
+ * that rate, on those channels, and looks for that trigger.
  */
 #ifndef DSVIEW_TESTS_FAKE_USB_H
 #define DSVIEW_TESTS_FAKE_USB_H
@@ -14,9 +18,19 @@
 extern "C" {
 #endif
 
-/* Product numbers of the two devices it can play. */
-#define FAKE_DSLOGIC 0x0029
+/* Product numbers of devices it can play. */
+#define FAKE_DSLOGIC 0x0029 /* a DSLogic U2Basic */
 #define FAKE_DSCOPE 0x0004
+#define FAKE_DSLOGIC_PRO 0x0003
+#define FAKE_U3PRO16 0x002A
+
+/* A signal that is low until the start, and then a square wave that begins high. Times are in
+ * picoseconds from the start of the capture. */
+struct fake_signal {
+    uint64_t period; /* 0: it stays low */
+    uint64_t start;
+    int inverted;
+};
 
 struct fake_usb {
     /* What the library and the device do. */
@@ -29,18 +43,37 @@ struct fake_usb {
     volatile uint64_t captured;     /* samples taken when a capture is stopped before its trigger */
     volatile uint64_t bytes_per_ms; /* how fast the samples arrive */
     volatile int print_gain;        /* print the commands that set volts/div */
+    volatile int needs_firmware;    /* the device wants firmware first, leaves, and comes back */
+
+    /* A DSLogic that does what it is told, with one trigger stage and without run-length encoding. */
+    volatile int play_signals;
+    struct fake_signal waves[32]; /* not "signals", which Qt makes something else of */
+    volatile int trigger_error;      /* it reports the trigger this many samples too late */
+    volatile int early_trigger;      /* it triggers before it has the samples that go before it */
+    volatile uint64_t stops_after;   /* it sends no more bytes than this; 0: all */
 
     /* What the program does. */
     volatile int captures_started;
     volatile int open_handles;
     volatile int transfers;           /* under way */
     volatile int closed_in_transfer;  /* handles closed with transfers under way */
+
+    /* With play_signals: what the driver told it for the last capture. */
+    volatile uint64_t rate;
+    volatile uint64_t depth;
+    volatile uint32_t channels;
+    volatile int filter;
+    volatile int threshold; /* the value for the converter */
+    volatile int wrong_settings; /* captures with settings that the device cannot carry out */
 };
 
 extern struct fake_usb fake_usb;
 
 /* Before the program starts: there is a device, on a port that is fast enough or not. */
 void fake_usb_add(uint16_t product, int slow_port);
+
+/* The same, on a USB 3 port. Can be called twice, for two devices, on ports 5 and 6. */
+void fake_usb_add_usb3(uint16_t product);
 
 /* Unplugs the device, or plugs it in again. */
 void fake_usb_plug(int plugged_in);

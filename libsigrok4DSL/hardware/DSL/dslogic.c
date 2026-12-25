@@ -1568,6 +1568,39 @@ SR_PRIV int sr_dslogic_option_value_to_code(const struct sr_dev_inst *sdi, int c
     return sr_option_value_to_code(config_id, value, &lang_text_map[0], num);
 }
 
+/**
+ * The logic channel modes that the device has. Returns how many, and stores no more than
+ * max_count of them.
+ */
+SR_PRIV int sr_dslogic_channel_modes(const struct sr_dev_inst *sdi, struct ds_channel_mode_info *modes, int max_count)
+{
+    unsigned int i;
+    int num = 0;
+    struct DSL_context *devc;
+
+    if (sdi == NULL || sdi->driver != di || sdi->priv == NULL)
+        return 0;
+
+    devc = sdi->priv;
+
+    for (i = 0; i < ARRAY_SIZE(channel_modes); i++) {
+        if (channel_modes[i].mode != LOGIC || !(devc->profile->dev_caps.channels & (1ULL << i)))
+            continue;
+
+        if (num < max_count) {
+            modes[num].id = channel_modes[i].id;
+            modes[num].is_stream = channel_modes[i].stream;
+            modes[num].channel_count = channel_modes[i].num;
+            modes[num].valid_channel_count = channel_modes[i].vld_num;
+            modes[num].min_samplerate = channel_modes[i].min_samplerate;
+            modes[num].max_samplerate = channel_modes[i].max_samplerate;
+        }
+        num++;
+    }
+
+    return num;
+}
+
 SR_PRIV struct sr_dev_driver DSLogic_driver_info = {
     .name = "DSLogic",
     .longname = "DSLogic (generic driver for DSLogic LA)",

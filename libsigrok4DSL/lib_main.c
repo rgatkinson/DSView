@@ -97,6 +97,7 @@ struct sr_lib_context
 	int is_reloading_list;
 	int is_polling_usb_devices;
 	GSList *polled_usb_devices; // libusb_device* type, with a reference to each
+	int firmware_upload_count;
 };
 
 static void hotplug_event_listen_callback(struct libusb_context *ctx, struct libusb_device *dev, int event);
@@ -145,6 +146,7 @@ static struct sr_lib_context lib_ctx = {
 	.is_reloading_list = 0,
 	.is_polling_usb_devices = 0,
 	.polled_usb_devices = NULL,
+	.firmware_upload_count = 0,
 };
 
 /**
@@ -178,6 +180,7 @@ SR_API int ds_lib_init()
 		return ret;
 	}
 	lib_ctx.lib_exit_flag = 0;
+	lib_ctx.firmware_upload_count = 0;
 
 	// Initialise all libsigrok drivers
 	drivers = sr_driver_list();
@@ -1162,6 +1165,71 @@ SR_API int ds_get_actived_device_init_status(int *status)
 	return SR_ERR;
 }
 
+/**
+ * Get where a device is plugged in, such as "1-4.2".
+ */
+SR_API int ds_get_device_usb_port(ds_device_handle handle, char *buf, int size)
+{
+	GSList *l;
+	struct sr_dev_inst *dev;
+	struct libusb_device *usb_dev;
+	uint8_t ports[8];
+	int num;
+	int i;
+	int len;
+	int ret = SR_ERR_ARG;
+
+	if (buf == NULL || size <= 0)
+		return SR_ERR_ARG;
+
+	buf[0] = '\0';
+
+	pthread_mutex_lock(&lib_ctx.mutext);
+
+	for (l = lib_ctx.device_list; l; l = l->next)
+	{
+		dev = l->data;
+		usb_dev = get_usb_device(dev);
+		if (dev->handle != handle || usb_dev == NULL)
+			continue;
+
+		len = g_snprintf(buf, size, "%d", libusb_get_bus_number(usb_dev));
+		num = libusb_get_port_numbers(usb_dev, ports, sizeof(ports));
+
+		for (i = 0; i < num && len < size; i++)
+			len += g_snprintf(buf + len, size - len, "%c%d", i == 0 ? '-' : '.', ports[i]);
+
+		ret = (num > 0 && len < size) ? SR_OK : SR_ERR;
+		break;
+	}
+
+	pthread_mutex_unlock(&lib_ctx.mutext);
+
+	return ret;
+}
+
+/**
+ * Get how many devices were given their firmware since ds_lib_init().
+ */
+SR_API int ds_get_firmware_upload_count()
+{
+	int count;
+
+	pthread_mutex_lock(&lib_ctx.mutext);
+	count = lib_ctx.firmware_upload_count;
+	pthread_mutex_unlock(&lib_ctx.mutext);
+
+	return count;
+}
+
+/**
+ * Get the channel modes of the current device.
+ */
+SR_API int ds_get_actived_device_channel_modes(struct ds_channel_mode_info *modes, int max_count)
+{
+	return sr_dslogic_channel_modes(lib_ctx.actived_device_instance, modes, max_count);
+}
+
 /**-----------channel -------------*/
 SR_API int ds_enable_device_channel(const struct sr_channel *ch, gboolean enable)
 {
@@ -1266,6 +1334,7 @@ SR_PRIV void sr_usb_device_renumerates(libusb_device *usb_dev)
 	 * descriptors from before, for as long as somebody has a reference to that.
 	 */
 	pthread_mutex_lock(&lib_ctx.mutext);
+	lib_ctx.firmware_upload_count++;
 	l = g_slist_find(lib_ctx.polled_usb_devices, usb_dev);
 	if (l != NULL)
 	{
