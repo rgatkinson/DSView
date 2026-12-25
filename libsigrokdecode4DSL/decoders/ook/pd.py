@@ -118,6 +118,7 @@ class Decoder(srd.Decoder):
         self.preamble = []              # Preamble buffer
         self.half_time = -1             # Half time for man 1111
         self.half_time_1010 = 0         # Half time for man 1010
+        self.first_pulse = None         # First one of a packet, until the next has come
         self.pulse_lengths = []         # Pulse lengths
         self.decoded = []               # Decoded stream
         self.decoded_1010 = []          # Decoded stream
@@ -435,6 +436,7 @@ class Decoder(srd.Decoder):
         self.preamble = []                      # Preamble buffer
         self.half_time = -1                     # Half time for man 1111
         self.half_time_1010 = 0                 # Half time for man 1010
+        self.first_pulse = None
         self.pulse_lengths = []
 
     def end(self):
@@ -448,7 +450,7 @@ class Decoder(srd.Decoder):
 
     def decode(self):
         while True:
-            if self.edge_count == 0: # Waiting for a signal.
+            if self.edge_count == 0 and self.first_pulse is None: # Waiting for a signal.
                 (ook,) = self.wait({0: 'e'})
                 self.state = 'DECODING'
             else:
@@ -470,6 +472,27 @@ class Decoder(srd.Decoder):
             if self.invert == 'yes': # Invert signal.
                 pinstate = int(not pinstate)
             state = '0' if pinstate else '1'
+
+            # Without filtering, a 1010 packet can begin with half a clock or with a
+            # whole one. Only the next pulse tells: after half a clock it is longer.
+            if self.preamble_len == '0' and self.preamble_val == '1010' and \
+                    self.decodeas == 'Manchester' and self.edge_count == 0:
+                if self.first_pulse is None and self.state != 'DECODE_TIMEOUT':
+                    self.first_pulse = (self.samplenumber_last, samples, state)
+                    self.samplenumber_last = self.samplenum
+                    continue
+                if self.first_pulse is not None:
+                    first = self.first_pulse
+                    self.first_pulse = None
+                    if self.state != 'DECODE_TIMEOUT' and 1.5 < samples / first[1] <= 3:
+                        self.sample_first = 2 * first[1]
+                        self.half_time_1010 = -1
+                    self.sample_high = self.sample_low = self.sample_first
+                    self.insync = 1
+                    # It is not the pulse that ends the packet.
+                    now, self.state = self.state, 'DECODING'
+                    self.decode_manchester(*first)
+                    self.state = now
 
             # No preamble filtering or checking and no skew correction.
             if self.preamble_len == '0':

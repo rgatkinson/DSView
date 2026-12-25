@@ -247,7 +247,7 @@ class Decoder(srd.Decoder):
                 self.handle_request(request['wLength'] == 0, 0)
 
         # CONTROL, later stages: the host repeats what got no handshake
-        elif self.handshake == 'no handshake':
+        elif self.handshake in ('no handshake', 'timeout'):
             return
 
         # CONTROL, DATA stage

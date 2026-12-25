@@ -23,6 +23,7 @@
 
 #include <libsigrokdecode.h>
 #include <assert.h>
+#include <string.h>
 
 namespace pv {
 namespace data {
@@ -93,8 +94,13 @@ bool Row::operator<(const Row &other) const
 {
     assert(_decoder);
 
-    return (_decoder < other._decoder) ||
-        (_decoder == other._decoder && _order < other._order);
+    if (_decoder == other._decoder)
+        return _order < other._order;
+    if (other._decoder == NULL)
+        return false;
+
+    // By their addresses the order would be another one at each start of the program.
+    return strcmp(_decoder->id, other._decoder->id) < 0;
 }
 
 } // decode

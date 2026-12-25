@@ -253,6 +253,28 @@ ok: a capture; "-/-/-" while it ran, and the right count when it was over
 ok: repeated captures, in their pauses
 the program has ended
 
+== sleep_and_unplug
+at first: 2 devices, in use is "DSLogic U2Basic"
+awake: 1 devices, in use is "Demo Device"
+the program has ended
+
+== file_vanishes_while_opened
+opened: no; 1 device, in use is "Demo Device"
+the program has ended
+
+== old_recordings
+ok: 1 byte(s): open
+ok: 1 byte(s): 262144 samples
+ok: 2 byte(s): open
+ok: 2 byte(s): 262144 samples
+messages: [This file is in an old format. It loads slowly. You can re-save it after loading.] [This file is in an old format. It loads slowly. You can re-save it after loading.]
+the program has ended
+
+== no_device_opens
+in use is "logic.dsl", the user chooses "DSLogic U2Basic"
+in use is "Demo Device", there is a device: yes
+the program has ended
+
 == settings_while_decoding
 ok: a capture runs and is decoded
 the capture is over: 9600 baud, new settings wait: no
@@ -343,6 +365,37 @@ the program has ended
 == race_new_signals
 ok: more than once
 ok: at the end it decodes the same as at first
+the program has ended
+
+== decoder_eyes
+in the dialog: the decoder is hidden, its first row is hidden
+after Cancel: the decoder is shown, its first row is shown
+in the dialog: the decoder is hidden, its first row is hidden
+after OK: the decoder is hidden, its first row is hidden
+the program has ended
+
+== decode_list_selection
+row 300
+ok: the list is where it was
+the program has ended
+
+== decode_list_columns
+ok: captured
+1:I²C: Bits, 1:I²C: Address/Data, 1:I²C: Warnings, 24xx EEPROM: Bits/bytes, 24xx EEPROM: Fields, 24xx EEPROM: Operations, 24xx EEPROM: Warnings
+1:UART: RX/TX, 1:UART: Bits, 1:UART: Warnings, 1:UART: break
+1:SPI: MISO bits, 1:SPI: MISO data, 1:SPI: MISO transfer, 1:SPI: MOSI bits, 1:SPI: MOSI data, 1:SPI: MOSI transfer, 1:SPI: Other
+CAN-FD: Bits, CAN-FD: Fields, CAN-FD: Warnings
+the program has ended
+
+== long_numbers
+format 0: 64 65 66 67 68 69 6A..., 599 characters
+format 1: 100 101 102 103 104 ..., 799 characters
+format 3: 01100100 01100101 01..., 1799 characters
+format 2: 144 145 146 147 150 ..., 799 characters
+the program has ended
+
+== decoder_without_data
+One or more required channels have not been specified!
 the program has ended
 
 == trigger_from_file
@@ -740,6 +793,34 @@ the window is on the screen: no
 after a key that came too late: the DSLogic, 128000 samples, the window is closed
 the program has ended
 
+== question_on_other_screen
+-> the user chooses File > Open
+the question is open: the DSLogic, 128000 samples, [Save captured data?]
+-> the display changes
+then: the DSLogic, 128000 samples, [Save captured data?]
+-> the user answers [Save captured data?] with Yes
+then: the DSLogic, 128000 samples, the save dialog is open
+-> the user presses OK in the save dialog
+at the end: the DSLogic, 128000 samples
+ok: a file dsl was written
+the program has ended
+
+== messages_together
+[The first one. The second one.]
+[A third one.]
+none
+the program has ended
+
+== device_opened_once
+-> the device is unplugged
+the question is open: the DSLogic, 128000 samples, [Save captured data?]
+-> another device is plugged in
+then: the DSLogic, 128000 samples, [Save captured data?], the device will be changed
+-> the user answers [Save captured data?] with No
+then: the demo device, 0 samples
+devices opened: 1
+the program has ended
+
 == random_files
 ok: all was at rest when it should be
 the program has ended
@@ -1100,6 +1181,37 @@ the year 287396: "287396-11-01 12:34:56" and "961101-123456"
 == log_file_blocked
 the file has 2 of the 2 lines
 cleared: the old lines are there: no, the new one: yes
+the program has ended
+
+== view_scroll_steps
+ok: the capture is wider than the range of the bar
+ok: an arrow: to the right by one step
+ok: an arrow: to the right by one step
+ok: the other arrow: to the left by one step
+ok: a click beside the slider: to the right by one page
+ok: a click on the other side: to the left by one page
+ok: it stays at its beginning
+the program has ended
+
+== view_double_click
+ok: the first click ends the count
+ok: no count runs
+1 cursor more
+ok: a single click starts one
+the program has ended
+
+== view_hover
+ok: over the time view
+ok: over the spectrum
+the program has ended
+
+== view_long_times
+1 samples at 1 kHz: +1ms
+1500 samples at 1 kHz: +1.5s
+3600000 samples at 1 kHz: +3.6ks
+17280000000 samples at 1 kHz: +17.28Ms
+25920000000 samples at 1 kHz: +25.92Ms
+345600000000 samples at 1 kHz: +345.6Ms
 the program has ended
 
 == keys_native

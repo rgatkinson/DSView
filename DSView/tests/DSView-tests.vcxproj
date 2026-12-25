@@ -80,6 +80,7 @@
     <ClCompile Include="sample_tests.cpp" />
     <ClCompile Include="settings_tests.cpp" />
     <ClCompile Include="store_tests.cpp" />
+    <ClCompile Include="view_tests.cpp" />
     <ClCompile Include="window_tests.cpp" />
   </ItemGroup>
   <ItemGroup>

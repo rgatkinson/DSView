@@ -289,6 +289,9 @@ class Decoder(srd.Decoder):
                 elif self.state == state_sleepbit:
                     self.ss_bit = int(self.ss_bit + self.bit_len)
                     self.es_bit = int(self.ss_bit + self.bit_len)
+                    if len(self.bits) == 0:
+                        # The payload ended with an edge, and the line stayed as it was then
+                        self.bits = [1 - rising_edge]
                     self.handle_sleepbit()
                     self.reset()
                     continue

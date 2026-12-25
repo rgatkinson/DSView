@@ -191,6 +191,7 @@ View::View(SigSession *session, pv::toolbars::SamplingBar *sampling_bar, QWidget
     _search_cursor->set_colour(fore);
 
 	connect(horizontalScrollBar(), SIGNAL(valueChanged(int)), this, SLOT(h_scroll_value_changed(int)));
+	connect(horizontalScrollBar(), SIGNAL(actionTriggered(int)), this, SLOT(h_scroll_action(int)));
 	connect(verticalScrollBar(), SIGNAL(valueChanged(int)), this, SLOT(v_scroll_value_changed(int)));
 
     connect(_time_viewport, SIGNAL(measure_updated()),this, SLOT(on_measure_updated()));
@@ -876,7 +877,8 @@ bool View::eventFilter(QObject *object, QEvent *event)
 	const QEvent::Type type = event->type();
 	if (type == QEvent::MouseMove) {
 		const QMouseEvent *const mouse_event = (QMouseEvent*)event;
-        if (object == _ruler || object == _time_viewport || object == _fft_viewport) {
+        // The cursors and the ruler belong to the time view, not to the one with the spectrum.
+        if (object == _ruler || object == _time_viewport) {
             //_hover_point = QPoint(mouse_event->x(), 0);
             double cur_periods = (mouse_event->pos().x() + _offset) * _scale / _ruler->get_min_period();
             int integer_x = round(cur_periods) * _ruler->get_min_period() / _scale - _offset;
@@ -991,6 +993,48 @@ void View::h_scroll_value_changed(int value)
         _ruler->update();
         viewport_update();
     }
+}
+
+// For a capture that is wider than the range of the scroll bar, one step of the bar would be many
+// screens. So move the view itself, and the bar follows.
+void View::h_scroll_action(int action)
+{
+    QScrollBar *bar = horizontalScrollBar();
+
+    if (_updating_scroll || bar->maximum() < MaxScrollValue)
+        return;
+
+    int64_t move = 0;
+
+    switch (action)
+    {
+    case QAbstractSlider::SliderSingleStepAdd:
+        move = bar->singleStep();
+        break;
+    case QAbstractSlider::SliderSingleStepSub:
+        move = -bar->singleStep();
+        break;
+    case QAbstractSlider::SliderPageStepAdd:
+        move = bar->pageStep();
+        break;
+    case QAbstractSlider::SliderPageStepSub:
+        move = -bar->pageStep();
+        break;
+    default:
+        return;
+    }
+
+    // The bar has set its position to that of the step, and takes it as its value after this
+    // function. Then there must be nothing left to change, or that would move the view again.
+    _updating_scroll = true;
+    bar->setSliderPosition(bar->value());
+    _updating_scroll = false;
+
+    set_scale_offset(_scale, _offset + move);
+
+    _updating_scroll = true;
+    bar->setValue(bar->sliderPosition());
+    _updating_scroll = false;
 }
 
 void View::v_scroll_value_changed(int value)

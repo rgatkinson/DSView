@@ -40,6 +40,10 @@
         "text": "从机->主机 通道"
     },
     {
+        "id": "dec_amulet_ascii_opt_address_digits",
+        "text": "地址位数(4: 扩展寻址)"
+    },
+    {
         "id": "dec_arm_etmv3_opt_objdump",
         "text": "反汇编路径"
     },
@@ -154,6 +158,10 @@
     {
         "id": "dec_can_opt_sample_point",
         "text": "采样点(%d)"
+    },
+    {
+        "id": "dec_can_opt_bus_sample_point",
+        "text": "总线采样点(%),0: 未知"
     },
     {
         "id": "dec_cec_chan_cec",

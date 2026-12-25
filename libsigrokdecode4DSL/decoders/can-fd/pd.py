@@ -68,6 +68,7 @@ class Decoder(srd.Decoder):
         {'id': 'nominal_bitrate', 'desc': 'Nominal bitrate (bits/s)', 'default': 1000000, 'idn':'dec_can_opt_nominal_bitrate'},
         {'id': 'fast_bitrate', 'desc': 'Fast bitrate (bits/s)', 'default': 2000000, 'idn':'dec_can_opt_fast_bitrate'},
         {'id': 'sample_point', 'desc': 'Sample point (%)', 'default': 70.0, 'idn':'dec_can_opt_sample_point'},
+        {'id': 'bus_sample_point', 'desc': 'Sample point of the bus (%), 0: unknown', 'default': 0.0, 'idn':'dec_can_opt_bus_sample_point'},
     )
     annotations = (
         ('data', 'CAN payload data'),
@@ -344,6 +345,11 @@ class Decoder(srd.Decoder):
 
             if self.fd:
                 self.set_nominal_bitrate()
+                # From its sample point on, this bit has the nominal rate again. Without
+                # an acknowledge no edge follows that would show where the next one is.
+                if self.brs_snum is not None:
+                    self.dom_edge_snum = self.samplenum - self.sample_point
+                    self.dom_edge_bcount = self.curbit
 
         # ACK slot bit (dominant: ACK, recessive: NACK)
         elif bitnum == (self.last_databit + self.crc_len + 2):
@@ -573,7 +579,14 @@ class Decoder(srd.Decoder):
                 # So the start of the next one, ESI, depends on a sample point
                 # that need not be ours, and a recessive ESI has no edge there.
                 # If a frame with a dominant ESI has shown the delay, use that.
-                if self.esi_delay is not None:
+                if self.options['bus_sample_point'] > 0:
+                    # Rest of this bit after our sample: until the sample point of the
+                    # bus at the nominal rate, and then at the fast one.
+                    point = self.options['bus_sample_point'] / 100
+                    nominal_width = float(self.samplerate) / float(self.options['nominal_bitrate'])
+                    self.dom_edge_snum += nominal_width * (point - self.options['sample_point'] / 100)
+                    self.dom_edge_snum += self.bit_width * (1 - point) - self.bit_width
+                elif self.esi_delay is not None:
                     self.dom_edge_snum += self.esi_delay - self.bit_width
                 # Until then, sample ESI 1.1 fast bits after this sample: right
                 # for all usual sample points, if the fast bit rate is at most

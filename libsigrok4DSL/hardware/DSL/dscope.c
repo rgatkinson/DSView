@@ -1266,6 +1266,17 @@ static int config_get(int id, GVariant **data, const struct sr_dev_inst *sdi,
     return SR_OK;
 }
 
+static int config_set(int id, GVariant *data, struct sr_dev_inst *sdi, struct sr_channel *ch, struct sr_channel_group *cg);
+
+/* The scope has no calibration of its own, so ask for one. */
+static void start_zero(struct sr_dev_inst *sdi)
+{
+    GVariant *on = g_variant_ref_sink(g_variant_new_boolean(TRUE));
+
+    config_set(SR_CONF_ZERO, on, sdi, NULL, NULL);
+    g_variant_unref(on);
+}
+
 static int config_set(int id, GVariant *data, struct sr_dev_inst *sdi,
                       struct sr_channel *ch,
                       struct sr_channel_group *cg )
@@ -1639,7 +1650,7 @@ static int config_set(int id, GVariant *data, struct sr_dev_inst *sdi,
         for(l = sdi->channels; l; l = l->next) {
             struct sr_channel *probe = (struct sr_channel *)l->data;
             if (!dso_load_eep(sdi, probe, FALSE)) {
-                config_set(SR_CONF_ZERO, g_variant_new_boolean(TRUE), sdi, NULL, NULL);
+                start_zero(sdi);
                 sr_info("Zero have not been setted!");
                 break;
             }
@@ -1911,7 +1922,7 @@ static int dev_open(struct sr_dev_inst *sdi)
                 break;
         }
         if (!zeroed) {
-            config_set(SR_CONF_ZERO, g_variant_new_boolean(TRUE), sdi, NULL, NULL);
+            start_zero(sdi);
             sr_info("Zero have not been setted!");
         }
         if (!fpga_done) {

@@ -212,6 +212,7 @@ private:
     int         _cur_preY_bottom;
     int         _cur_aftY;
     bool        _edge_hit;
+    bool        _is_double_click; // until the button is up again
     QString     _mm_width;
     QString     _mm_period;
     QString     _mm_freq;

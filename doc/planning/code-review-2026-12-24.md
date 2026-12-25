@@ -7,9 +7,9 @@ Every finding of a review of all C, C++ and Python sources and build files at co
 | | Total | Fixed | Partly fixed | Open |
 |---|---|---|---|---|
 | New in this branch | 11 | 11 | 0 | 0 |
-| Older bugs | 604 | 595 | 5 | 4 |
+| Older bugs | 604 | 598 | 2 | 4 |
 | Nits | 48 | 47 | 0 | 1 |
-| **All** | **663** | **653** | **5** | **5** |
+| **All** | **663** | **656** | **2** | **5** |
 
 ## How to read this
 
@@ -27,11 +27,18 @@ Every finding of a review of all C, C++ and Python sources and build files at co
 
 ## State of the fixes
 
-- Every finding has been worked on. For the ten that are open or only partly fixed, the status
-  line says what is missing, mostly a try with a real device or a decision about the product.
-- 128 more bugs turned up on the way. They are listed under "Found while fixing"; 90 of them
+- Every finding has been worked on. For the seven that are open or only partly fixed, the
+  status line says what is missing, mostly a try with a real device or a decision about the
+  product.
+- 130 more bugs turned up on the way. They are listed under "Found while fixing"; 120 of them
   are fixed.
-- The changes are in the source tree and not committed yet.
+- The first part of the work is commit `75dadc07`: 653 findings and 90 of the other bugs. The
+  second part, of 2026-12-25, came after it: 3 more findings and 30 more of the other bugs, among
+  them the two that the new tests had shown.
+- In the second part, 16 tests of the program and 15 decoder signals were added for these bugs.
+  All 130 tests of the program pass in Release and Debug, and with AddressSanitizer, which finds
+  nothing. All 691 decoder signals pass in Release and Debug. It also builds on Debian 12 with
+  Qt 6.4; Qt 5 was not tried again.
 - `DSView.sln` builds in Release and Debug, and the 37 unit tests (18 before) pass in both. The
   CMake build on Debian 12 has no errors with Qt 5.15 and with Qt 6.4, and gives fewer kinds of
   warnings than before.
@@ -49,12 +56,9 @@ Every finding of a review of all C, C++ and Python sources and build files at co
   `libsigrokdecode4DSL/tests` for the decoders. Each has a `ReadMe.md`.
 - Moving them there showed a gap in one fix, which is closed too. If a device was unplugged while
   File > Open asked whether to save, the data could be gone although the answer was Yes.
-- They also showed two bugs that are still open:
-  - If the display changes, for example because a remote session begins, DSView closes its open
-    dialogs. The question "Save captured data?" then counts as answered with No, and the data are
-    dropped (`popupdlglist.cpp`, `TryCloseAllByScreenChanged()`).
-  - The columns of stacked decoders in the decode list can have another order at each start of
-    the program (`row.cpp`, `Row::operator<()` compares addresses).
+- They also showed two other bugs, which are fixed too: a change of the display closed the
+  question whether to save, and that counted as No; and the columns of stacked decoders in the
+  decode list could change their order from one start to the next.
 - No fix has been tried with a real DSLogic or DSCope, and nothing was run on macOS. Starting,
   stopping, unplugging and sleeping were tried with a USB library that plays a DSLogic or a
   DSCope.
@@ -1547,7 +1551,7 @@ Every finding of a review of all C, C++ and Python sources and build files at co
   - *Status:* When a capture starts or another device is chosen, the old spectrum is dropped.
     The buffers stay, so the next frame is computed as usual.
 
-- **R289** `DSView/pv/data/decode/annotationrestable.cpp:290` (**partly fixed**)
+- **R289** `DSView/pv/data/decode/annotationrestable.cpp:290` (**fixed**)
   Long decoder values stay in hex whatever the format: the text is limited to 150 characters
   (301, 317, `annotationrestable.h:30`).
   - *Fix:* use a `std::string` member.
@@ -1558,8 +1562,7 @@ Every finding of a review of all C, C++ and Python sources and build files at co
       passes on up to 255 characters, but the converted text may have only 150; when it gets
       longer, `format_numberic()` returns the hex text.
   - *Status:* The converted text of a transfer may have any length, so it follows the chosen
-    format up to 85 bytes. From 86 bytes on the decoder library still hands the bytes over as a
-    text and not as a number, so these stay in hex.
+    format, up to about 1300 bytes in one transfer.
 
 - **R350** `DSView/pv/data/decode/rowdata.cpp:60` (**fixed**)
   After a second decode, rows can show unreadable slivers instead of 'Zoom in for details'.
@@ -3098,15 +3101,14 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
     decoders on top get the frame as a valid one. The options of the other decoders are used
     now, or are gone.
 
-- **R396** `1-uart/pd.py:333` (**partly fixed**)
+- **R396** `1-uart/pd.py:333` (**fixed**)
   With 0 or 0.5 stop bits, back-to-back UART bytes are misread.
   - *Fix:* for 0.5 sample at a quarter bit, not in the middle of a full stop bit
     (`0-uart/pd.py:251` too), and drop 0.
   - *Example:* 55 A3 0F at 0.5 → 55 D4, frame errors
-  - *Status:* With 0.5 stop bits both UART decoders now look at the middle of the half bit, so
-    bytes without a pause between them are right. With 0 stop bits such bytes are still
-    misread: after a byte that ends in 0, the next start bit has no edge. The value 0 stays in
-    the list because saved files can contain it.
+  - *Status:* With 0.5 stop bits both UART decoders look at the middle of the half bit. Without
+    a stop bit they look at the first quarter of a bit after the byte: if the line is low, the
+    next byte has begun.
 
 - **R523** `1-uart/pd.py:315` (**fixed**)
   A UART break beginning in a byte is drawn and passed on from that byte's start.
@@ -3488,15 +3490,14 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
 
 ### can-fd
 
-- **R343** `can-fd/pd.py:538` (**partly fixed**)
+- **R343** `can-fd/pd.py:538` (**fixed**)
   CAN FD frames with ESI = 1 and bit rate switching are misread: the first fast bit is sampled
   0.7 bit late.
   - *Fix:* correct `dom_edge_snum` by the real sample point, best with an option per phase.
   - *Example:* 8 bytes → 'Data length code: 0'
-  - *Status:* CAN FD frames with ESI = 1 are now right if the fast bit rate is at most four
-    times the nominal one. Above that, the decoder learns the timing of the bus from the first
-    good frame with ESI = 0. Frames with ESI = 1 before that one are read as badly as before:
-    for those it would need the real sample point of the bus, as a new option.
+  - *Status:* CAN FD frames with ESI = 1 are right if the fast bit rate is at most four times
+    the nominal one, or after a good frame with ESI = 0. For all others there is a new option,
+    the sample point of the bus.
 
 ### cc1101
 
@@ -6160,7 +6161,7 @@ Paths are relative to `libsigrokdecode4DSL/decoders/`.
   - *Status:* First bytes from 81h to BEh that are no command give the warning 'Unknown
     command'.
 
-## Found while fixing (128)
+## Found while fixing (130)
 
 These are not among the findings of the review and are not in the table above. Line numbers are
 those at the time.
@@ -6393,18 +6394,19 @@ those at the time.
   - *Status:* The 24 bits of the result are found among the ones that the chip sends before and
     after it.
 
-- **N53** `ook/pd.py:475` (open)
+- **N53** `ook/pd.py:475` (**fixed**)
   Manchester signals with 'Preamble' = 1010 and filter length 0: if a packet begins with a 1,
   nearly all bits are shown as 'E'.
+  - *Status:* The second pulse tells whether the packet begins with half a clock.
 
 - **N54** `jtag_ejtag/pd.py:373` (**fixed**)
   After a data scan without a bit, the scan before it is shown again under the name of the
   register that is selected now.
 
-- **N55** `amulet_ascii/pd.py:97` (open)
+- **N55** `amulet_ascii/pd.py:97` (**fixed**)
   Displays can be set to 'extended addressing' with addresses of four digits. All messages with
   an address are then decoded wrong.
-  - *Status:* Only a new option could tell the two apart.
+  - *Status:* A new option tells how many digits an address has: 2, as before, or 4.
 
 - **N56** `jtag_stm32/pd.py:269` (**fixed**)
   Only the first data scan after each instruction scan is decoded (254 and 261 too).
@@ -6419,9 +6421,10 @@ those at the time.
   A repeated start right after a written message is not recognized, so the transfer after it is
   not shown.
 
-- **N59** `lfast/pd.py:280` (open)
+- **N59** `lfast/pd.py:280` (**fixed**)
   If the payload ends with a 0, the sleep bit is 1 and the line stays high after it, 'No LVDS
   sleep mode request' is shown.
+  - *Status:* The level that the line keeps is taken for the sleep bit.
 
 - **N60** `ps2/pd.py:188` (**fixed**)
   If data and clock fall within the same sample, a byte of the device is shown as one of the
@@ -6435,8 +6438,10 @@ those at the time.
   Without MISO each answer raises an error, and the data block after CMD24 is taken for
   commands (555 too).
 
-- **N63** `spi_tpm/pd.py:237` (open)
+- **N63** `spi_tpm/pd.py:237` (**fixed**)
   Without MISO the wait bytes of a write are taken for its data.
+  - *Status:* With CS# connected, the last bytes of the frame are the data, and those before
+    them are shown as wait states.
 
 - **N64** `DSView/pv/dock/triggerdock.cpp:517` (**fixed**)
   A settings file with a wrong number for 'triggerStages' leaves the list of stages empty, and
@@ -6452,10 +6457,11 @@ those at the time.
 - **N66** `DSView/pv/dock/dsotriggerdock.cpp:410` (**fixed**)
   If the oscilloscope's trigger position is 1 % at the start, its number field stays blank.
 
-- **N67** `libsigrok4DSL/session_driver.c:183` (open)
+- **N67** `libsigrok4DSL/session_driver.c:183` (**fixed**)
   Recordings up to version 0.96 with one byte per sample are read as if they had two: every
   second sample is missing. Versions 0.95 and 0.96 wrote such files above 100 MHz, older ones
   with 8 channels.
+  - *Status:* The size of the data tells whether a sample has one byte or two.
 
 - **N68** `libsigrok4DSL/lib_main.c:1991` (open)
   On Windows, a device that is away for less than a second is not noticed. Its USB handle is
@@ -6469,12 +6475,15 @@ those at the time.
   - *Status:* A plain lock would block the program, because the functions that take in the data
     ask for settings too.
 
-- **N70** `libsigrok4DSL/lib_main.c:2178` (open)
+- **N70** `libsigrok4DSL/lib_main.c:2178` (**fixed**)
   After the PC slept, a device that was unplugged just before can stay in the list.
+  - *Status:* The list is compared with the devices that are there. One that is missing gets
+    the usual time to come back.
 
-- **N71** `libsigrok4DSL/hardware/DSL/dscope.c:1642` (open)
+- **N71** `libsigrok4DSL/hardware/DSL/dscope.c:1642` (**fixed**)
   Two values that the driver gives to its own `config_set()` are never freed (1914 too): a few
   bytes each time.
+  - *Status:* They are freed.
 
 - **N72** `libsigrok4DSL/hardware/DSL/dsl.c:2631` (**fixed**)
   If there is no memory for a USB transfer, the program ends (2647 too).
@@ -6512,51 +6521,63 @@ those at the time.
   - *Status:* A larger limit would keep a wrongly detected speed from being corrected. Captures
     of real low-speed devices did not have the problem.
 
-- **N80** `swd/pd.py:306` (open)
+- **N80** `swd/pd.py:306` (**fixed**)
   After an operation without an answer, the next request can be misread if the host goes on
   without a line reset.
+  - *Status:* If the line was high before a request and its parity is wrong, a later bit is
+    taken for the start.
 
-- **N81** `swd/pd.py:271` (open)
+- **N81** `swd/pd.py:271` (**fixed**)
   If SWDIO is high before a request, the first '01' is taken for the end of a request.
+  - *Status:* The same rule as for the entry before this one. If the parity happens to be
+    right, a request can still be found too early.
 
-- **N82** `swd/pd.py:370` (open)
+- **N82** `swd/pd.py:370` (**fixed**)
   No target answers a write to TARGETSEL, so its data are read as requests. The decoder does
   not support several targets on one line.
+  - *Status:* The data after it are read as data.
 
-- **N83** `usb_request/pd.py:191` (open)
+- **N83** `usb_request/pd.py:191` (**fixed**)
   A control request is closed at the first timeout, although the host repeats the transaction.
   The repetition then appears as 'BULK in'.
+  - *Status:* It stays open for the repetition.
 
 - **N84** `ssi32/pd.py:125` (**fixed**)
   Without MOSI an error is raised, and nothing is shown. The kind of a message is known only
   from MOSI.
   - *Status:* DSView shows 'MOSI pin required.' in red.
 
-- **N85** `ufcs/pd.py:505` (open)
+- **N85** `ufcs/pd.py:505` (**fixed**)
   'Test Request' and unknown data messages show 'TODO...' and a made-up number instead of the
   data that was sent.
+  - *Status:* They show the data that were sent.
 
-- **N86** `DSView/pv/data/decoderstack.cpp:628` (open)
+- **N86** `DSView/pv/data/decoderstack.cpp:628` (**fixed**)
   If a chosen channel has no data, the message 'At least one of selected channels are not
   enabled' appears only at the next repaint.
+  - *Status:* The view is painted once more when there is a message.
 
-- **N87** `DSView/pv/widgets/decodergroupbox.cpp:139` (open)
+- **N87** `DSView/pv/widgets/decodergroupbox.cpp:139` (**fixed**)
   The eye buttons in the decoder options act at once, and Cancel does not undo them (150 too).
+  - *Status:* They still act at once, but Cancel takes it back.
 
 - **N88** `DSView/pv/dock/protocoldock.cpp:627` (**fixed**)
   After a jump from the waveform to the decode list, Previous and Next go on from the old
   match, not from the row jumped to.
 
-- **N89** `DSView/pv/dock/protocoldock.cpp:496` (open)
+- **N89** `DSView/pv/dock/protocoldock.cpp:496` (**fixed**)
   The decode list loses its selected row while another decoder runs.
+  - *Status:* It keeps the row and its place.
 
 - **N90** `libsigrokdecode4DSL/instance.c:536` (open)
   A stacked decoder with channels of its own never gets their samples.
   - *Status:* No decoder that comes with DSView needs that.
 
-- **N91** `DSView/pv/data/decode/annotation.cpp:174` (open)
+- **N91** `DSView/pv/data/decode/annotation.cpp:174` (**fixed**)
   Captured text that contains '{$}' itself gets the number in that place, for example in the
   ascii output of the SPI flash decoder.
+  - *Status:* The SPI flash decoder, the only one that mixes the two, writes the address into
+    the text itself then.
 
 - **N92** `DSView/pv/data/spectrumstack.cpp:184` (**fixed**)
   The FFT takes 255 codes for the ten divisions. The DSCope U2B20, U2P20, U2B100 and U3P100
@@ -6581,40 +6602,48 @@ those at the time.
   If a capture starts while a cursor follows the mouse, the ruler still holds it, and moving
   over the ruler drags it along without a button.
 
-- **N97** `DSView/pv/view/view.cpp:622` (open)
+- **N97** `DSView/pv/view/view.cpp:622` (**fixed**)
   In a very long capture at full zoom, one click on an arrow of the scroll bar moves by many
   screens.
+  - *Status:* The arrows move by a step and a click beside the slider by a page, however long
+    the capture is.
 
-- **N98** `DSView/pv/view/view.cpp:849` (open)
+- **N98** `DSView/pv/view/view.cpp:849` (**fixed**)
   With the mouse over the FFT view, cursors of the time view at the same position are
   highlighted.
+  - *Status:* The mouse over the spectrum no longer counts for the time view.
 
-- **N99** `DSView/pv/view/viewport.cpp:1015` (open)
+- **N99** `DSView/pv/view/viewport.cpp:1015` (**fixed**)
   A double click whose first click ended an edge count or dropped a cursor leaves a new edge
   count running.
+  - *Status:* The second click of a double click no longer starts a count.
 
 - **N100** `DSView/pv/view/trace.cpp:52` (**fixed**)
   The pointer to the viewport is not initialised, so an assertion can not catch a missing one.
 
-- **N101** `DSView/pv/sigsession.cpp:228` (open)
+- **N101** `DSView/pv/sigsession.cpp:228` (**fixed**)
   If another device is chosen and can not be opened, there may be no device left.
-  - *Status:* If the chosen device is not there any more, the library opens the previous one
-    again.
+  - *Status:* If the previous device can not be opened either, the demo device takes its place.
 
-- **N102** `DSView/pv/view/ruler.cpp:181` (open)
+- **N102** `DSView/pv/view/ruler.cpp:181` (**fixed**)
   Times above about 213 days read 'INF'.
+  - *Status:* They are shown like shorter ones, such as +25.92Ms.
 
 - **N103** `DSView/pv/toolbars/samplingbar.cpp:872` (**fixed**)
   If the scope is unplugged while DSView asks whether to start the automatic calibration, Yes
   starts it with the device that took its place (941 too).
   - *Status:* Another device takes its place only after the question is answered.
 
-- **N104** `DSView/pv/dialogs/deviceoptions.cpp:529` (open)
+- **N104** `DSView/pv/dialogs/deviceoptions.cpp:529` (**fixed**)
   In data acquisition mode, a new 'Operation Mode' of the demo device discards what was entered
   for the channels and not yet applied.
+  - *Status:* The panel is built anew only in the logic analyzer mode, the only one in which
+    another pattern brings other channels. There is no test for this one.
 
 - **N105** `DSView/pv/dialogs/decoderoptionsdlg.cpp:1` (open)
   Each opening of the decoder options leaves about 20 KB behind.
+  - *Status:* In a Debug build it was about 7 KB each time, in some 25 pieces. Where they come
+    from was not found.
 
 - **N106** `libsigrok4DSL/hardware/DSL/dsl.c:2443` (**fixed**)
   In oscilloscope and data acquisition mode a length is used without being set (2452 too). The
@@ -6666,10 +6695,11 @@ those at the time.
   `spi_tpm`, spiflash, ssi32 and x2444m.
   - *Status:* They say 'MOSI pin required.' or 'MISO pin required.' now.
 
-- **N116** `can-fd/pd.py:310` (open)
+- **N116** `can-fd/pd.py:310` (**fixed**)
   Without an acknowledge, CRC delimiter, ACK slot and end of a CAN FD frame are drawn one to
   three bits too late.
-  - *Status:* No edge corrects the timing after the fast part then.
+  - *Status:* From the sample point of the CRC delimiter on, the timing starts anew at the
+    nominal bit rate.
 
 - **N117** `libsigrokdecode4DSL/instance.c:1125` (**fixed**)
   The error text of a decoder has a second colon: 'Protocol decoder instance 1:uart-1:
@@ -6678,9 +6708,10 @@ those at the time.
 - **N118** `libsigrokdecode4DSL/instance.c:417` (**fixed**)
   If a decoder instance can not be made, its id and its Python objects are not freed.
 
-- **N119** `1-uart/pd.py:265` (open)
+- **N119** `1-uart/pd.py:265` (**fixed**)
   Binary data are put out with class 1, but only class 0 is declared. DSView does not use
   binary data.
+  - *Status:* Only the declared class is put out.
 
 - **N120** `DSView/pv/mainwindow.cpp:889` (**fixed**)
   A profile whose sample rate is 0, or a number instead of text, sets the device to 0 Hz.
@@ -6696,12 +6727,15 @@ those at the time.
   whatever size was stored.
   - *Status:* Seen on X11: the stored place and size come back.
 
-- **N123** `DSView/pv/toolbars/titlebar.cpp:299` (open)
+- **N123** `DSView/pv/toolbars/titlebar.cpp:299` (**fixed**)
   On Wayland, dialogs can not be dragged by their title bars.
+  - *Status:* The system moves them, as it does the main window. This was only built, not tried
+    on Wayland.
 
-- **N124** `DSView/pv/mainwindow.cpp:1650` (open)
+- **N124** `DSView/pv/mainwindow.cpp:1650` (**fixed**)
   If a second device is plugged in while DSView asks whether to save, and the answer is No, the
   device is opened twice.
+  - *Status:* It is opened once.
 
 - **N125** `DSView/pv/data/decoderstack.cpp:453` (**fixed**)
   If OK is pressed in the device options, or a profile loaded, just as a decoder begins, the
@@ -6713,12 +6747,25 @@ those at the time.
   the window may read it.
   - *Status:* Found by reading, never seen to fail.
 
-- **N127** `DSView/pv/mainwindow.cpp:2185` (open)
+- **N127** `DSView/pv/mainwindow.cpp:2185` (**fixed**)
   Of two delayed messages within half a second only the last is shown.
+  - *Status:* Both are shown, in one message box.
 
-- **N128** `DSView/pv/sigsession.cpp:318` (open)
+- **N128** `DSView/pv/sigsession.cpp:318` (**fixed**)
   A recording that disappears just while it is opened stays the last entry of the device list,
   which DSView takes as its default device.
+  - *Status:* It is taken out of the list again.
+
+- **N129** `DSView/pv/data/decode/row.cpp:93` (**fixed**)
+  The columns of stacked decoders in the decode list can have another order at each start of
+  the program, as they are sorted by address.
+  - *Status:* They are sorted by the id of the decoder.
+
+- **N130** `DSView/pv/ui/popupdlglist.cpp:58` (**fixed**)
+  If the display changes, for example because a remote session begins, the question "Save
+  captured data?" is closed. That counts as No, and the data are dropped.
+  - *Status:* Message boxes stay open and move to the screen that the window is on. Other
+    dialogs are closed as before.
 
 ## Claims that did not hold up (4)
 

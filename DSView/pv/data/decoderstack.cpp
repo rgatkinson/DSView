@@ -422,6 +422,11 @@ void DecoderStack::begin_decode_work()
      _decode_state = Running;
       do_decode_work();
      _decode_state = Stopped;
+
+     // The view has to be painted once more to show the message.
+     if (!error_message().isEmpty() && !_session->is_closed()){
+        new_decode_data();
+     }
 }
 
 bool DecoderStack::check_required_probes()

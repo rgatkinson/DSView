@@ -176,10 +176,14 @@ QString Ruler::format_real_time(uint64_t delta_index, uint64_t sample_rate)
 {
     double v1 = (double)std::pow(10, 12) / (double)sample_rate;
     double delta_time_double = v1 * delta_index;
-    uint64_t delta_time = v1 * delta_index;
+    uint64_t delta_time = delta_time_double < (double)UINT64_MAX ? (uint64_t)delta_time_double : 0;
 
-    if (delta_time_double > UINT64_MAX){
-        return "INF";
+    // Picoseconds first. From 213 days on there are too many of them, so take a larger unit.
+    int power = 12;
+    while (delta_time_double >= (double)UINT64_MAX){
+        delta_time_double /= 1000;
+        delta_time = delta_time_double;
+        power -= 3;
     }
 
     if (delta_time == 0) {
@@ -193,7 +197,7 @@ QString Ruler::format_real_time(uint64_t delta_index, uint64_t sample_rate)
         zero++;
     }
 
-    return format_time(delta_time / std::pow(10.0, 12-zero), prefix/3+1, prefix/3*3 > zero ? prefix/3*3 - zero : 0);
+    return format_time(delta_time / std::pow(10.0, power-zero), prefix/3 + (15-power)/3, prefix/3*3 > zero ? prefix/3*3 - zero : 0);
 }
 
 QString Ruler::format_real_freq(uint64_t delta_index, uint64_t sample_rate)

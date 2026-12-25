@@ -42,6 +42,10 @@ class Decoder(srd.Decoder):
     inputs = ['uart']
     outputs = []
     tags = ['Display']
+    options = (
+        {'id': 'address_digits', 'desc': 'Digits of an address (4: extended addressing)', 'default': 2,
+         'values': (2, 4), 'idn':'dec_amulet_ascii_opt_address_digits'},
+    )
     annotations = cmd_annotation_classes() + (
         ('bit', 'Bit'),
         ('field', 'Field'),
@@ -63,6 +67,8 @@ class Decoder(srd.Decoder):
         self.page = [0, 0]
         self.coords = [0, 0, 0, 0]
         self.skip = 0
+        self.extra_addr = 0
+        self.extra_digits = 0
 
         # Build dict mapping command keys to handler functions. Each
         # command in 'cmds' (defined in lists.py) has a matching
@@ -74,6 +80,20 @@ class Decoder(srd.Decoder):
 
     def start(self):
         self.out_ann = self.register(srd.OUTPUT_ANN)
+
+    # With extended addressing two digits more come first. The handlers of the
+    # commands know nothing about them.
+    def take_extra_digit(self, pdata):
+        if self.options['address_digits'] != 4 or self.cmdstate != 2 or \
+                self.extra_digits == 2 or \
+                cmds.get(self.state, ('',))[0] not in cmds_with_address:
+            return False
+        if self.extra_digits == 0:
+            self.ss_field = self.ss
+        self.extra_addr = (self.extra_addr << 4) + int(chr(pdata), 16)
+        self.extra_digits += 1
+        self.putx([Ann.BIT, ['Address digit: %c' % pdata, 'Addr 0x%c' % pdata]])
+        return True
 
     def putx(self, data):
         # Simplification, most annotations span exactly one SPI byte/packet.
@@ -96,8 +116,9 @@ class Decoder(srd.Decoder):
 
     def emit_addr_bytes(self, pdata):
         if self.cmdstate == 2:
-            self.ss_field = self.ss
-            self.addr = int(chr(pdata), 16) << 4
+            if self.extra_digits == 0:
+                self.ss_field = self.ss
+            self.addr = (self.extra_addr << 8) + (int(chr(pdata), 16) << 4)
             self.putx([Ann.BIT, ['Address high nibble: %c' % pdata,
                  'Addr high 0x%c' % pdata, 'Addr h 0x%c' % pdata]])
         elif self.cmdstate == 3:
@@ -105,8 +126,8 @@ class Decoder(srd.Decoder):
             self.addr += int(chr(pdata), 16)
             self.putx([Ann.BIT, ['Address low nibble: %c' % pdata,
                  'Addr low 0x%c' % pdata, 'Addr l 0x%c' % pdata]])
-            self.putf([Ann.FIELD, ['Address: 0x%02X' % self.addr,
-                'Addr: 0x%02X' % self.addr, '0x%02X' % self.addr]])
+            s = '0x%0*X' % (self.options['address_digits'], self.addr)
+            self.putf([Ann.FIELD, ['Address: %s' % s, 'Addr: %s' % s, s]])
 
     def emit_cmd_end(self, data):
         self.es_cmd = self.es
@@ -585,6 +606,10 @@ class Decoder(srd.Decoder):
                 self.state = pdata[0]
                 self.emit_cmd_byte()
                 self.cmdstate = 1
+            if self.cmdstate == 1:
+                self.extra_addr = self.extra_digits = 0
+            if self.take_extra_digit(pdata[0]):
+                return
             self.cmd_handlers[self.state](pdata[0])
         except KeyError:
             self.putx([Ann.WARN, ['Unknown command: 0x%02x' % pdata[0]]])

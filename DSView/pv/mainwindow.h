@@ -144,7 +144,7 @@ private:
     bool eventFilter(QObject *object, QEvent *event);
     void check_usb_device_speed();
     void reset_all_view();
-    bool confirm_to_store_data();
+    bool confirm_to_store_data(bool *bSwitched = NULL);
     bool delay_device_event(int msg);
     void show_file_error(QString error, QString file);
     void update_toolbar_view_status();

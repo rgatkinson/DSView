@@ -369,9 +369,27 @@ namespace pv
             return false;
         }
 
+        // The new device is the last one in the list.
+        ds_device_handle file_handle = NULL_HANDLE;
+        struct ds_device_base_info *array = NULL;
+        int count = 0;
+
+        if (ds_get_device_list(&array, &count) == SR_OK && count > 0)
+            file_handle = array[count - 1].handle;
+        g_free(array);
+
         if (set_default_device() == false)
         {
             _callback->delay_prop_msg(""); // The caller shows a message of its own.
+
+            // The file was there, but could not be opened. It must not stay in the list, whose last
+            // entry is the default device.
+            if (file_handle != NULL_HANDLE && file_handle != _device_agent.handle())
+            {
+                _file_paths.erase(file_handle);
+                ds_remove_device(file_handle);
+            }
+
             return false;
         }
         return true;

@@ -415,6 +415,7 @@ public slots:
 private slots:
 
 	void h_scroll_value_changed(int value);
+	void h_scroll_action(int action);
 	void v_scroll_value_changed(int value);
 
 	void marker_time_changed();

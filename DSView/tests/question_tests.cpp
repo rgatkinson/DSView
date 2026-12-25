@@ -376,3 +376,66 @@ TEST(close_from_taskbar, NORMAL, "Close window in the taskbar does nothing while
         },
     });
 }
+
+//---- other things that come up meanwhile
+
+TEST(question_on_other_screen, NORMAL, "if the display changes, a question stays open")
+{
+    prepareData();
+    play({
+        openAFile,
+        [] {
+            sayState("the question is open");
+            say("-> the display changes");
+            PopupDlgList::TryCloseAllByScreenChanged(NULL);
+        },
+        [] { sayState("then"); reply(true); },
+        [] { sayState("then"); pressIfOpen(QDialogButtonBox::Ok); },
+        sayEnd,
+    });
+}
+
+TEST(messages_together, NORMAL, "of two messages that come at nearly the same time none is lost")
+{
+    auto *callback = static_cast<ISessionCallback *>(window);
+    callback->delay_prop_msg("The first one.");
+    callback->delay_prop_msg("The second one.");
+    callback->delay_prop_msg("The first one.");
+    waitFor(900);
+    say("%s", text(takeBoxes()));
+    callback->delay_prop_msg("A third one.");
+    waitFor(900);
+    say("%s", text(takeBoxes()));
+    callback->delay_prop_msg("One that is not wanted.");
+    callback->delay_prop_msg("");
+    waitFor(900);
+    say("%s", text(takeBoxes()));
+}
+
+static Replacement activateDevice;
+static int activated;
+
+static int countActivated(ds_device_handle handle)
+{
+    activated++;
+    activateDevice.off();
+    const int ret = ds_active_device(handle);
+    activateDevice.on();
+    return ret;
+}
+
+TEST(device_opened_once, NORMAL, "a device that is plugged in while the program asks whether to save is opened once")
+{
+    prepareData();
+    session->switch_work_mode(LOGIC);
+    prepareData();
+    activateDevice.set((void *)ds_active_device, (void *)countActivated);
+    play({
+        unplug,
+        [] { sayState("the question is open"); plugIn(); },
+        [] { sayState("then"); reply(false); },
+        [] { sayState("then"); },
+    });
+    activateDevice.off();
+    say("devices opened: %d", activated);
+}

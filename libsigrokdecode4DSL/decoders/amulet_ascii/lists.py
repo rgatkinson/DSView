@@ -71,3 +71,10 @@ cmds_with_high_bytes = [
     0xE2, # GSVR - Get string variable reply
     0xE3, # GLVR - Get label variable reply
 ]
+
+# Commands on variables, which begin with an address.
+cmds_with_address = (
+    'GBV', 'GWV', 'GSV', 'GLV', 'SBV', 'SWV', 'SSV', 'GBVA', 'GWVA', 'SBVA', 'SWVA',
+    'GCV', 'SCV', 'GBVR', 'GWVR', 'GSVR', 'GLVR', 'SBVR', 'SWVR', 'SSVR', 'GBVAR',
+    'GWVAR', 'SBVAR', 'SWVAR', 'GCVR', 'SCVR',
+)

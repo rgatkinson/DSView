@@ -27,7 +27,7 @@
 #include <mutex>
 #include <QString>
 
-#define DECODER_MAX_DATA_BLOCK_LEN 256
+#define DECODER_MAX_DATA_BLOCK_LEN 4096
 
 struct AnnotationSourceItem
 {

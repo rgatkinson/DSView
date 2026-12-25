@@ -57,6 +57,7 @@ FALLING = 0
 
 ADDR_DP_SELECT = 0x8
 ADDR_DP_CTRLSTAT = 0x4
+ADDR_DP_TARGETSEL = 0xC
 
 BIT_SELECT_CTRLSEL = 0xF
 BIT_CTRLSTAT_ORUNDETECT = 1
@@ -271,7 +272,12 @@ class Decoder(srd.Decoder):
         m = re.search(RE_SWDREQ, self.bits)
         if m is not None:
             calc_parity = sum([int(x) for x in m.group('rw') + m.group('apdp') + m.group('addr')]) % 2
-            parity = '' if str(calc_parity) == m.group('parity') else ', parity error'
+            is_parity_ok = str(calc_parity) == m.group('parity')
+            # Nobody may have driven the line before the request, so that it was
+            # high. Then the start bit can be a later one of the high bits.
+            if not is_parity_ok and self.bits[:-8].endswith('1'):
+                return
+            parity = '' if is_parity_ok else ', parity error'
             self.rw = 'R' if m.group('rw') == '1' else 'W'
             self.apdp = 'AP' if m.group('apdp') == '1' else 'DP'
             self.addr = int(m.group('addr')[::-1], 2) << 2
@@ -306,7 +312,11 @@ class Decoder(srd.Decoder):
         elif self.bits == '111':
             self.putx('ack', 3, 'NOREPLY')
             self.ack = 'NOREPLY'
-            self.reset_state()
+            if self.apdp == 'DP' and self.rw == 'W' and self.addr == ADDR_DP_TARGETSEL:
+                # No target answers this one. The host sends the data nevertheless.
+                self.next_state()
+            else:
+                self.reset_state()
         else:
             self.putx('ack', 3, 'ERROR')
             self.ack = 'ERROR'

@@ -685,6 +685,13 @@ bool DecodeTrace::create_popup(bool isnew)
     bool bOpenDlg = true;
     QPointer<DecodeTrace> self(this);
 
+    // The buttons with an eye act at once. Cancel goes back to this.
+    std::map<data::decode::Decoder*, bool> shown_decoders;
+    for(auto dec : _decoder_stack->stack()){
+        shown_decoders[dec] = dec->shown();
+    }
+    const auto shown_rows = _decoder_stack->get_rows_gshow();
+
     while (bOpenDlg)
     {
         bOpenDlg = false;
@@ -714,6 +721,17 @@ bool DecodeTrace::create_popup(bool isnew)
             }
 
             dlg.get_cursor_range(_decode_cursor1, _decode_cursor2);
+        }
+        else if (!dlg.is_reload_form())
+        {
+            for(auto dec : _decoder_stack->stack()){
+                auto it = shown_decoders.find(dec);
+                if (it != shown_decoders.end())
+                    dec->show((*it).second);
+            }
+            for(auto &row : shown_rows){
+                _decoder_stack->set_rows_gshow(row.first, row.second);
+            }
         }
 
         if (dlg.is_reload_form()){

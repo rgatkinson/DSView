@@ -118,6 +118,7 @@ static void process_attach_event(int isEvent);
 static void process_detach_event(GSList *usb_devs);
 static struct libusb_device* get_new_attached_usb_device();
 static struct libusb_device* get_new_detached_usb_device();
+static void wait_for_missing_usb_devices();
 static void get_polled_usb_devices();
 static void free_polled_usb_devices();
 static void poll_usb_devices();
@@ -507,6 +508,15 @@ SR_API int ds_active_device(ds_device_handle handle)
 		
 			lib_ctx.actived_device_instance = old_dev;
 			ret = open_device_instance(old_dev);
+
+			// The previous device can be gone too. The first in the list is the demo device, which
+			// can always be opened. If it is the same device that was only closed, as after the
+			// computer slept, it stays: the hotplug thread finds out whether it is gone.
+			if (ret != SR_OK && old_dev->handle != handle && lib_ctx.device_list != NULL && lib_ctx.device_list->data != old_dev){
+				sr_err("Open device error! Will switch to the first one in the list.");
+				lib_ctx.actived_device_instance = lib_ctx.device_list->data;
+				ret = open_device_instance(lib_ctx.actived_device_instance);
+			}
 		}
 	}
 
@@ -2151,6 +2161,50 @@ static struct libusb_device* get_new_detached_usb_device()
 	return dev;
 }
 
+/**
+ * Devices in the list that are not connected now get the usual time to come back, as after a loose
+ * contact. Then they are removed.
+ */
+static void wait_for_missing_usb_devices()
+{
+	struct libusb_device* array[MAX_DEVCIE_LIST_LENGTH];
+	int num;
+	int i;
+	GSList *l;
+	GSList *missing;
+
+	num = 0;
+	if (ds_scan_all_device_list(lib_ctx.sr_ctx->libusb_ctx, (struct libusb_device **)array, MAX_DEVCIE_LIST_LENGTH, &num) != SR_OK){
+		return;
+	}
+
+	missing = NULL;
+
+	pthread_mutex_lock(&lib_ctx.mutext);
+
+	for (l = lib_ctx.device_list; l; l = l->next){
+		struct libusb_device *usb_dev = get_usb_device(l->data);
+
+		for (i = 0; i < num && array[i] != usb_dev; i++);
+
+		if (usb_dev != NULL && i == num && !is_detached_usb_device(usb_dev)){
+			missing = g_slist_append(missing, libusb_ref_device(usb_dev));
+		}
+	}
+
+	pthread_mutex_unlock(&lib_ctx.mutext);
+
+	for (l = missing; l; l = l->next){
+		process_usb_detached(l->data);
+	}
+
+	g_slist_free_full(missing, unref_usb_device);
+
+	for (i = 0; i < num; i++){
+		libusb_unref_device(array[i]);
+	}
+}
+
 SR_PRIV int post_message_callback(int msg)
 {
 	send_event(msg);
@@ -2191,6 +2245,7 @@ SR_API int ds_reload_device_list()
 	lib_ctx.is_delay_destory_actived_device = 0;
 	free_detached_usb_devices();
 	process_attach_event(0);
+	wait_for_missing_usb_devices();
 	lib_ctx.is_reloading_list = 0;
 
 	return SR_OK;

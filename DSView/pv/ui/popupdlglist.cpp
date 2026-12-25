@@ -26,6 +26,7 @@
 #include <QTimer>
 
 #include "../log.h"
+#include "../dialogs/dsmessagebox.h"
 
 namespace{
     std::vector<PopuDlgItem> g_popup_dlg_list;
@@ -65,7 +66,16 @@ void PopupDlgList::TryCloseAllByScreenChanged(QScreen *windowScreen)
         auto w = (*it).widget;
 
         if (w->isVisible()){
-            if ((*it).screen != windowScreen){
+            if ((*it).screen != windowScreen
+                    && dynamic_cast<pv::dialogs::DSMessageBox*>(w) != NULL){
+                // To close a question is to answer it with No, and it may be about data that are
+                // not saved yet. So take it to the screen that the window is on now.
+                if (windowScreen != NULL){
+                    w->move(windowScreen->availableGeometry().center() - w->rect().center());
+                }
+                (*it).screen = windowScreen;
+            }
+            else if ((*it).screen != windowScreen){
                 w->close(); //Close the dialog.
                 g_popup_dlg_list.erase(it);
                 --num;

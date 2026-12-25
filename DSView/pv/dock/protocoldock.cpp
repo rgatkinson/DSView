@@ -496,6 +496,14 @@ void ProtocolDock::set_model()
 void ProtocolDock::update_model()
 {
     pv::data::DecoderModel *decoder_model = _session->get_decoder_model();
+
+    // The model starts anew below, and the list forgets its selected row and its place.
+    const pv::data::DecoderStack *old_stack = decoder_model->getDecoderStack();
+    const QModelIndex old_index = _table_view->currentIndex();
+    const int old_row = old_index.row();
+    const int old_column = old_index.column();
+    const int old_scroll = _table_view->verticalScrollBar()->value();
+
     const auto &decode_sigs = _session->get_decode_signals();
 
     if (decode_sigs.size() == 0)
@@ -517,6 +525,14 @@ void ProtocolDock::update_model()
     _model_proxy.setSourceModel(decoder_model);
     search_done();
     resize_table_view(decoder_model);
+
+    if (old_row >= 0 && old_stack != NULL && old_stack == decoder_model->getDecoderStack()) {
+        const QModelIndex index = decoder_model->index(old_row, old_column);
+        if (index.isValid()) {
+            _table_view->setCurrentIndex(index);
+            _table_view->verticalScrollBar()->setValue(old_scroll);
+        }
+    }
 }
 
 void ProtocolDock::resize_table_view(data::DecoderModel* decoder_model)

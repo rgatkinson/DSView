@@ -957,3 +957,107 @@ TEST(edges_after_capture, NORMAL, "the edges between two cursors are counted aga
     waitUntilIdle();
     check(looked >= 3 && !wrong, "repeated captures, in their pauses");
 }
+
+//---- devices and files that vanish
+
+TEST(sleep_and_unplug, DSLOGIC, "a device that is unplugged while the computer sleeps leaves the list")
+{
+    auto sayDevices = [](const char *when) {
+        struct ds_device_base_info *devices = NULL;
+        int count = 0;
+        ds_get_device_list(&devices, &count);
+        say("%s: %d devices, in use is \"%s\"", when, count, text(device->name()));
+        g_free(devices);
+    };
+
+    sayDevices("at first");
+    window->OnWindowsPowerEvent(true);
+    fake_usb_plug(0);
+    window->OnWindowsPowerEvent(false);
+    waitUntil([] { return !device->is_hardware(); }, 10000);
+    waitFor(300);
+    sayDevices("awake");
+}
+
+TEST(file_vanishes_while_opened, NORMAL, "a recording that is gone before it can be opened does not stay in the list")
+{
+    const QString file = makeLogicFile();
+    struct ds_device_base_info *devices = NULL;
+    int count = 0;
+    static Replacement activate;
+    static QString vanishing;
+
+    vanishing = file;
+    activate.set((void *)ds_active_device, (void *)+[](ds_device_handle handle) {
+        QFile::remove(vanishing);
+        activate.off();
+        const int ret = ds_active_device(handle);
+        activate.on();
+        return ret;
+    });
+    const bool opened = session->set_file(file);
+    activate.off();
+    ds_get_device_list(&devices, &count);
+    say("opened: %s; %d device, in use is \"%s\"", yesNo(opened), count, text(device->name()));
+    g_free(devices);
+    waitFor(700);
+    takeBoxes();
+}
+
+// A file as DSView 0.9 wrote it: all channels together, in one or two bytes for each sample.
+static QString makeOldFile(int bytes)
+{
+    const int samples = 1 << 18;
+    const QString file = path(QString("old%1.dsl").arg(bytes));
+    QByteArray data(samples * bytes, 0);
+    for (int i = 0; i < samples; i++) {
+        for (int c = 0; c < 8; c++)
+            data[i * bytes] = (char)(data[i * bytes] | (int)randomBit(c, i) << c);
+    }
+
+    QByteArray header = "[version]\nDSView version = 0.95\n[header]\ncapturefile = data\ntotal probes = 8\nsamplerate = 1 MHz\n";
+    header += "total samples = " + QByteArray::number(samples) + "\n";
+    for (int c = 0; c < 8; c++)
+        header += QString("probe%1 = %1\n").arg(c).toUtf8();
+
+    ZipMaker zip;
+    zip.CreateNew(QFile::encodeName(file).constData(), false);
+    zip.AddFromBuffer("header", header.constData(), header.size());
+    zip.AddFromBuffer("data", data.constData(), data.size());
+    zip.Close();
+    return file;
+}
+
+TEST(old_recordings, NORMAL, "recordings from the time before version 0.97, with one or two bytes for each sample")
+{
+    for (int bytes : {1, 2}) {
+        check(openFile(makeOldFile(bytes)), "%d byte(s): open", bytes);
+        auto *store = session->_view_data->get_logic();
+        int wrong = 0;
+        for (u64 i = 0; i < store->get_ring_sample_count(); i += 7) {
+            for (int c = 0; c < 8; c++)
+                wrong += store->get_sample(i, c) != randomBit(c, i);
+        }
+        check(store->get_ring_sample_count() == 1 << 18 && !wrong, "%d byte(s): %llu samples", bytes,
+              (u64)store->get_ring_sample_count());
+    }
+    say("messages: %s", text(takeBoxes()));
+}
+
+TEST(no_device_opens, DSLOGIC, "neither the chosen device nor the one before can be opened: the demo device takes their place")
+{
+    const QString file = makeLogicFile();
+
+    openFile(file);
+    QFile::remove(file);
+    fake_usb.open_error = -3; // LIBUSB_ERROR_ACCESS
+    struct ds_device_base_info *devices = NULL;
+    int count = 0;
+    ds_get_device_list(&devices, &count);
+    say("in use is \"%s\", the user chooses \"%s\"", text(device->name()), devices[1].name);
+    session->set_device(devices[1].handle);
+    g_free(devices);
+    waitFor(700);
+    say("in use is \"%s\", there is a device: %s", text(device->name()), yesNo(device->have_instance()));
+    takeBoxes();
+}

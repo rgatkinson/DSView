@@ -593,6 +593,10 @@ class Decoder(srd.Decoder):
         sep = ' ' if self.options['format'] == 'hex' else ''
         s = sep.join([self.format_data(b) for b in self.data])
         self.putf([Ann.FIELD, ['%s (%d bytes)' % (label, len(self.data))]])
+        if '{$}' in s:
+            # The data have the characters that stand for the number.
+            self.putc([idx, ['%s (addr %06X, %d bytes): %s' % (cmds[self.state][1], self.addr, len(self.data), s)]])
+            return
         self.putc([idx, ['%s (addr {$}, %d bytes): %s' % (cmds[self.state][1], len(self.data), s), '@%06x' % self.addr]])
 
     def decode(self, ss, es, data):

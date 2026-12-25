@@ -560,9 +560,14 @@ void DeviceOptions::mode_check_timeout()
         QString opt_mode = _device_agent->get_demo_operation_mode();
         if (opt_mode != _demo_operation_mode){
             _demo_operation_mode = opt_mode;
-            on_mode_changed();
-            build_dynamic_panel();
-            try_resize_scroll();
+
+            // Only in this mode does another pattern bring other channels. In the others the
+            // panel would only lose what was entered for the channels.
+            if (_device_agent->get_work_mode() == LOGIC){
+                on_mode_changed();
+                build_dynamic_panel();
+                try_resize_scroll();
+            }
         }
     }    
 }

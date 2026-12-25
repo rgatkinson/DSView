@@ -23,6 +23,7 @@
 #include <QStyle>
 #include <QLabel> 
 #include <QHBoxLayout>
+#include <QWindow>
 #include <QVBoxLayout>
 #include <QEvent>
 #include <QMouseEvent> 
@@ -276,6 +277,15 @@ void TitleBar::mouseMoveEvent(QMouseEvent *event)
 
             _titleParent->MoveWindow(x, y);
         }
+#if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
+        else if (QGuiApplication::platformName().startsWith("wayland")){
+            // There, a program can't move its windows. The system does it, and has the mouse until
+            // the button is up, so this title bar will not see that.
+            _parent->windowHandle()->startSystemMove();
+            _moving = false;
+            _is_draging = false;
+        }
+#endif
         else{
 
 #ifdef _WIN32

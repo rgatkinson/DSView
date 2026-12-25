@@ -163,6 +163,7 @@ class Decoder(srd.Decoder):
         self.ss = self.es = 0
         self.state = None
         self.current_transaction = None
+        self.blind_bytes = []
 
     def end_current_transaction(self):
         self.reset()
@@ -237,7 +238,28 @@ class Decoder(srd.Decoder):
             self.current_transaction.data.append(miso)
             self.recover_vmk(miso)
         elif self.current_transaction.operation == Operation.WRITE:
+            if miso is None and self.have_cs:
+                # Without MISO nobody knows how many of these bytes are wait states. But the
+                # last ones of the CS# frame are the data, see end_blind_write().
+                self.blind_bytes.append((self.ss, self.es, mosi))
+                return
             self.current_transaction.data.append(mosi)
+        self.put_transaction(miso)
+
+    def end_blind_write(self):
+        count = len(self.blind_bytes)
+        size = self.current_transaction.size if self.current_transaction else 0
+        if count == 0 or count < size:
+            return
+        waits, data = self.blind_bytes[:count - size], self.blind_bytes[count - size:]
+        self.current_transaction.wait_count = len(waits)
+        if waits:
+            self.current_transaction.end_sample_wait = waits[-1][1]
+        self.current_transaction.data = [mosi for _, _, mosi in data]
+        self.current_transaction.end_sample_data = data[-1][1]
+        self.put_transaction(None)
+
+    def put_transaction(self, miso):
         # Check if the transaction is complete
         annotation = self.current_transaction.frame(self.fifo_registers)
         if annotation:
@@ -312,6 +334,7 @@ class Decoder(srd.Decoder):
 
         if ptype == 'CS-CHANGE':
             # Without CS# there is one such packet, at the start, with None.
+            self.end_blind_write()
             self.have_cs = miso is not None
             self.end_current_transaction()
 

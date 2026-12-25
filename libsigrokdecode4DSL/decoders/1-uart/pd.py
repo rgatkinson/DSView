@@ -262,7 +262,6 @@ class Decoder(srd.Decoder):
         
         bdata = b.to_bytes(self.bw, byteorder='big')
         self.putbin([0, bdata])
-        self.putbin([1, bdata])
 
         self.databits = []
 
@@ -289,9 +288,28 @@ class Decoder(srd.Decoder):
 
         self.state = 'GET STOP BITS'
 
+    def end_without_stop_bit(self, signal):
+        # The next byte can follow at once. After a last bit of 0 its start bit
+        # has no edge, so look at the level in the first quarter of a bit.
+        bits = 1 + self.options['num_data_bits']
+        bits += 0 if self.options['parity_type'] == 'none' else 1
+        frame_end = round(self.frame_start + bits * self.bit_width)
+        self.putpse(self.frame_start, frame_end, ['FRAME', 0,
+            (self.datavalue, self.frame_valid)])
+        if signal == 0:
+            self.frame_start = frame_end
+            self.frame_valid = True
+            self.state = 'GET START BIT'
+        else:
+            self.state = 'WAIT FOR START BIT'
+
     # TODO: Currently only supports 1 stop bit.
     def get_stop_bits(self, signal):
         self.stopbit1 = signal
+
+        if self.options['num_stop_bits'] == 0:
+            self.end_without_stop_bit(signal)
+            return
 
         # The sample is in the middle of the stop bit.
         halfbit = self.bit_width / 2.0
@@ -339,7 +357,8 @@ class Decoder(srd.Decoder):
             bitnum = 1 + self.options['num_data_bits']
             bitnum += 0 if self.options['parity_type'] == 'none' else 1
             # The middle of half a stop bit comes a quarter of a bit earlier.
-            if self.options['num_stop_bits'] == 0.5:
+            # Without a stop bit, look at the first quarter of what follows.
+            if self.options['num_stop_bits'] in (0, 0.5):
                 bitnum -= 0.25
         want_num = ceil(self.get_sample_point(bitnum))
         return {'skip': want_num - self.samplenum}

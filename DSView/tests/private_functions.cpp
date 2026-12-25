@@ -21,3 +21,5 @@ PRIVATE_FUNCTION("?restart_changed_decoders@SigSession@pv@@QEAAXXZ",
                  "?restart_changed_decoders@SigSession@pv@@AEAAXXZ")
 PRIVATE_FUNCTION("?get_signal_snapshot@SigSession@pv@@QEAAPEAVSnapshot@data@2@XZ",
                  "?get_signal_snapshot@SigSession@pv@@AEAAPEAVSnapshot@data@2@XZ")
+PRIVATE_FUNCTION("?set_action@Viewport@view@pv@@QEAAXW4ActionType@123@@Z",
+                 "?set_action@Viewport@view@pv@@AEAAXW4ActionType@123@@Z")

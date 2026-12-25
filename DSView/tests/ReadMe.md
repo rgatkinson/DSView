@@ -77,6 +77,7 @@ Add it to the file that suits it:
 | `decoder_tests.cpp` | Decoders in the program |
 | `dock_tests.cpp` | The panels for the triggers |
 | `settings_tests.cpp` | Profiles, and the program's settings |
+| `view_tests.cpp` | The scroll bar, cursors and mouse in the view |
 | `window_tests.cpp` | Keys, the window's size and menu, errors |
 | `question_tests.cpp` | The question whether to save, and devices that come and go meanwhile |
 | `random_tests.cpp` | Random steps |

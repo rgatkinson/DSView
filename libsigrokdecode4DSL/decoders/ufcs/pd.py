@@ -500,9 +500,11 @@ class Decoder(srd.Decoder):
         elif t == 12:
             d, txt = self.power_change()
 
-        # test request
+        # test request, and types that are not known
         else:
-            d, txt = 0xffffffff, 'TODO...' 
+            data = self.get_hex(4, dlen)
+            d = int(data, 16)
+            txt = '%s %s' % ('Test request' if t == 0xFF else 'Unknown message', data)
         
         s0 = self.bytepos[4][0]
         s1 = self.bytepos[dlen+3][1]

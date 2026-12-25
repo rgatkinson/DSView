@@ -420,3 +420,90 @@ TEST(race_new_signals, NORMAL, "OK in the device options makes new channels just
     waitUntilDecoded();
     check(countAnnotations(trace) == good, "at the end it decodes the same as at first");
 }
+
+//======== the panel and the dialog
+
+TEST(decoder_eyes, NORMAL, "Cancel in the settings of a decoder takes back what the buttons with an eye did, and OK does not")
+{
+    openFile(makeUartFile(1 << 17, false));
+    auto *trace = addDecoder("1:uart", 0);
+    auto *decoder = trace->decoder()->stack().front();
+    auto use = [&](QDialogButtonBox::StandardButton button) {
+        QTimer::singleShot(0, [=] {
+            QWidget *dialog = NULL;
+            waitUntil([&] { return (dialog = QApplication::activeModalWidget()) != NULL; });
+            for (auto *b : dialog->findChildren<QPushButton *>()) {
+                if (b->property("index").isValid())
+                    b->click();
+            }
+            say("in the dialog: the decoder is %s, its first row is %s", decoder->shown() ? "shown" : "hidden",
+                trace->decoder()->get_rows_gshow().begin()->second ? "shown" : "hidden");
+            for (auto *b : dialog->findChildren<QDialogButtonBox *>())
+                b->button(button)->click();
+        });
+        session->rst_decoder(0);
+        say("after %s: the decoder is %s, its first row is %s", button == QDialogButtonBox::Ok ? "OK" : "Cancel",
+            decoder->shown() ? "shown" : "hidden", trace->decoder()->get_rows_gshow().begin()->second ? "shown" : "hidden");
+    };
+    use(QDialogButtonBox::Cancel);
+    use(QDialogButtonBox::Ok);
+    waitUntilDecoded();
+}
+
+TEST(decode_list_selection, NORMAL, "the decode list keeps its selected row while another decoder works")
+{
+    openFile(makeUartFile(1 << 17, false));
+    decodeAgain(addDecoder("1:uart", 0));
+    waitUntilDecoded();
+    window->_protocol_dock->setVisible(true);
+    QMetaObject::invokeMethod(panel(), "update_model", Qt::DirectConnection);
+    auto *table = panel()->_table_view;
+    waitFor(200);
+    table->setCurrentIndex(session->get_decoder_model()->index(300, 0));
+    waitFor(100);
+    const int scroll = table->verticalScrollBar()->value();
+    decodeAgain(addDecoder("1:uart", 1));
+    waitUntilDecoded();
+    waitFor(100);
+    QMetaObject::invokeMethod(panel(), "update_model", Qt::DirectConnection);
+    say("row %d", table->currentIndex().row());
+    note("scrolled to %d, now %d of %d", scroll, table->verticalScrollBar()->value(), table->verticalScrollBar()->maximum());
+    check(scroll > 0 && table->verticalScrollBar()->value() == scroll, "the list is where it was");
+}
+
+TEST(decode_list_columns, NORMAL, "the columns of stacked decoders have the same order each time")
+{
+    setPattern("protocol");
+    check(capture(), "captured");
+    waitUntilDecoded();
+    for (auto trace : session->get_decode_signals()) {
+        QStringList rows;
+        for (const auto &row : trace->decoder()->get_rows_gshow())
+            rows << row.first.title();
+        say("%s", text(rows.join(", ")));
+    }
+}
+
+TEST(long_numbers, NORMAL, "a number of 200 bytes from a decoder is shown in every format")
+{
+    AnnotationResTable table;
+    QByteArray hex;
+    for (int i = 0; i < 200; i++)
+        hex += QByteArray::number(i % 100 + 100, 16).toUpper() + (i < 199 ? " " : "");
+    for (int format : {DecoderDataFormat::hex, DecoderDataFormat::dec, DecoderDataFormat::bin, DecoderDataFormat::oct}) {
+        const QString s = table.format_numberic(hex.constData(), format);
+        say("format %d: %s..., %d characters", format, text(s.left(20)), (int)s.size());
+    }
+}
+
+TEST(decoder_without_data, NORMAL, "the message that a channel has no data is there when the view is painted for the last time")
+{
+    openFile(makeUartFile(1 << 17, false));
+    auto *trace = addDecoder("1:uart", 5);
+    QString last = "never painted";
+    QObject::connect(trace->decoder(), &pv::data::DecoderStack::new_decode_data, trace, [&] { last = trace->decoder()->error_message(); });
+    decodeAgain(trace);
+    waitUntilDecoded();
+    waitFor(100);
+    say("%s", text(last));
+}

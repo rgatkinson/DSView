@@ -84,6 +84,7 @@ Viewport::Viewport(View &parent, View_type type) :
     _mm_freq = View::Unknown_Str;
     _mm_duty = View::Unknown_Str;
     _measure_en = true;
+    _is_double_click = false;
     _edge_hit = false;
     _transfer_started = false;
     _timer_cnt = 0;
@@ -998,7 +999,8 @@ void Viewport::onLogicMouseRelease(QMouseEvent *event)
     {
         case NO_ACTION:
         {
-            if (event->button() == Qt::LeftButton && _view.session().is_stopped_status()){
+            // The second click of a double click has done its work.
+            if (event->button() == Qt::LeftButton && _view.session().is_stopped_status() && !_is_double_click){
                 //priority 1
                 //try to quick scroll view...
                 int curX = event->pos().x();
@@ -1272,6 +1274,8 @@ void Viewport::mouseReleaseEvent(QMouseEvent *event)
     }
     */
 
+    _is_double_click = false;
+
     update(UpdateEventType::UPDATE_EV_MS_UP);
 }
 
@@ -1289,6 +1293,8 @@ void Viewport::mouseDoubleClickEvent(QMouseEvent *event)
 
     if (mode != DSO && event->button() == Qt::LeftButton)
         put_back_cursor();
+
+    _is_double_click = (event->button() == Qt::LeftButton);
 
     if (mode == LOGIC)
     {

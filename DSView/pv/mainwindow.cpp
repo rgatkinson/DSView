@@ -1799,7 +1799,9 @@ namespace pv
             _view->get_viewstatus()->setVisible(true);
     }
 
-    bool MainWindow::confirm_to_store_data()
+    // If the device came or went while the question was open, and the answer is No, this changes
+    // to the default device, and sets bSwitched.
+    bool MainWindow::confirm_to_store_data(bool *bSwitched)
     {   
         bool ret = false;
         _is_save_confirm_msg = true;       
@@ -1818,6 +1820,9 @@ namespace pv
                     _session->stop_capture();
 
                 _session->set_default_device();
+
+                if (bSwitched != NULL)
+                    *bSwitched = true;
             }
         }
 
@@ -2228,8 +2233,9 @@ namespace pv
                 }
 
                 int mode = _device_agent->get_work_mode();
+                bool bSwitched = false;
 
-                if (mode != DSO && confirm_to_store_data())
+                if (mode != DSO && confirm_to_store_data(&bSwitched))
                 {
                     _is_auto_switch_device = true;
 
@@ -2238,7 +2244,7 @@ namespace pv
 
                     on_save();
                 }
-                else
+                else if (!bSwitched)
                 {   
                     if (_session->is_working())
                         _session->stop_capture();
@@ -2277,11 +2283,13 @@ namespace pv
                     return;
                 }
 
-                if (confirm_to_store_data()){
+                bool bSwitched = false;
+
+                if (confirm_to_store_data(&bSwitched)){
                     _is_auto_switch_device = true;
                     on_save();
                 }
-                else{
+                else if (!bSwitched){
                     _session->set_default_device();
                 }
                 break;
@@ -2314,11 +2322,13 @@ namespace pv
                 {
                     _is_auto_switch_device = false;
 
-                    if (confirm_to_store_data()){
+                    bool bSwitched = false;
+
+                    if (confirm_to_store_data(&bSwitched)){
                         _is_auto_switch_device = true;
                         on_save();
                     }
-                    else{
+                    else if (!bSwitched){
                         _session->set_default_device();
                     }
                 }
@@ -2418,7 +2428,14 @@ namespace pv
 
     void MainWindow::delay_prop_msg(QString strMsg)
     {
-        _strMsg = strMsg;
+        // One that still waits must not get lost. An empty text means that none is wanted.
+        if (strMsg != "" && _strMsg != "" && !_strMsg.contains(strMsg)){
+            _strMsg += "\n\n" + strMsg;
+        }
+        else if (strMsg == "" || _strMsg == ""){
+            _strMsg = strMsg;
+        }
+
         if (_strMsg != ""){
             _delay_prop_msg_timer.Start(500);
         }
@@ -2429,7 +2446,9 @@ namespace pv
         _delay_prop_msg_timer.Stop();
 
         if (_strMsg != ""){
-            MsgBox::Show("", _strMsg, this, &_msg);
+            const QString strMsg = _strMsg;
+            _strMsg = "";
+            MsgBox::Show("", strMsg, this, &_msg);
             _msg = NULL;
         }            
     }

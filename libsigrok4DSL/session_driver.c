@@ -103,6 +103,7 @@ struct session_vdev
     int version;
     unzFile archive; // zip document
     int capfile;     // current inner file open status
+    int sample_bytes; // of all channels in a file of version 1: 2, or 1 in some
 
     void *buf;
     void *logic_buf;
@@ -179,8 +180,7 @@ static int trans_data(const struct sr_dev_inst *sdi)
     assert(vdev->logic_buf != NULL);
     assert(CHUNKSIZE % UNITLEN == 0);
 
-    // int bytes = ceil(vdev->num_probes / 8.0);
-    int bytes = 2;
+    const int bytes = vdev->sample_bytes;
     uint8_t *src_ptr = (uint8_t *)vdev->buf;
     uint64_t *dest_ptr = (uint64_t *)vdev->logic_buf;
     
@@ -404,7 +404,7 @@ static int receive_data(int fd, int revents, const struct sr_dev_inst *sdi)
                     logic.index = 0;
                 logic.order = vdev->cur_channel;
 
-                logic.length = ret / 16 * vdev->enabled_probes;
+                logic.length = ret / (vdev->sample_bytes * 8) * vdev->enabled_probes;
                 logic.data = vdev->logic_buf;
                 trans_data(sdi);
             }
@@ -1404,6 +1404,7 @@ static int dev_acquisition_start(struct sr_dev_inst *sdi, void *cb_data)
     struct sr_datafeed_packet packet;
     GSList *l;
     struct sr_channel *probe; 
+    unz_file_info64 file_info;
 
     assert(sdi);
     assert(sdi->priv);
@@ -1455,6 +1456,16 @@ static int dev_acquisition_start(struct sr_dev_inst *sdi, void *cb_data)
         }
         vdev->capfile = 1;
         vdev->cur_channel = vdev->num_probes - 1;
+
+        // Versions before 0.97 stored one byte for each sample if the device had only 8 channels in
+        // use. The header does not tell, but the size does.
+        vdev->sample_bytes = 2;
+        if (unzGetCurrentFileInfo64(vdev->archive, &file_info, NULL, 0, NULL, 0, NULL, 0) == UNZ_OK
+            && file_info.uncompressed_size >= vdev->total_samples / 4 * 3
+            && file_info.uncompressed_size <= vdev->total_samples / 4 * 5)
+        {
+            vdev->sample_bytes = 1;
+        }
     }
     else
     {
@@ -2281,7 +2292,7 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
     {
         if (sdi->mode == LOGIC)
         {
-            vdev->logic_buf = g_try_malloc0(CHUNKSIZE / 16 * vdev->num_probes);
+            vdev->logic_buf = g_try_malloc0(CHUNKSIZE / 8 * vdev->num_probes);
             if (vdev->logic_buf == NULL)
             {
                 sr_err("%s: vdev->logic_buf malloc failed", __func__);
