@@ -23,7 +23,6 @@
 
 #include "winnativewidget.h"
 #include <QApplication>
-#include <QDesktopWidget>
 #include <QScreen>
 #include <QGuiApplication>
 #include <QWindow>
@@ -36,6 +35,10 @@
 #include <qmath.h>
 #include <string.h>
 #include <winuser.h> 
+
+#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+#include <QDesktopWidget>
+#endif
 
 #include "log.h"
 #include "mainframe.h"
@@ -104,6 +107,14 @@ static bool InitCapturePowerEvent(HWND hWnd)
     }
 
     return true;
+}
+
+// The thickness of a sizable window's frame, which reaches past the screen's edges when the
+// window is maximized. Windows gives it whole to programs marked as made for older versions of
+// Windows, as MinGW marks them, but in two parts to newer ones, as MSVC marks them.
+static int GetSizeFrame(int metric)
+{
+    return GetSystemMetrics(metric) + GetSystemMetrics(SM_CXPADDEDBORDER);
 }
 
 static void UninitCapturePowerEvent()
@@ -256,13 +267,13 @@ LRESULT CALLBACK WinNativeWidget::WndProc(HWND hWnd, UINT message, WPARAM wParam
         case WM_KEYDOWN:
         { 
             //enable the hot key.
-            QKeyEvent keyEvent(QEvent::KeyPress, (int)wParam, 0);
+            QKeyEvent keyEvent(QEvent::KeyPress, (int)wParam, Qt::NoModifier);
             QApplication::sendEvent(self->_childWidget->GetBodyView(), &keyEvent);
             break;
         }
         case WM_KEYUP:
         {   
-            QKeyEvent keyEvent(QEvent::KeyRelease, (int)wParam, 0);
+            QKeyEvent keyEvent(QEvent::KeyRelease, (int)wParam, Qt::NoModifier);
             QApplication::sendEvent(self->_childWidget->GetBodyView(), &keyEvent);
             break;
         }
@@ -593,8 +604,8 @@ bool WinNativeWidget::getMonitorWorkArea(HMONITOR hMonitor, int *outWidth, int *
     
     RECT rc = GetMonitorArea(hMonitor, false);
     
-    int borderSizeX = GetSystemMetrics(SM_CXSIZEFRAME);
-    int borderSizeY = GetSystemMetrics(SM_CYSIZEFRAME);
+    int borderSizeX = GetSizeFrame(SM_CXSIZEFRAME);
+    int borderSizeY = GetSizeFrame(SM_CYSIZEFRAME);
     int workAreaWidth =  rc.right -  rc.left;
     int workAreaHeight =  rc.bottom -  rc.top;
     int maxWidth = workAreaWidth + borderSizeX * 2;
@@ -629,8 +640,8 @@ void WinNativeWidget::ResizeChild()
         int h = rc.bottom - rc.top;
   
         if (IsMaxsized()){
-            int borderSizeX = GetSystemMetrics(SM_CXSIZEFRAME) - 2;
-            int borderSizeY = GetSystemMetrics(SM_CYSIZEFRAME) - 2;
+            int borderSizeX = GetSizeFrame(SM_CXSIZEFRAME) - 2;
+            int borderSizeY = GetSizeFrame(SM_CYSIZEFRAME) - 2;
             x += borderSizeX;
             y += borderSizeY;
             w -= borderSizeX * 2;

@@ -39,7 +39,7 @@
 #endif
 
 #ifndef SM_CXPADDEDBORDER
-#define SM_CXPADDEDBORDER 105
+#define SM_CXPADDEDBORDER 92
 #endif
 
 

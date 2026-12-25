@@ -302,6 +302,14 @@ namespace pv
                 ret = false;
                 break;
             }
+            case SR_ERR_SAMPLERATE:
+            {
+                QString strMsg = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_FILE_SAMPLERATE_ERROR), 
+                    "The sample rate in the file is not valid!");
+                _callback->delay_prop_msg(strMsg);
+                ret = false;
+                break;
+            }
         }
 
         return ret;

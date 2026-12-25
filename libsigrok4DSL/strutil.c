@@ -59,32 +59,40 @@
  */
 SR_API char *sr_si_string_u64(uint64_t x, const char *unit)
 {
+	static const struct {
+		uint64_t size;
+		int num_decimals;
+		const char *prefix;
+	} scales[] = {
+		{SR_GHZ(1), 9, "G"},
+		{SR_MHZ(1), 6, "M"},
+		{SR_KHZ(1), 3, "k"},
+	};
+	char decimals[16]; /* The point, and at most nine digits. */
+	unsigned int i;
+	int len;
+
 	if (unit == NULL)
 		unit = "";
 
-    if ((x >= SR_GHZ(1)) && (x % SR_GHZ(1) == 0)) {
-        return g_strdup_printf("%llu G%s", (u64_t)(x / SR_GHZ(1)), unit);
-    } else if ((x >= SR_GHZ(1)) && (x % SR_GHZ(1) != 0)) {
-        return g_strdup_printf("%llu.%llu G%s",
-                       (u64_t)(x / SR_GHZ(1)), (u64_t)(x % SR_GHZ(1)), unit);
-    } else if ((x >= SR_MHZ(1)) && (x % SR_MHZ(1) == 0)) {
-        return g_strdup_printf("%llu M%s",
-                       (u64_t)(x / SR_MHZ(1)), unit);
-    } else if ((x >= SR_MHZ(1)) && (x % SR_MHZ(1) != 0)) {
-        return g_strdup_printf("%llu.%llu M%s",
-                    (u64_t)(x / SR_MHZ(1)), (u64_t)(x % SR_MHZ(1)), unit);
-    } else if ((x >= SR_KHZ(1)) && (x % SR_KHZ(1) == 0)) {
-        return g_strdup_printf("%llu k%s",
-                    (u64_t)(x / SR_KHZ(1)), unit);
-    } else if ((x >= SR_KHZ(1)) && (x % SR_KHZ(1) != 0)) {
-        return g_strdup_printf("%llu.%llu K%s",
-                    (u64_t)(x / SR_KHZ(1)), (u64_t)(x % SR_KHZ(1)), unit);
-    } else {
-        return g_strdup_printf("%llu %s", (u64_t)x, unit);
-    }
+	for (i = 0; i < G_N_ELEMENTS(scales); i++) {
+		if (x < scales[i].size)
+			continue;
 
-	sr_err("%s: Error creating SI units string.", __func__);
-	return NULL;
+		/* Zeros count at the start of the decimals, but not at the end. */
+		len = sprintf(decimals, ".%0*llu", scales[i].num_decimals,
+			      (u64_t)(x % scales[i].size));
+		while (decimals[len - 1] == '0')
+			len--;
+		if (decimals[len - 1] == '.')
+			len--;
+		decimals[len] = '\0';
+
+		return g_strdup_printf("%llu%s %s%s", (u64_t)(x / scales[i].size),
+				       decimals, scales[i].prefix, unit);
+	}
+
+	return g_strdup_printf("%llu %s", (u64_t)x, unit);
 }
 
 /**
@@ -92,7 +100,10 @@ SR_API char *sr_si_string_u64(uint64_t x, const char *unit)
  * in IEC units
  *
  * E.g. a value of 1024, with units set to "B", would be converted
- * to "1 kB", 16384 to "16 kB".
+ * to "1 kB", 16384 to "16 kB", 1536 would become "1.5 kB".
+ *
+ * The result is rounded to three decimals. In every unit that is about one of the
+ * next smaller unit: 0.001 GB is about 1 MB.
  *
  * @param x The value to convert.
  * @param unit The unit to append to the string, or NULL if the string
@@ -104,32 +115,47 @@ SR_API char *sr_si_string_u64(uint64_t x, const char *unit)
  */
 SR_API char *sr_iec_string_u64(uint64_t x, const char *unit)
 {
+    static const struct {
+        uint64_t size;
+        const char *prefix;
+    } scales[] = {
+        {SR_GB(1), "G"},
+        {SR_MB(1), "M"},
+        {SR_KB(1), "k"},
+    };
+    char decimals[8]; /* The point, and three digits. */
+    uint64_t size, thousandths;
+    unsigned int i;
+    int len;
+
     if (unit == NULL)
         unit = "";
 
-    if ((x >= SR_GB(1)) && (x % SR_GB(1) == 0)) {
-        return g_strdup_printf("%llu G%s", (u64_t)(x / SR_GB(1)), unit);
-    } else if ((x >= SR_GB(1)) && (x % SR_GB(1) != 0)) {
-        return g_strdup_printf("%llu.%llu G%s",
-                       (u64_t)(x / SR_GB(1)), (u64_t)(x % SR_GB(1)), unit);
-    } else if ((x >= SR_MB(1)) && (x % SR_MB(1) == 0)) {
-        return g_strdup_printf("%llu M%s",
-                       (u64_t)(x / SR_MB(1)), unit);
-    } else if ((x >= SR_MB(1)) && (x % SR_MB(1) != 0)) {
-        return g_strdup_printf("%llu.%llu M%s",
-                    (u64_t)(x / SR_MB(1)), (u64_t)(x % SR_MB(1)), unit);
-    } else if ((x >= SR_KB(1)) && (x % SR_KB(1) == 0)) {
-        return g_strdup_printf("%llu k%s",
-                    (u64_t)(x / SR_KB(1)), unit);
-    } else if ((x >= SR_KB(1)) && (x % SR_KB(1) != 0)) {
-        return g_strdup_printf("%llu.%llu K%s",
-                    (u64_t)(x / SR_KB(1)), (u64_t)(x % SR_KB(1)), unit);
-    } else {
-        return g_strdup_printf("%llu %s", (u64_t)x, unit);
+    for (i = 0; i < G_N_ELEMENTS(scales); i++) {
+        size = scales[i].size;
+        if (x < size)
+            continue;
+
+        thousandths = x / size * 1000 + (x % size * 1000 + size / 2) / size;
+        if (thousandths == 1024 * 1000 && i > 0) {
+            /* Rounded up to 1024 M, which is 1 G. */
+            thousandths = 1000;
+            i--;
+        }
+
+        /* Zeros count at the start of the decimals, but not at the end. */
+        len = sprintf(decimals, ".%03d", (int)(thousandths % 1000));
+        while (decimals[len - 1] == '0')
+            len--;
+        if (decimals[len - 1] == '.')
+            len--;
+        decimals[len] = '\0';
+
+        return g_strdup_printf("%llu%s %s%s", (u64_t)(thousandths / 1000),
+                               decimals, scales[i].prefix, unit);
     }
 
-    sr_err("%s: Error creating SI units string.", __func__);
-    return NULL;
+    return g_strdup_printf("%llu %s", (u64_t)x, unit);
 }
 
 /**
@@ -297,11 +323,12 @@ SR_API char *sr_voltage_string(uint64_t v_p, uint64_t v_q)
  * Convert a "natural" string representation of a size value to uint64_t.
  *
  * E.g. a value of "3k" or "3 K" would be converted to 3000, a value
- * of "15M" would be converted to 15000000.
+ * of "15M" would be converted to 15000000, "2.5M" would become 2500000.
  *
  * Value representations other than decimal (such as hex or octal) are not
  * supported. Only 'k' (kilo), 'm' (mega), 'g' (giga) suffixes are supported.
  * Spaces (but not other whitespace) between value and suffix are allowed.
+ * The size must be a whole number: "1.5" and "1.0005k" are errors.
  *
  * @param sizestring A string containing a (decimal) size value.
  * @param size Pointer to uint64_t which will contain the string's size value.
@@ -310,10 +337,20 @@ SR_API char *sr_voltage_string(uint64_t v_p, uint64_t v_q)
  */
 SR_API int sr_parse_sizestring(const char *sizestring, uint64_t *size)
 {
-	int multiplier, done;
+	int multiplier, done, place;
+	const char *decimals;
 	char *s;
 
 	*size = strtoull(sizestring, &s, 10);
+
+	/* The suffix says what the decimals are worth, so step over them for now. */
+	decimals = "";
+	if (s[0] == '.' && g_ascii_isdigit(s[1])) {
+		decimals = ++s;
+		while (g_ascii_isdigit(*s))
+			s++;
+	}
+
 	multiplier = 0;
 	done = FALSE;
 	while (s && *s && multiplier == 0 && !done) {
@@ -340,6 +377,13 @@ SR_API int sr_parse_sizestring(const char *sizestring, uint64_t *size)
 	}
 	if (multiplier > 0)
 		*size *= multiplier;
+
+	/* Add them in whole numbers: in floating point, "0.000249 M" would come to 248. */
+	for (place = multiplier / 10; g_ascii_isdigit(*decimals); decimals++, place /= 10) {
+		if (place == 0 && *decimals != '0')
+			return SR_ERR;
+		*size += (uint64_t)(*decimals - '0') * place;
+	}
 
 	if (*s && strcasecmp(s, "Hz"))
 		return SR_ERR;

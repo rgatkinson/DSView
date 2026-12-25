@@ -29,6 +29,12 @@
 
 #define SHADOW_BORDER_WIDTH 11
 
+#if QT_VERSION >= QT_VERSION_CHECK(6,0,0)
+typedef qintptr *MESSAGE_RESULT_PTR;
+#else
+typedef long *MESSAGE_RESULT_PTR;
+#endif
+
 namespace pv {
 
 class IShadowCallback
@@ -69,7 +75,7 @@ private slots:
     void onCheckForeWindow();
 
 private:
-    bool nativeEvent(const QByteArray &eventType, void *message, long *result) override; 
+    bool nativeEvent(const QByteArray &eventType, void *message, MESSAGE_RESULT_PTR result) override; 
     void paintEvent(QPaintEvent *event) override;
  
     QWidget     *m_parent;

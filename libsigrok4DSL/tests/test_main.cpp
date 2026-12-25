@@ -1,6 +1,8 @@
 
 #include <libsigrok.h>
+extern "C" {
 #include "../log.h"
+}
 #include <stdio.h>
 #include <QDebug>
 #include <log/xlog.h>
@@ -56,12 +58,12 @@ int main()
 
     xlog_add_receiver(log_ctx, print_log, 0);
 
-    sr_lib_init();    
+    ds_lib_init();    
 
     thread t1(ctrl);
     t1.join();    
     
-    sr_lib_exit();
+    ds_lib_exit();
     qDebug()<<"exit.";
 
     return 0;

@@ -1018,7 +1018,8 @@ void TriggerDock::on_serial_value_changed(const QString &v)
 
     if (s != "" && s.indexOf("x") == -1)
     { 
-        char *buf = s.toLocal8Bit().data();
+        QByteArray bytes = s.toLocal8Bit();
+        char *buf = bytes.data();
         int len = s.length();
         unsigned long val = 0;
 
@@ -1054,7 +1055,8 @@ void TriggerDock::on_serial_hex_changed()
             s = "0" + s;
         }
         
-        const char *str = s.toLocal8Bit().data();
+        QByteArray bytes = s.toLocal8Bit();
+        const char *str = bytes.data();
         char *endptr = NULL;
         unsigned long val = strtoul(str, &endptr, 16);
         char buffer[18];

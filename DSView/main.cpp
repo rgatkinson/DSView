@@ -146,6 +146,12 @@ int main(int argc, char *argv[])
 bool bHighScale = true;
 
 #ifdef _WIN32
+#if QT_VERSION >= QT_VERSION_CHECK(6,0,0)
+	// Qt 6 always scales, by fractions too, unless it is told otherwise before there is an
+	// application object. Do as Qt 5 does: look at the screen unscaled, and then, below, scale by
+	// whole numbers, which the code around the native window counts on.
+	qputenv("QT_ENABLE_HIGHDPI_SCALING", "0");
+#endif
 	int argc1 = 0;
  	QApplication *a1 = new QApplication(argc1, NULL);
 	float sk = QGuiApplication::primaryScreen()->logicalDotsPerInch() / 96;
@@ -158,6 +164,15 @@ bool bHighScale = true;
         QApplication::setAttribute(Qt::AA_UseHighDpiPixmaps);
 		bHighScale = false;
 	} 
+#if QT_VERSION >= QT_VERSION_CHECK(6,0,0)
+	if (bHighScale){
+		qunsetenv("QT_ENABLE_HIGHDPI_SCALING");
+	}
+	// Not before: deleting an application object resets this.
+	QGuiApplication::setHighDpiScaleFactorRoundingPolicy(Qt::HighDpiScaleFactorRoundingPolicy::Round);
+	// Where that rounds up, make the text as large as the rest, not smaller.
+	qputenv("QT_DPI_ADJUSTMENT_POLICY", "AdjustUpOnly");
+#endif
 #endif
 	if (bHighScale){
 		QApplication::setAttribute(Qt::AA_EnableHighDpiScaling);

@@ -43,6 +43,7 @@ extern struct sr_session *session;
 extern SR_PRIV struct sr_dev_driver session_driver;
 
 static int sr_load_virtual_device_session(struct sr_dev_inst *sdi);
+static int dev_close(struct sr_dev_inst *sdi);
 
 static uint64_t samplerates[1];
 static uint64_t samplecounts[1];
@@ -337,6 +338,9 @@ static int receive_data(int fd, int revents, const struct sr_dev_inst *sdi)
                 dso.mq = SR_MQ_VOLTAGE;
                 dso.unit = SR_UNIT_VOLT;
                 dso.mqflags = SR_MQFLAG_AC;
+                dso.samplerate_tog = FALSE;
+                dso.trig_flag = FALSE; // Not known from the file.
+                dso.trig_ch = 0;
             }
             else if (sdi->mode == ANALOG)
             {
@@ -345,6 +349,7 @@ static int receive_data(int fd, int revents, const struct sr_dev_inst *sdi)
                 analog.probes = sdi->channels;
                 analog.num_samples = ret / vdev->num_probes / ((vdev->unit_bits + 7) / 8);
                 analog.unit_bits = vdev->unit_bits;
+                analog.unit_pitch = 1; // Every sample is valid.
                 analog.mq = SR_MQ_VOLTAGE;
                 analog.unit = SR_UNIT_VOLT;
                 analog.mqflags = SR_MQFLAG_AC;
@@ -681,6 +686,9 @@ static int receive_data_logic_dso_v2(int fd, int revents, const struct sr_dev_in
             dso.mq = SR_MQ_VOLTAGE;
             dso.unit = SR_UNIT_VOLT;
             dso.mqflags = SR_MQFLAG_AC; 
+            dso.samplerate_tog = FALSE;
+            dso.trig_flag = FALSE; // Not known from the file.
+            dso.trig_ch = 0;
             dso.num_samples = pack_buffer->post_write_len / chan_num;
             dso.data = pack_buffer->post_buf;
         }
@@ -773,6 +781,9 @@ static int dev_open(struct sr_dev_inst *sdi)
     if (ret != SR_OK)
     {
         sr_err("Error!Load session file failed.");
+        // Close it again, or the next try would take the half loaded file for an open one.
+        dev_close(sdi);
+        ds_set_last_error(ret);
         return ret;
     }
 
@@ -1438,6 +1449,7 @@ static int dev_acquisition_start(struct sr_dev_inst *sdi, void *cb_data)
     if (vdev->trig_pos != 0)
     {
         struct ds_trigger_pos session_trigger;
+        session_trigger.status = 0x01; // Triggered, or the position would be ignored.
         if (sdi->mode == DSO)
             session_trigger.real_pos = vdev->trig_pos * vdev->enabled_probes / vdev->num_probes;
         else
@@ -1459,6 +1471,42 @@ static int dev_acquisition_start(struct sr_dev_inst *sdi, void *cb_data)
     return SR_OK;
 }
 
+/**
+ * Get the samplerate from the header of a session file.
+ * It is an error if there is none, if it can't be read, or if it is zero.
+ */
+static int read_samplerate(GKeyFile *kf, const char *filename, uint64_t *samplerate)
+{
+    char **sections, *val;
+    int i, ret;
+
+    val = NULL;
+    sections = g_key_file_get_groups(kf, NULL);
+    for (i = 0; sections[i] && val == NULL; i++)
+    {
+        if (strncmp(sections[i], "header", 6) == 0)
+        {
+            val = g_key_file_get_string(kf, sections[i], "samplerate", NULL);
+        }
+    }
+    g_strfreev(sections);
+
+    ret = SR_OK;
+    if (val == NULL)
+    {
+        sr_err("No samplerate in the header, %s", filename);
+        ret = SR_ERR_SAMPLERATE;
+    }
+    else if (sr_parse_sizestring(val, samplerate) != SR_OK || *samplerate == 0)
+    {
+        sr_err("Invalid samplerate in the header:'%s', %s", val, filename);
+        ret = SR_ERR_SAMPLERATE;
+    }
+    g_free(val);
+
+    return ret;
+}
+
 SR_PRIV int sr_new_virtual_device(const char *filename, struct sr_dev_inst **out_di)
 {
     struct sr_dev_inst *sdi; 
@@ -1469,6 +1517,7 @@ SR_PRIV int sr_new_virtual_device(const char *filename, struct sr_dev_inst **out
     unzFile archive;
     unz_file_info64 fileInfo;
     char szFilePath[15];
+    uint64_t samplerate;
     int i, j;
 
     archive = NULL;
@@ -1533,6 +1582,14 @@ SR_PRIV int sr_new_virtual_device(const char *filename, struct sr_dev_inst **out
     {
         sr_err("Failed to parse metadata.");
         return SR_ERR;
+    }
+
+    // Refuse the file now, before it is a device that replaces the current one.
+    if (read_samplerate(kf, filename, &samplerate) != SR_OK)
+    {
+        g_key_file_free(kf);
+        g_free(metafile);
+        return SR_ERR_SAMPLERATE;
     }
 
     // Get mode value.
@@ -1652,6 +1709,16 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
         return SR_ERR;
     }
 
+    // The file may have changed since sr_new_virtual_device() read it.
+    if (read_samplerate(kf, sdi->path, &tmp_u64) != SR_OK)
+    {
+        g_key_file_free(kf);
+        g_free(metafile);
+        return SR_ERR_SAMPLERATE;
+    }
+    sdi->driver->config_set(SR_CONF_SAMPLERATE,
+                            g_variant_new_uint64(tmp_u64), sdi, NULL, NULL);
+
     devcnt = 0;
     sections = g_key_file_get_groups(kf, NULL);
 
@@ -1689,12 +1756,6 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                 {
                     sdi->driver->config_set(SR_CONF_FILE_VERSION,
                                             g_variant_new_int16(version), sdi, NULL, NULL);
-                }
-                else if (!strcmp(keys[j], "samplerate"))
-                {
-                    sr_parse_sizestring(val, &tmp_u64);
-                    sdi->driver->config_set(SR_CONF_SAMPLERATE,
-                                            g_variant_new_uint64(tmp_u64), sdi, NULL, NULL);
                 }
                 else if (!strcmp(keys[j], "total samples"))
                 {
@@ -1772,7 +1833,6 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                             if (!(probe = sr_channel_new(p, channel_type, FALSE, probename)))
                             {
                                 sr_err("%s: create channel failed", __func__);
-                                sr_dev_inst_free(sdi); 
                                 return SR_ERR;
                             }
 
@@ -1797,7 +1857,6 @@ static int sr_load_virtual_device_session(struct sr_dev_inst *sdi)
                         if (!(probe = sr_channel_new(tmp_u64, channel_type, TRUE, val)))
                         {
                             sr_err("%s: create channel failed", __func__);
-                            sr_dev_inst_free(sdi);
                             return SR_ERR;
                         }
 

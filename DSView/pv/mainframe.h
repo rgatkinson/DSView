@@ -31,8 +31,12 @@
 #include <QRect>
 
 #ifdef _WIN32
+#if QT_VERSION >= QT_VERSION_CHECK(6,0,0)
+#include "wintaskbarbutton.h" // Qt 6 has no QtWinExtras, where these classes were.
+#else
 #include <QWinTaskbarButton>
 #include <QWinTaskbarProgress>
+#endif
 #endif
 
 #include "toolbars/titlebar.h"

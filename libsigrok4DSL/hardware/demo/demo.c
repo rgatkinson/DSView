@@ -46,7 +46,7 @@ static GTimer *packet_interval = NULL;
 static GTimer *run_time = NULL;
 static int max_probe_num = 0;
 static uint64_t packet_num;
-static void *logic_post_buf = NULL;
+static uint8_t *logic_post_buf = NULL;
 
 /* Message logging helpers with subsystem-specific prefix string. */
 
@@ -2276,6 +2276,9 @@ static int receive_data_dso(int fd, int revents, const struct sr_dev_inst *sdi)
         dso.mq = SR_MQ_VOLTAGE;
         dso.unit = SR_UNIT_VOLT;
         dso.mqflags = SR_MQFLAG_AC;
+        dso.samplerate_tog = FALSE;
+        dso.trig_flag = FALSE; // The demo has no trigger.
+        dso.trig_ch = 0;
         dso.num_samples = pack_buffer->post_len / chan_num;
         if (vdev->instant){
             dso.data = pack_buffer->post_buf+vdev->post_data_len;
@@ -2477,6 +2480,7 @@ static int receive_data_analog(int fd, int revents, const struct sr_dev_inst *sd
     analog.probes = sdi->channels;
     analog.num_samples = vdev->packet_len / vdev->num_probes;
     analog.unit_bits = vdev->unit_bits;
+    analog.unit_pitch = 1; // Every sample is valid.
     analog.mq = SR_MQ_VOLTAGE;
     analog.unit = SR_UNIT_VOLT;
     analog.mqflags = SR_MQFLAG_AC;

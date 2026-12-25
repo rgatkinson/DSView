@@ -59,3 +59,13 @@ qtpro5
 win32x
 qrc_*
 install_manifest.txt
+
+# Visual Studio (DSView.sln)
+/.vs/
+/bin/
+/obj/
+*.vcxproj.user
+# The libraries vcpkg builds, from vcpkg.json
+/vcpkg_installed/
+# This machine's settings (QtDir)
+/DSView.local.props

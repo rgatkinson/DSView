@@ -182,10 +182,10 @@ struct session_vdev
     uint16_t samplerates_min_index;
     uint16_t samplerates_max_index;
     uint8_t sample_generator;
-    void        *data_buf;
+    uint8_t     *data_buf;
     uint64_t    data_buf_len;
     
-    void *analog_post_buf;
+    uint8_t *analog_post_buf;
     uint64_t analog_post_buf_len;
     uint64_t analog_read_pos;
 
@@ -239,7 +239,7 @@ struct session_vdev
 
 struct session_packet_buffer
 {
-    void       *post_buf;
+    uint8_t    *post_buf;
     uint64_t    post_buf_len;
     uint64_t    post_len; 
     

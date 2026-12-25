@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <check.h>
 #include <libsigrok.h>
+#include "../libsigrok-internal.h"
 #include "lib.h"
 
 struct sr_context *sr_ctx;

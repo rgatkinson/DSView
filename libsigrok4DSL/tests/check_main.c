@@ -24,6 +24,7 @@
 
 Suite *suite_core(void);
 Suite *suite_strutil(void);
+Suite *suite_session_file(void);
 Suite *suite_driver_all(void);
 
 int main(void)
@@ -38,6 +39,7 @@ int main(void)
 	/* Add all testsuites to the master suite. */
 	srunner_add_suite(srunner, suite_core());
 	srunner_add_suite(srunner, suite_strutil());
+	srunner_add_suite(srunner, suite_session_file());
 	srunner_add_suite(srunner, suite_driver_all());
 
 	srunner_run_all(srunner, CK_VERBOSE);

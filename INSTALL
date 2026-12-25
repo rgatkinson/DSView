@@ -25,6 +25,8 @@ Requirements
 Building and installing
 -----------------------
 
+On Windows, with Visual Studio: see msvc/ReadMe.md. What follows is for other systems.
+
 Step1: Installing the requirements:
 please check your respective distro's package manager tool if you use other distros
 

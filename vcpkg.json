@@ -1,0 +1,20 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "$comment": "The libraries DSView.sln gets from vcpkg. See msvc/ReadMe.md, which also says how to move the baseline.",
+  "name": "dsview",
+  "builtin-baseline": "6ade29bbd5a4c7e99439ec52adbc63c073953a57",
+  "dependencies": [
+    "boost-bind",
+    "boost-container-hash",
+    "boost-function",
+    "boost-optional",
+    "check",
+    "dirent",
+    "fftw3",
+    "getopt-win32",
+    "glib",
+    "libusb",
+    "pthreads",
+    "zlib"
+  ]
+}

@@ -393,5 +393,9 @@
     {
         "id": "IDS_MSG_NO_DECODED_RESULT",
         "text": "无可导出的数据!"
+    },
+    {
+        "id": "IDS_MSG_FILE_SAMPLERATE_ERROR",
+        "text": "文件中的采样率无效!"
     }
 ]

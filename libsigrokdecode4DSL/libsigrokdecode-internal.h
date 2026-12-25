@@ -25,9 +25,23 @@
 /* Use the stable ABI subset as per PEP 384. */
 #define Py_LIMITED_API 0x03020000
 
+#if defined(_MSC_VER) && defined(_DEBUG)
+/* With _DEBUG, Python.h takes the debug build of Python, which few installations have. */
+#undef _DEBUG
 #include <Python.h> /* First, so we avoid a _POSIX_C_SOURCE warning. */
+#define _DEBUG 1
+#else
+#include <Python.h> /* First, so we avoid a _POSIX_C_SOURCE warning. */
+#endif
 #include "libsigrokdecode.h"
 #include <structmember.h>
+
+#if defined(_MSC_VER) && !defined(_SSIZE_T_DEFINED)
+/* MSVC has this type under another name only. */
+#define _SSIZE_T_DEFINED
+#include <basetsd.h>
+typedef SSIZE_T ssize_t;
+#endif
 
 #define safe_free(p) if((p)){free((p)); (p) = NULL;}
 

@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <check.h>
 #include <libsigrok.h>
+#include "../libsigrok-internal.h"
 
 /*
  * Check various basic init related things.
@@ -140,8 +141,7 @@ START_TEST(test_init_null)
 {
 	int ret;
 
-        ret = sr_log_loglevel_set(SR_LOG_NONE);
-        fail_unless(ret == SR_OK, "sr_log_loglevel_set() failed: %d.", ret);
+        ds_log_level(XLOG_LEVEL_NONE);
 
 	ret = sr_init(NULL);
 	fail_unless(ret != SR_OK, "sr_init(NULL) should have failed.");
@@ -153,8 +153,7 @@ START_TEST(test_exit_null)
 {
 	int ret;
 
-        ret = sr_log_loglevel_set(SR_LOG_NONE);
-        fail_unless(ret == SR_OK, "sr_log_loglevel_set() failed: %d.", ret);
+        ds_log_level(XLOG_LEVEL_NONE);
 
 	ret = sr_exit(NULL);
 	fail_unless(ret != SR_OK, "sr_exit(NULL) should have failed.");

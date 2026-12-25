@@ -189,6 +189,11 @@ namespace pv
 
 
         setIconSize(QSize(40, 40));
+        // The toolbars too: since Qt 6.8, a new style sheet makes them forget the window's size.
+        _sampling_bar->setIconSize(iconSize());
+        _trig_bar->setIconSize(iconSize());
+        _file_bar->setIconSize(iconSize());
+        _logo_bar->setIconSize(iconSize());
         addToolBar(_sampling_bar);
         addToolBar(_trig_bar);
         addToolBar(_file_bar);
@@ -343,20 +348,26 @@ namespace pv
 
     void MainWindow::on_load_file(QString file_name)
     {
-        try
-        {
-            if (_device_agent->is_hardware()){
-                save_config();
-            }
-
-            _session->set_file(file_name);
+        if (_device_agent->is_hardware()){
+            save_config();
         }
-        catch (QString e)
+
+        if (_session->set_file(file_name) == false)
         {   
-            QString strMsg(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_FAIL_TO_LOAD), "Failed to load "));
-            strMsg += file_name;
-            MsgBox::Show(strMsg);
-            _session->set_default_device();
+            QString strMsg(L_S(STR_PAGE_MSG, S_ID(IDS_MSG_FAIL_TO_LOAD), "Failed to load"));
+            strMsg += " " + file_name;
+
+            QString strReason;
+            if (ds_get_last_error() == SR_ERR_SAMPLERATE){
+                strReason = L_S(STR_PAGE_MSG, S_ID(IDS_MSG_FILE_SAMPLERATE_ERROR), 
+                    "The sample rate in the file is not valid!");
+            }
+            MsgBox::Show("", strMsg, strReason, NULL, NULL);
+
+            // The current device stays, but when the program starts, there is none yet.
+            if (_device_agent->have_instance() == false){
+                _session->set_default_device();
+            }
         }
     }
 
@@ -541,7 +552,7 @@ namespace pv
 
 #ifdef _WIN32 
     #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-        QPixmap pixmap = QGuiApplication::primaryScreen()->grabWindow(QApplication::desktop->winId(), x, y, w, h);
+        QPixmap pixmap = parentWidget()->grab(); // Qt 6's name for QPixmap::grabWidget().
     #else
         QPixmap pixmap = QPixmap::grabWidget(parentWidget());
     #endif
@@ -904,7 +915,8 @@ namespace pv
                         id = sessionObj[info->name].toInt();
                     }
                     else{
-                        const char *fd_key = sessionObj[info->name].toString().toLocal8Bit().data();
+                        QByteArray bytes = sessionObj[info->name].toString().toLocal8Bit();
+                        const char *fd_key = bytes.data();
                         id = ds_dsl_option_value_to_code(conf_dev_mode, info->key, fd_key);
                         if (id == -1){
                             dsv_err("Convert failed, key:\"%s\", value:\"%s\""

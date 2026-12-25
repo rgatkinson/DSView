@@ -28,18 +28,16 @@
 #include <QTextCodec>
 #endif 
 
-#ifdef _WIN32
-#include <QTextCodec>
-#endif
-
 namespace pv{
 namespace encoding{
 
     void init()
     {
-#ifdef _WIN32
+#if defined(_WIN32) && QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
      QTextCodec::setCodecForLocale(QTextCodec::codecForName("UTF-8"));
 #endif
+     // Qt 6 has no such setting: toLocal8Bit() and fromLocal8Bit() use the process's code page,
+     // which must be UTF-8 already. On Windows, DSView.exe's manifest makes it so.
     }
 
     void set_utf8(QTextStream &stream)

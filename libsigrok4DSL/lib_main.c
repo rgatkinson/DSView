@@ -554,6 +554,7 @@ SR_API int ds_device_from_file(const char *file_path)
 	ret = sr_new_virtual_device(file_path, &dev);
 
 	if (ret != SR_OK){
+		lib_ctx.last_error = ret;
 		return ret;
 	}
 

@@ -758,8 +758,12 @@ SRD_PRIV int srd_inst_start(struct srd_decoder_inst *di, char **error)
  *
  * @private
  */
+#ifdef _MSC_VER
+static __forceinline gboolean sample_matches(uint8_t old_sample, uint8_t sample, struct srd_term *term)
+#else
 __attribute__((always_inline))
 static inline gboolean sample_matches(uint8_t old_sample, uint8_t sample, struct srd_term *term)
+#endif
 {
 	/* Caller ensures term != NULL. */
 
