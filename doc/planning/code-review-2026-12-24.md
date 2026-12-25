@@ -30,7 +30,7 @@ Every finding of a review of all C, C++ and Python sources and build files at co
 - Every finding has been worked on. For the four that are open or only partly fixed, the status
   line says what is missing, mostly a try with a real device.
 - 130 more bugs turned up on the way. They are listed under "Found while fixing"; 121 of them
-  are fixed.
+  are fixed, and one, N105, turned out not to be a bug of DSView.
 - The work is in three parts, all of 2026-12-24 and 2026-12-25:
   1. Commit `75dadc07`: 653 findings and 90 of the other bugs, and the tests.
   2. Commit `c21ef236`: 3 more findings and 30 more of the other bugs, among them the two that
@@ -6639,10 +6639,12 @@ those at the time.
   - *Status:* The panel is built anew only in the logic analyzer mode, the only one in which
     another pattern brings other channels. There is no test for this one.
 
-- **N105** `DSView/pv/dialogs/decoderoptionsdlg.cpp:1` (open)
+- **N105** `DSView/pv/dialogs/decoderoptionsdlg.cpp:1` (**no change needed**)
   Each opening of the decoder options leaves about 20 KB behind.
-  - *Status:* In a Debug build it was about 7 KB each time, in some 25 pieces. Where they come
-    from was not found.
+  - *Status:* It is not DSView's. Qt keeps what it works out from the style sheet for some
+    widgets, and a small program with nothing but Qt 6.10.3 and the same style sheet does the
+    same. The memory is used again: in a Release build it is 0.5 MB after 100 openings, and no
+    more after 500.
 
 - **N106** `libsigrok4DSL/hardware/DSL/dsl.c:2443` (**fixed**)
   In oscilloscope and data acquisition mode a length is used without being set (2452 too). The
