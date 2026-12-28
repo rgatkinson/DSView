@@ -53,6 +53,11 @@ runs: the device gets 2 seconds to react to the stop. Before 2026-12-28 such a c
 on for ever. That is fixed, but tested only with the fake device. So a script that runs by
 itself should still have a time limit of its own. The device may have to be plugged in again.
 
+**USB 2 is enough, but slower.** The device records into its own memory, so rates and lengths
+are the same on USB 2 and USB 3. Only fetching the samples takes longer: the largest captures
+took 8 s in all, and 3 s on USB 3. A cable without the five contacts at the back of its USB-A
+plug is one for USB 2.
+
 **To choose between analyzers,** a client can read `Modes` in `list --json`: for so many
 channels, the rates and the number of samples. With fewer channels there can be more samples.
 

@@ -380,6 +380,41 @@ changes one line at a time. So for each capture it was known what every sample h
 - **The start takes 0.2 s, but up to 0.8 s was seen** while the computer was busy. A script
   that makes a short signal has to wait for "Starting capture...", and a moment more.
 
+### What USB 2 changes
+
+Measured on 2026-12-28, with the same device and signals, on a USB 2 cable in a port of the
+computer itself. **For `DSCapture`, only the time to fetch the samples:** the device records
+into its own memory first, whatever the link.
+
+| Capture, with no line changing | USB 3 | USB 2 |
+|---|---|---|
+| 10,000 samples of 16 channels | 0.44 s | 0.64 s |
+| 20 million samples of 16 channels, 40 MB | 0.87 s | 1.7 s |
+| 50 million samples of 16 channels, 100 MB | 1.5 s | 3.5 s |
+| The full depth, 266 MB: 16 channels at 500 MS/s | 3.2 s | 8.3 s |
+| The full depth, 266 MB: 8 channels at 1 GS/s | 3.4 s | 8.3 s |
+| Speed of fetching | 399 MB/s | 49 MB/s |
+
+The times are from the start of the program to its end. Lines that change make the files
+longer, and take more time on both.
+
+- **The same on both:** the rates, up to 1 GS/s, the numbers of samples that `list --json`
+  gives, and the triggers. On USB 2 all 15 tests with the device pass, and 150 of 150 random
+  captures were right. At the full depth no sample was lost.
+- **`--timeout` needs no more time on USB 2:** it doesn't count the fetching. A script's own
+  time limit has to allow for it.
+
+**Stream mode is where USB 2 limits.** `DSView` has it, and `DSCapture` doesn't. It sends the
+samples while it takes them, so the link has to keep up. These are the driver's limits, not
+measured:
+
+| Channels | USB 3 | USB 2 |
+|---|---|---|
+| 16 | 125 MS/s | 20 MS/s |
+| 12 | 250 MS/s | 25 MS/s |
+| 6 | 500 MS/s | 50 MS/s |
+| 3 | 1 GS/s | 100 MS/s |
+
 ### Still to measure
 
 - **The long USB 3 cable again,** to see that the fix above works. Put off on 2026-12-28. It is
