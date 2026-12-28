@@ -49,10 +49,14 @@ struct dslc_info {
     uint64_t top_rate;     /* the highest rate of all, for the first channels only */
 };
 
-/* What can be had with channels 0 to channels - 1. With fewer of them there can be more samples. */
+/*
+ * What can be had with channels 0 to channels - 1. With fewer of them there can be more samples.
+ * With stream, the samples come to the computer while they are taken, and don't have to fit into
+ * the device's memory. The channels can then be any, but no more than that many.
+ */
 struct dslc_mode {
     int32_t channels;
-    int32_t reserved;
+    int32_t stream;
     uint64_t min_rate;
     uint64_t max_rate;
     uint64_t max_pre;
@@ -75,6 +79,9 @@ struct dslc_request {
     double threshold;       /* volts; below 0: leave it */
     int32_t filter;         /* ignore pulses of one sample */
     uint32_t timeout_ms;    /* from the start until the device has all samples; 0: none */
+    int32_t stream;         /* see dslc_mode */
+    int32_t reserved;
+    uint64_t memory;        /* with stream: bytes for the samples that wait for the disk; 0: it chooses */
 };
 
 struct dslc_result {
@@ -84,7 +91,12 @@ struct dslc_result {
     int32_t timed_out;
     int32_t cancelled;
     int32_t trigger_not_found; /* it is not in the samples; the device's position was taken */
-    int32_t overflow;          /* samples were lost */
+    int32_t overflow;          /* samples were lost: with stream, that is an error */
+    int32_t stopped;           /* dslc_finish() ended it before all samples were there */
+    int32_t reserved;
+    uint64_t count;            /* samples there are, those before the trigger and the fill included */
+    uint64_t on_disk;          /* with stream: bytes that went to the temporary file */
+    uint64_t in_memory;        /* and the most that waited for the disk */
 };
 
 /* Starts the library. The folder has the files for the FPGA. log_file may be NULL. */
@@ -104,15 +116,19 @@ DSLC_API void dslc_close(void);
 
 DSLC_API int dslc_get_info(struct dslc_info *info);
 /* These two return how many there are, and store up to max of them. The modes begin with the one
- * that has the most channels, the rates with the lowest. */
+ * that has the most channels, and those that stream come last. The rates begin with the lowest. */
 DSLC_API int dslc_get_modes(struct dslc_mode *modes, int max);
-DSLC_API int dslc_get_rates(uint32_t channels, uint64_t *rates, int max);
-DSLC_API int dslc_get_limits(uint32_t channels, uint64_t rate, struct dslc_limits *limits);
+DSLC_API int dslc_get_rates(uint32_t channels, int stream, uint64_t *rates, int max);
+DSLC_API int dslc_get_limits(uint32_t channels, uint64_t rate, int stream, struct dslc_limits *limits);
 
 /* Takes a capture, and returns when it is over. The result is also filled in after an error. */
 DSLC_API int dslc_capture(const struct dslc_request *request, struct dslc_result *result);
-/* Ends a capture under way, or the next one at once. From any thread. */
+/* Ends a capture under way, or the next one at once. From any thread. Both of these hold until
+ * dslc_start(). */
 DSLC_API void dslc_cancel(void);
+/* The same, but if the capture streams and has its trigger, the samples that are there are kept,
+ * and the capture has worked. */
+DSLC_API void dslc_finish(void);
 
 /* The samples of the last capture, one byte each, 0 or 1. Sample 0 is the first before the trigger. */
 DSLC_API int dslc_read_samples(int channel, uint64_t first, int count, uint8_t *levels);

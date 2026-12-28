@@ -14,6 +14,7 @@
 #include "fake_usb.h"
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define NS 1000ULL
 #define US 1000000ULL
 #define MS 1000000000ULL
@@ -178,7 +179,7 @@ END_TEST
 START_TEST(knows_the_limits)
 {
     struct dslc_info info;
-    struct dslc_mode modes[4];
+    struct dslc_mode modes[8];
     struct dslc_limits limits;
     uint64_t rates[64];
     int i, count;
@@ -191,22 +192,23 @@ START_TEST(knows_the_limits)
     ck_assert(info.top_rate == 1000 * MHZ);
     ck_assert_int_eq(info.has_threshold, 1);
 
-    ck_assert_int_eq(dslc_get_modes(modes, 4), 2);
+    ck_assert_int_eq(dslc_get_modes(modes, 8), 6);
+    ck_assert(!modes[0].stream && !modes[1].stream && modes[2].stream && modes[5].stream);
     ck_assert(modes[0].channels == 16 && modes[0].min_rate == MHZ && modes[0].max_rate == 500 * MHZ);
     ck_assert(modes[1].channels == 8 && modes[1].min_rate == MHZ && modes[1].max_rate == 1000 * MHZ);
     ck_assert(modes[0].max_total > 132000000 && modes[0].max_total < 1 << 27);
 
-    count = dslc_get_rates(0xffff, rates, 64);
+    count = dslc_get_rates(0xffff, 0, rates, 64);
     ck_assert(count > 5 && rates[0] == MHZ && rates[count - 1] == 500 * MHZ);
     for (i = 1; i < count; i++)
         ck_assert(rates[i] > rates[i - 1]);
-    count = dslc_get_rates(0x80, rates, 64);
+    count = dslc_get_rates(0x80, 0, rates, 64);
     ck_assert(rates[count - 1] == 1000 * MHZ);
 
-    ck_assert_int_eq(dslc_get_limits(0x100, 1000 * MHZ, &limits), DSLC_ERROR);
-    ck_assert_int_eq(dslc_get_limits(0x10000, MHZ, &limits), DSLC_ERROR);
-    ck_assert_int_eq(dslc_get_limits(1, 123456, &limits), DSLC_ERROR);
-    ck_assert_int_eq(dslc_get_limits(1, MHZ, &limits), DSLC_OK);
+    ck_assert_int_eq(dslc_get_limits(0x100, 1000 * MHZ, 0, &limits), DSLC_ERROR);
+    ck_assert_int_eq(dslc_get_limits(0x10000, MHZ, 0, &limits), DSLC_ERROR);
+    ck_assert_int_eq(dslc_get_limits(1, 123456, 0, &limits), DSLC_ERROR);
+    ck_assert_int_eq(dslc_get_limits(1, MHZ, 0, &limits), DSLC_OK);
     ck_assert(limits.max_total > 2100000000);
 }
 END_TEST
@@ -292,7 +294,7 @@ START_TEST(every_rate)
     int i, count;
 
     start_and_open(FAKE_U3PRO16, 1);
-    count = dslc_get_rates(1, rates, 64);
+    count = dslc_get_rates(1, 0, rates, 64);
     for (i = 0; i < count; i++) {
         struct dslc_request request = edge_request(rates[i], 1, 100, 1000, 0, 1);
 
@@ -570,6 +572,236 @@ START_TEST(stalled_and_deaf)
 }
 END_TEST
 
+/*---- captures that stream */
+
+START_TEST(stream_limits)
+{
+    static const int channels[] = {16, 12, 6, 3};
+    static const uint64_t rates[] = {125, 250, 500, 1000};
+    struct dslc_mode modes[8];
+    struct dslc_limits limits;
+    uint64_t found[64];
+    int i, count;
+
+    start_and_open(FAKE_U3PRO16, 1);
+    ck_assert_int_eq(dslc_get_modes(modes, 8), 6);
+    for (i = 0; i < 4; i++) {
+        ck_assert_int_eq(modes[2 + i].channels, channels[i]);
+        ck_assert(modes[2 + i].max_rate == rates[i] * MHZ && modes[2 + i].min_rate == MHZ);
+    }
+    /* It counts how many they are, and not which */
+    count = dslc_get_rates(0xf00f, 1, found, 64);
+    ck_assert(count > 0 && found[count - 1] == 250 * MHZ);
+    count = dslc_get_rates(0x8001, 1, found, 64);
+    ck_assert(count > 0 && found[count - 1] == 500 * MHZ);
+    count = dslc_get_rates(0x7, 1, found, 64);
+    ck_assert(count > 0 && found[count - 1] == 1000 * MHZ);
+    ck_assert_int_eq(dslc_get_limits(0xffff, 250 * MHZ, 1, &limits), DSLC_ERROR);
+    ck_assert_int_eq(dslc_get_limits(0xffff, 125 * MHZ, 1, &limits), DSLC_OK);
+    ck_assert(limits.max_pre > 13000000 && limits.max_total > 16000000000);
+}
+END_TEST
+
+START_TEST(stream_on_usb2)
+{
+    uint64_t rates[64];
+    int count;
+
+    start_and_open(FAKE_DSLOGIC, 0);
+    count = dslc_get_rates(0xffff, 1, rates, 64);
+    ck_assert(count > 0 && rates[count - 1] == 20 * MHZ);
+}
+END_TEST
+
+static struct dslc_request stream_request(uint64_t rate, uint32_t channels, uint64_t pre, uint64_t post, int channel)
+{
+    struct dslc_request request = edge_request(rate, channels, pre, post, channel, 1);
+
+    request.stream = 1;
+    return request;
+}
+
+/* Small ones, and some that take several blocks of the temporary file, with a small buffer. */
+START_TEST(stream_is_exact)
+{
+    static const uint64_t sizes[][2] = {{0, 1}, {0, 1000}, {1, 1}, {1000, 100000}, {13000000, 100}, {0, 30000000}, {5000000, 40000000}};
+    struct dslc_result result;
+    int i;
+
+    start_and_open(FAKE_U3PRO16, 1);
+    for (i = 0; i < (int)(sizeof(sizes) / sizeof(sizes[0])); i++) {
+        const uint64_t pre = sizes[i][0], count = pre + sizes[i][1];
+        struct dslc_request request = stream_request(125 * MHZ, 0xffff, pre, sizes[i][1], 2);
+
+        request.memory = 1;
+        /* The fake device looks for a trigger in 4 million samples from the first place that it can have */
+        set_signal(2, 16 * US, (pre + 1500000) * 8 * NS, 0);
+        set_signal(15, 16 * US, (pre + 1500000) * 8 * NS, 1);
+        capture(&request, &result);
+        ck_assert(fake_usb.stream);
+        ck_assert(!result.trigger_not_found && !result.overflow && !result.stopped && result.valid_pre == pre && result.count == count);
+        ck_assert(count < 20000000 || result.on_disk > 16 << 20);
+        ck_assert(result.in_memory <= 64 << 20);
+        /* The device needs some samples before the trigger, also if nobody else does: 16 KB, for 16 channels */
+        ck_assert(result.trigger >= 8192);
+        /* 2000 samples a period; before the trigger the one is low, and the other high */
+        ck_assert_int_eq(sample(2, pre), 1);
+        ck_assert_int_eq(sample(15, pre), 0);
+        if (pre) {
+            ck_assert_int_eq(sample(2, pre - 1), 0);
+            ck_assert_int_eq(sample(2, 0), 0);
+            ck_assert_int_eq(sample(15, pre - 1), 1);
+        }
+        if (!pre) {
+            check_clock(2, MIN(count, 100000), 0, 2000, 1);
+            check_clock(15, MIN(count, 100000), 0, 2000, 0);
+        }
+        if (count > pre + 40000) {
+            uint64_t at;
+
+            for (at = pre; at < count; at += 499) {
+                ck_assert_int_eq(sample(2, at), (at - pre) % 2000 < 1000);
+                ck_assert_int_eq(sample(15, at), (at - pre) % 2000 >= 1000);
+            }
+        }
+        ck_assert_int_eq(sample(7, count - 1), 0);
+    }
+    dslc_stop();
+    ck_assert_int_eq(fake_usb.open_handles, 0);
+}
+END_TEST
+
+/* Each edge is found, with any channels, and after a capture to the memory. */
+START_TEST(stream_and_memory_in_turn)
+{
+    struct dslc_result result;
+    int i;
+
+    start_and_open(FAKE_U3PRO16, 1);
+    set_signal(1, 200 * NS, 0, 0);
+    set_signal(9, 400 * NS, 0, 0);
+    for (i = 0; i < 6; i++) {
+        struct dslc_request request = edge_request(i < 4 ? 100 * MHZ : 500 * MHZ, 1 << 1 | 1 << 9, 300, 5000, 9, i & 1);
+
+        request.stream = i % 3 != 0;
+        capture(&request, &result);
+        ck_assert_int_eq(fake_usb.stream, request.stream);
+        ck_assert(result.count == 5300);
+        check_clock(9, 5300, 300, i < 4 ? 40 : 200, i & 1);
+    }
+}
+END_TEST
+
+static DWORD WINAPI finish_later(void *unused)
+{
+    (void)unused;
+    Sleep(500);
+    dslc_finish();
+    return 0;
+}
+
+/* The first samples are those that the device had before the trigger: up to 27 MB here. */
+START_TEST(stream_stops_and_keeps)
+{
+    struct dslc_request request = stream_request(100 * MHZ, 0xff, 500, 4000000000, 0);
+    struct dslc_result result;
+
+    start_and_open(FAKE_U3PRO16, 1);
+    set_signal(0, 20 * US, 1 * MS, 0);
+    fake_usb.bytes_per_ms = 300000;
+    CloseHandle(CreateThread(NULL, 0, finish_later, NULL, 0, NULL));
+    ck_assert_msg(dslc_capture(&request, &result) == DSLC_OK, "%s", dslc_error());
+    ck_assert(result.stopped && !result.cancelled && !result.overflow && result.valid_pre == 500);
+    ck_assert(result.count > 1000000 && result.count < 200000000);
+    ck_assert_int_eq(sample(0, 499), 0);
+    ck_assert_int_eq(sample(0, 500), 1);
+    ck_assert_int_eq(sample(0, result.count - 1), (result.count - 501) % 2000 < 1000);
+    ck_assert_int_eq(dslc_read_samples(0, result.count, 1, (uint8_t[1]){0}), DSLC_ERROR);
+    ck_assert_int_eq(fake_usb.transfers, 0);
+}
+END_TEST
+
+/* There is nothing to keep then. */
+START_TEST(stream_stops_before_the_trigger)
+{
+    struct dslc_request request = stream_request(100 * MHZ, 1, 0, 100000, 0);
+    struct dslc_result result;
+
+    start_and_open(FAKE_U3PRO16, 1);
+    CloseHandle(CreateThread(NULL, 0, finish_later, NULL, 0, NULL));
+    ck_assert_int_eq(dslc_capture(&request, &result), DSLC_ERROR);
+    ck_assert(result.cancelled && !result.stopped && !result.count);
+    ck_assert_str_eq(dslc_error(), "The capture was cancelled.");
+}
+END_TEST
+
+START_TEST(stream_loses_samples)
+{
+    struct dslc_request request = stream_request(125 * MHZ, 0xffff, 0, 1000000000, 0);
+    struct dslc_result result;
+    uint8_t level;
+
+    start_and_open(FAKE_U3PRO16, 1);
+    set_signal(0, 16 * US, 0, 0);
+    fake_usb.overflows_after = 50000000;
+    ck_assert_int_eq(dslc_capture(&request, &result), DSLC_ERROR);
+    ck_assert(result.overflow && !result.stopped && !result.count);
+    ck_assert_msg(strstr(dslc_error(), "Samples were lost"), "%s", dslc_error());
+    ck_assert_int_eq(dslc_read_samples(0, 0, 1, &level), DSLC_ERROR);
+
+    /* The next one works. */
+    fake_usb.overflows_after = 0;
+    request.post = 1000;
+    capture(&request, &result);
+    check_clock(0, 1000, 0, 2000, 1);
+}
+END_TEST
+
+/* With stream the time runs until the end, and not only until the trigger. */
+START_TEST(stream_times_out)
+{
+    struct dslc_request request = stream_request(100 * MHZ, 0xff, 0, 4000000000, 0);
+    struct dslc_result result;
+    DWORD begin;
+
+    start_and_open(FAKE_U3PRO16, 1);
+    set_signal(0, 20 * US, 1 * MS, 0);
+    fake_usb.bytes_per_ms = 100000;
+    request.timeout_ms = 700;
+    begin = GetTickCount();
+    ck_assert_int_eq(dslc_capture(&request, &result), DSLC_ERROR);
+    ck_assert(result.timed_out && !result.stopped && GetTickCount() - begin < 3000);
+}
+END_TEST
+
+START_TEST(stream_is_unplugged)
+{
+    struct dslc_request request = stream_request(100 * MHZ, 0xff, 0, 4000000000, 0);
+    struct dslc_result result;
+
+    start_and_open(FAKE_U3PRO16, 1);
+    set_signal(0, 20 * US, 1 * MS, 0);
+    fake_usb.bytes_per_ms = 100000;
+    CloseHandle(CreateThread(NULL, 0, unplug_later, NULL, 0, NULL));
+    ck_assert_int_eq(dslc_capture(&request, &result), DSLC_ERROR);
+    ck_assert_msg(strstr(dslc_error(), "connection"), "%s", dslc_error());
+}
+END_TEST
+
+START_TEST(stream_stalls)
+{
+    struct dslc_request request = stream_request(125 * MHZ, 0xffff, 0, 100000000, 0);
+    struct dslc_result result;
+
+    start_and_open(FAKE_U3PRO16, 1);
+    set_signal(0, 16 * US, 0, 0);
+    fake_usb.stops_after = 40000000;
+    fake_usb.ignores_stop = 1;
+    ck_assert_int_eq(dslc_capture(&request, &result), DSLC_ERROR);
+    ck_assert_msg(strstr(dslc_error(), "stopped sending"), "%s", dslc_error());
+}
+END_TEST
+
 START_TEST(device_refuses_to_start)
 {
     struct dslc_request request = edge_request(100 * MHZ, 1, 0, 100, 0, 1);
@@ -594,7 +826,7 @@ START_TEST(refuses_wrong_requests)
 
     start_and_open(FAKE_U3PRO16, 1);
     set_signal(0, 200 * NS, 0, 0);
-    ck_assert_int_eq(dslc_get_limits(0xffff, 100 * MHZ, &limits), DSLC_OK);
+    ck_assert_int_eq(dslc_get_limits(0xffff, 100 * MHZ, 0, &limits), DSLC_OK);
 
 #define REFUSED(change)                                        \
     request = good;                                            \
@@ -624,7 +856,7 @@ START_TEST(largest_captures)
 
     start_and_open(FAKE_U3PRO16, 1);
     set_signal(0, 1000 * US, 0, 0);
-    ck_assert_int_eq(dslc_get_limits(0xffff, 500 * MHZ, &limits), DSLC_OK);
+    ck_assert_int_eq(dslc_get_limits(0xffff, 500 * MHZ, 0, &limits), DSLC_OK);
     for (i = 0; i <= 2; i++) {
         struct dslc_request request = edge_request(500 * MHZ, 0xffff, limits.max_pre * i / 2, 0, 0, 1);
 
@@ -698,6 +930,8 @@ static const struct {
     TEST(finds_the_real_trigger), TEST(fills_what_was_before_the_start), TEST(trigger_on_another_channel),
     TEST(threshold_and_filter), TEST(timeout), TEST(cancel), TEST(unplugged), TEST(stalled), TEST(device_refuses_to_start),
     TEST(timeout_of_a_deaf_device), TEST(cancel_with_a_deaf_device), TEST(stalled_and_deaf),
+    TEST(stream_limits), TEST(stream_on_usb2), TEST(stream_is_exact), TEST(stream_and_memory_in_turn), TEST(stream_stops_and_keeps),
+    TEST(stream_stops_before_the_trigger), TEST(stream_loses_samples), TEST(stream_times_out), TEST(stream_is_unplugged), TEST(stream_stalls),
     TEST(refuses_wrong_requests), TEST(largest_captures), TEST(starts_again),
     TEST(many_captures_1), TEST(many_captures_2), TEST(many_captures_3),
     TEST(many_captures_4), TEST(many_captures_5), TEST(many_captures_6),

@@ -10,6 +10,8 @@
  *   late=5                       the device reports the trigger 5 samples too late
  *   early                        it triggers before it has the samples that go before it
  *   unplug=500                   it is unplugged after so many ms
+ *   speed=1000                   it sends so many bytes in a ms
+ *   overflow=1000000             a stream loses samples after so many bytes
  */
 
 #include <windows.h>
@@ -32,6 +34,7 @@ static void set_up(char *words)
     int channel;
 
     fake_usb.play_signals = 1;
+    fake_usb.bytes_per_ms = 100000000;
     for (word = strtok(words, " "); word; word = strtok(NULL, " ")) {
         const int is_low = !strncmp(word, "low=", 4);
 
@@ -47,6 +50,10 @@ static void set_up(char *words)
             fake_usb.early_trigger = 1;
         else if (!strncmp(word, "late=", 5))
             fake_usb.trigger_error = atoi(word + 5);
+        else if (!strncmp(word, "speed=", 6))
+            fake_usb.bytes_per_ms = atoi(word + 6);
+        else if (!strncmp(word, "overflow=", 9))
+            fake_usb.overflows_after = atoi(word + 9);
         else if (!strncmp(word, "unplug=", 7))
             CloseHandle(CreateThread(NULL, 0, unplug, (void *)(ULONG_PTR)atoi(word + 7), 0, NULL));
         else if ((is_low || !strncmp(word, "signal=", 7)) &&
@@ -59,7 +66,6 @@ static void set_up(char *words)
             exit(99);
         }
     }
-    fake_usb.bytes_per_ms = 100000000;
 }
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, void *reserved)

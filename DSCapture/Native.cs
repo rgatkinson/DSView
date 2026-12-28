@@ -37,7 +37,7 @@ namespace DSCapture
         public struct Mode
         {
             public int Channels;
-            public int Reserved;
+            public int Stream;
             public ulong MinRate;
             public ulong MaxRate;
             public ulong MaxPre;
@@ -64,6 +64,9 @@ namespace DSCapture
             public double Threshold;
             public int Filter;
             public uint TimeoutMs;
+            public int Stream;
+            public int Reserved;
+            public ulong Memory;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -76,6 +79,11 @@ namespace DSCapture
             public int Cancelled;
             public int TriggerNotFound;
             public int Overflow;
+            public int Stopped;
+            public int Reserved;
+            public ulong Count;
+            public ulong OnDisk;
+            public ulong InMemory;
         }
 
         [DllImport(Library)] static extern int dslc_start([MarshalAs(UnmanagedType.LPUTF8Str)] string firmwareFolder, [MarshalAs(UnmanagedType.LPUTF8Str)] string? logFile);
@@ -85,10 +93,11 @@ namespace DSCapture
         [DllImport(Library)] static extern int dslc_open([MarshalAs(UnmanagedType.LPUTF8Str)] string address);
         [DllImport(Library)] static extern int dslc_get_info(out Info info);
         [DllImport(Library)] static extern int dslc_get_modes([Out] Mode[] modes, int max);
-        [DllImport(Library)] static extern int dslc_get_rates(uint channels, [Out] ulong[] rates, int max);
-        [DllImport(Library)] static extern int dslc_get_limits(uint channels, ulong rate, out Limits limits);
+        [DllImport(Library)] static extern int dslc_get_rates(uint channels, int stream, [Out] ulong[] rates, int max);
+        [DllImport(Library)] static extern int dslc_get_limits(uint channels, ulong rate, int stream, out Limits limits);
         [DllImport(Library)] static extern int dslc_capture(in Request request, out Result result);
         [DllImport(Library)] static extern void dslc_cancel();
+        [DllImport(Library)] static extern void dslc_finish();
         [DllImport(Library)] static extern int dslc_read_samples(int channel, ulong first, int count, [Out] byte[] levels);
 
         // The text of the last error
@@ -114,7 +123,7 @@ namespace DSCapture
             return info;
         }
 
-        // The one with the most channels comes first
+        // The one with the most channels comes first, and those that stream last
         public static Mode[] GetModes()
         {
             var modes = new Mode[16];
@@ -122,15 +131,15 @@ namespace DSCapture
         }
 
         // From low to high
-        public static ulong[] GetRates(uint channels)
+        public static ulong[] GetRates(uint channels, bool stream)
         {
             var rates = new ulong[256];
-            return rates[..Math.Min(Check(dslc_get_rates(channels, rates, rates.Length)), rates.Length)];
+            return rates[..Math.Min(Check(dslc_get_rates(channels, stream ? 1 : 0, rates, rates.Length)), rates.Length)];
         }
 
-        public static Limits GetLimits(uint channels, ulong rate)
+        public static Limits GetLimits(uint channels, ulong rate, bool stream)
         {
-            Check(dslc_get_limits(channels, rate, out Limits limits));
+            Check(dslc_get_limits(channels, rate, stream ? 1 : 0, out Limits limits));
             return limits;
         }
 
@@ -139,6 +148,9 @@ namespace DSCapture
 
         // From any thread
         public static void Cancel() => dslc_cancel();
+
+        // Also from any thread: ends a capture that streams, and keeps the samples that are there
+        public static void Finish() => dslc_finish();
 
         public static void ReadSamples(int channel, long first, int count, byte[] levels)
         {

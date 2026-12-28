@@ -5,6 +5,7 @@
 using CommandLine;
 using DSCapture;
 using Newtonsoft.Json;
+using System.Diagnostics;
 using System.Globalization;
 
 // Numbers in the output are for programs to read
@@ -15,6 +16,8 @@ const StringEscapeHandling asciiOnly = StringEscapeHandling.EscapeNonAscii;
 
 // Whether the device is capturing: only then does Ctrl+C have something to end properly
 bool capturing = false;
+// Whether it streams: then Ctrl+C keeps the samples. A second one doesn't
+bool keepOnBreak = false;
 
 Console.CancelKeyPress += Console_CancelKeyPress;
 
@@ -219,15 +222,33 @@ int Capture(CaptureOptions opts)
 
     // The trigger's channels are recorded as well, so they count for what is possible
     uint usedMask = captureMask | triggerMask;
-    ulong[] rates = Native.GetRates(usedMask);
+    int used = System.Numerics.BitOperations.PopCount(usedMask);
+    var modes = Native.GetModes().Where(m => m.Stream != 0 == opts.Stream).ToArray();
+
+    if (modes.Length == 0)
+        return Fail($"The {info.Model} cannot stream.");
+
+    ulong[] rates = Native.GetRates(usedMask, opts.Stream);
+
+    if (rates.Length == 0)
+        return Fail($"The {info.Model} cannot stream {used} channels.");
 
     if (opts.SamplingFrequency < 0 || !rates.Contains((ulong)opts.SamplingFrequency))
     {
         ulong asked = (ulong)Math.Max(0, opts.SamplingFrequency);
         string more = "";
 
-        if (rates[^1] < info.TopRate)
-            more = $"; above {rates[^1]}, channels 1-{Native.GetModes().Where(m => m.MaxRate > rates[^1]).Max(m => m.Channels)} only";
+        if (opts.Stream)
+        {
+            // How fast it can be depends on how many channels there are
+            var faster = modes.Where(m => m.MaxRate > rates[^1] && m.Channels < used).ToArray();
+            more = $" with --stream and {used} channel{(used == 1 ? "" : "s")}";
+
+            if (faster.Length > 0)
+                more += $"; {string.Join(", ", faster.Select(m => $"up to {m.MaxRate} with {m.Channels}"))}";
+        }
+        else if (rates[^1] < info.TopRate)
+            more = $"; above {rates[^1]}, channels 1-{modes.Where(m => m.MaxRate > rates[^1]).Max(m => m.Channels)} only";
 
         if (asked < rates[0] || asked > rates[^1])
             return Fail($"Requested sampling frequency out of device's capabilities ({rates[0]}-{rates[^1]}{more}).");
@@ -235,8 +256,7 @@ int Capture(CaptureOptions opts)
         return Fail($"The device cannot sample at {asked}. The nearest frequencies that it has are {rates.Last(r => r < asked)} and {rates.First(r => r > asked)}.");
     }
 
-    var limits = Native.GetLimits(usedMask, (ulong)opts.SamplingFrequency);
-    long total = (long)opts.PreSamples + opts.PostSamples;
+    var limits = Native.GetLimits(usedMask, (ulong)opts.SamplingFrequency, opts.Stream);
 
     if (opts.PreSamples < 0 || (ulong)opts.PreSamples > limits.MaxPre)
         return Fail($"Requested pre-trigger samples out of device's capabilities (0-{limits.MaxPre}).");
@@ -244,7 +264,7 @@ int Capture(CaptureOptions opts)
     if (opts.PostSamples < 1 || (ulong)opts.PostSamples > limits.MaxTotal)
         return Fail($"Requested post-trigger samples out of device's capabilities (1-{limits.MaxTotal}).");
 
-    if ((ulong)total > limits.MaxTotal)
+    if ((ulong)opts.PreSamples + (ulong)opts.PostSamples > limits.MaxTotal)
         return Fail($"Requested total samples exceed device's capabilities ({limits.MaxTotal}).");
 
     var request = new Native.Request
@@ -258,13 +278,25 @@ int Capture(CaptureOptions opts)
         TriggerEdge = isEdge ? 1 : 0,
         Threshold = opts.Threshold ?? -1,
         Filter = opts.Filter ? 1 : 0,
-        TimeoutMs = opts.TimeoutMs
+        TimeoutMs = opts.TimeoutMs,
+        Stream = opts.Stream ? 1 : 0
     };
 
     Console.WriteLine("Starting capture...");
 
+    if (opts.Stream)
+        Console.WriteLine("Streaming: Ctrl+C ends the capture and keeps the samples since the trigger.");
+
+    string? error;
+    Native.Result result;
+    Volatile.Write(ref keepOnBreak, opts.Stream);
     Volatile.Write(ref capturing, true);
-    string? error = Native.Capture(request, out Native.Result result);
+
+    // The device can keep a stream for about a second at the highest rates, and then loses samples. So other programs should
+    // not hold this one up
+    using (opts.Stream ? new RaisedPriority() : null)
+        error = Native.Capture(request, out result);
+
     Volatile.Write(ref capturing, false);
 
     // The device's trigger index is not the output's: more samples are taken than were asked for, on both sides, and
@@ -272,7 +304,9 @@ int Capture(CaptureOptions opts)
     if (error == null)
         Console.WriteLine($"Status: {opts.SamplingFrequency} samples/s, the device's trigger at its sample {result.Trigger} " +
                           $"with {result.ValidPre} real samples before it, overrun {(result.Overflow != 0 ? "detected" : "none")}" +
-                          (result.TriggerNotFound != 0 ? ", the trigger not found in the samples" : ""));
+                          (result.TriggerNotFound != 0 ? ", the trigger not found in the samples" : "") +
+                          (result.Stopped != 0 ? $", stopped after {result.Count} samples" : "") +
+                          (opts.Stream ? $", {result.OnDisk >> 20} MB on the disk, at most {result.InMemory >> 20} MB in memory" : ""));
 
     if (error != null)
     {
@@ -285,7 +319,7 @@ int Capture(CaptureOptions opts)
         // Checked before capturing, but the disk can still refuse: report it rather than crash
         try
         {
-            var writer = new OutputWriter(channels, total);
+            var writer = new OutputWriter(channels, (long)result.Count);
 
             if (ext == ".csv")
                 writer.WriteCsv(outputPath);
@@ -294,7 +328,7 @@ int Capture(CaptureOptions opts)
 
             Console.WriteLine("Done.");
         }
-        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is DeviceException)
         {
             error = $"Could not write the output: {ex.Message}";
             Console.WriteLine(error);
@@ -331,7 +365,7 @@ string CaptureSummary(CaptureOptions opts, Native.Info info, Channel[] channels,
         ["post_samples"] = opts.PostSamples,
         ["history"] = false,
         ["burst_edges"] = false,
-        ["samples"] = captured ? request.Pre + request.Post : 0,
+        ["samples"] = captured ? result.Count : 0,
         // Where the output puts the trigger: the pre-trigger count
         ["trigger_index"] = captured ? opts.PreSamples : null,
         ["device_trigger_index"] = captured ? result.Trigger : null,
@@ -342,6 +376,13 @@ string CaptureSummary(CaptureOptions opts, Native.Info info, Channel[] channels,
         ["trigger_not_found"] = result.TriggerNotFound != 0,
         ["threshold_v"] = result.Threshold >= 0 ? result.Threshold : null
     };
+
+    if (opts.Stream)
+    {
+        summary["stream"] = true;
+        // Ctrl+C ended it: there are fewer samples than were asked for
+        summary["stopped_early"] = result.Stopped != 0;
+    }
 
     return JsonConvert.SerializeObject(summary, new JsonSerializerSettings { StringEscapeHandling = asciiOnly });
 }
@@ -369,6 +410,7 @@ int List(ListOptions opts)
             board.Modes = Native.GetModes().Select(m => new ListedMode
             {
                 Channels = m.Channels,
+                Option = m.Stream != 0 ? "--stream" : null,
                 MinFrequency = m.MinRate,
                 MaxFrequency = m.MaxRate,
                 MaxPreSamples = m.MaxPre,
@@ -401,7 +443,39 @@ void Console_CancelKeyPress(object? sender, ConsoleCancelEventArgs e)
     if (Volatile.Read(ref capturing))
     {
         e.Cancel = true;
-        Native.Cancel();
+
+        if (Volatile.Read(ref keepOnBreak))
+            Native.Finish();
+        else
+            Native.Cancel();
+
+        Volatile.Write(ref keepOnBreak, false);
+    }
+}
+
+// While there is one, this program goes before others, but not before the system
+sealed class RaisedPriority : IDisposable
+{
+    readonly ProcessPriorityClass before;
+
+    public RaisedPriority()
+    {
+        using var self = Process.GetCurrentProcess();
+        before = self.PriorityClass;
+        Set(before is ProcessPriorityClass.Normal or ProcessPriorityClass.BelowNormal or ProcessPriorityClass.Idle ? ProcessPriorityClass.AboveNormal : before);
+    }
+
+    public void Dispose() => Set(before);
+
+    // It also works without, only less surely
+    static void Set(ProcessPriorityClass priority)
+    {
+        try
+        {
+            using var self = Process.GetCurrentProcess();
+            self.PriorityClass = priority;
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception || ex is InvalidOperationException) { }
     }
 }
 
@@ -423,6 +497,8 @@ class ListedBoard
 class ListedMode
 {
     public int Channels { get; set; }
+    // An option that the capture needs for this
+    public string? Option { get; set; }
     public ulong MinFrequency { get; set; }
     public ulong MaxFrequency { get; set; }
     public ulong MaxPreSamples { get; set; }

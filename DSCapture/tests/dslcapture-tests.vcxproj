@@ -40,6 +40,9 @@
   </ImportGroup>
   <ItemDefinitionGroup>
     <ClCompile>
+      <!-- Not beside $(IntDir), where the common setting puts the sources from other folders: Debug and
+           Release would share their object files. -->
+      <ObjectFileName>$(IntDir)</ObjectFileName>
       <PreprocessorDefinitions>DSLC_STATIC;FIRMWARE_FOLDER="$(DSViewRoot.Replace('\', '/'))DSView/res";%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalIncludeDirectories>$(DSViewRoot)DSCapture\native;$(DSViewRoot)DSView\tests;$(DSViewRoot)libsigrok4DSL;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
@@ -51,10 +54,12 @@
   <ItemGroup>
     <ClCompile Include="native_tests.c" />
     <ClCompile Include="..\native\dslcapture.c" />
+    <ClCompile Include="..\native\sample_store.c" />
     <ClCompile Include="..\..\DSView\tests\fake_usb.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\native\dslcapture.h" />
+    <ClInclude Include="..\native\sample_store.h" />
     <ClInclude Include="..\..\DSView\tests\fake_usb.h" />
   </ItemGroup>
   <ItemGroup>

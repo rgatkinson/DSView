@@ -244,6 +244,82 @@ def ctrl_break():
     expect(s["success"] is False and s["error"] == "The capture was cancelled.", output)
 
 
+# ---- --stream
+
+@test
+def stream_is_the_same():
+    """The same samples as from the device's memory, in both formats, and more of them than fit into a block."""
+    slow = "u3pro16 signal=1:16000000:1000000000 signal=2:64000000:1000000000"
+    for name, pre, post, device in (("stream.csv", 512, 1024, DEVICE), ("stream.vcd", 512, 1024, DEVICE), ("long.vcd", 100, 30_000_000, slow)):
+        channels = "1:CLK,2:DATA" + ("".join(f",{i}" for i in range(3, 17)) if device == slow else "")
+        run = capture(name, "--stream", "--json", pre=pre, post=post, channels=channels, device=device)
+        s = run.json()
+        expect(run.code == 0 and s["stream"] is True and s["stopped_early"] is False and s["samples"] == pre + post, run.output)
+        if device == DEVICE:
+            rows = read_csv(run.path)[1] if name.endswith("csv") else read_vcd(run.path, 10_000)[1]
+            expect(rows == clock_rows(pre, post), "the samples differ:", name)
+        else:
+            text = run.path.read_text()
+            expect(text.count("\n0!\n") + text.count("\n1!\n") == 30_000_000 // 800 + 1, "changes of CLK")
+            expect(abs(text.count('\n0"\n') + text.count('\n1"\n') - 30_000_000 // 3200) <= 2, "changes of DATA")
+            expect(text.splitlines()[-1] == f"#{(pre + post) * 10_000}", text[-100:])
+    expect("stream" not in capture("memory.csv", "--json").json())
+
+
+@test
+def stream_rates():
+    cases = [(250_000_000, 16, "Requested sampling frequency out of device's capabilities (1000000-125000000 with --stream and 16 channels; "
+                               "up to 250000000 with 12, up to 500000000 with 6, up to 1000000000 with 3)."),
+             (1_000_000_000, 6, "Requested sampling frequency out of device's capabilities (1000000-500000000 with --stream and 6 channels; "
+                                "up to 1000000000 with 3)."),
+             (3_000_000, 1, "The device cannot sample at 3000000. The nearest frequencies that it has are 2000000 and 4000000.")]
+    for rate, count, message in cases:
+        run = capture("rates.csv", "--stream", rate=rate, channels=",".join(map(str, range(1, count + 1))))
+        expect(run.code == -1 and run.lines[-1] == message, run.output)
+
+
+@test
+def stream_that_loses_samples():
+    run = capture("lost.vcd", "--stream", "--json", post=1_000_000_000, device=DEVICE + " overflow=20000000")
+    s = run.json()
+    expect(run.code == -1 and s["success"] is False and s["overrun"] == "detected" and s["samples"] == 0 and s["output"] is None, s)
+    expect(s["error"].startswith("Samples were lost") and not run.path.exists(), s)
+
+
+@test
+def stream_ends_with_ctrl_break():
+    """It keeps the samples, and leaves no temporary file."""
+    if os.name != "nt":
+        return
+    temporary = folder / "temporary"
+    temporary.mkdir()
+    path = folder / "stopped.vcd"
+    process = subprocess.Popen([str(program), "capture", "auto", "100000000", "1,2,3,4,5,6,7,8", "100", "4000000000", "TriggerType:Edge,Channel:1,Value:1",
+                                str(path), "--stream", "--json"], stdout=subprocess.PIPE, text=True,
+                               env=dict(os.environ, DSLCAPTURE_FAKE="u3pro16 speed=50000 signal=1:16000000:1000000000", TMP=str(temporary), TEMP=str(temporary)),
+                               creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+    try:
+        for line in process.stdout:
+            if line.startswith("Streaming"):
+                break
+        try:
+            process.wait(2)
+        except subprocess.TimeoutExpired:
+            pass
+        expect(list(temporary.iterdir()), "no temporary file")
+        process.send_signal(signal.CTRL_BREAK_EVENT)
+        output, _ = process.communicate(timeout=30)
+    finally:
+        process.kill()
+    s = json.loads(output.splitlines()[-1])
+    expect(process.returncode == 0 and s["success"] is True and s["stopped_early"] is True and s["post_samples"] == 4_000_000_000, output)
+    expect(20_000_000 < s["samples"] < 4_000_000_000 and s["valid_pre_samples"] == 100, s)
+    text = path.read_text()
+    expect(text.splitlines()[-1] == f"#{s['samples'] * 10_000}", text[-100:])
+    expect(text.count("\n0!\n") + text.count("\n1!\n") == (s["samples"] - 101) // 800 + 2, "changes")
+    expect(not list(temporary.iterdir()), "a temporary file is left")
+
+
 @test
 def output_cannot_be_written():
     path = folder / "readonly.csv"
@@ -268,8 +344,9 @@ def list_devices():
     expect(first["Kind"] == "dslogic" and first["Port"] == "USB1-5" and first["Version"] == "DSLogic U3Pro16", first)
     expect(first["Channels"] == 16 and first["MaxFrequency"] == 500_000_000 and first["BlastFrequency"] == 1_000_000_000, first)
     expect(first["BufferSize"] == 2**28 and "Error" not in first and "SerialNumber" not in first, first)
-    expect([(m["Channels"], m["MinFrequency"], m["MaxFrequency"]) for m in first["Modes"]] ==
-           [(16, 1_000_000, 500_000_000), (8, 1_000_000, 1_000_000_000)], first)
+    expect([(m["Channels"], m["MinFrequency"], m["MaxFrequency"], m.get("Option")) for m in first["Modes"]] ==
+           [(16, 1_000_000, 500_000_000, None), (8, 1_000_000, 1_000_000_000, None), (16, 1_000_000, 125_000_000, "--stream"),
+            (12, 1_000_000, 250_000_000, "--stream"), (6, 1_000_000, 500_000_000, "--stream"), (3, 1_000_000, 1_000_000_000, "--stream")], first)
     expect(all(m["MaxPreSamples"] < m["MaxTotalSamples"] for m in first["Modes"]), first)
     expect(second["Port"] == "USB1-6" and second["Version"] == "DSLogic U2Basic" and second["MaxFrequency"] == 100_000_000, second)
     run = Run("list", device="u3pro16")
@@ -405,7 +482,7 @@ def same_as_clcapture():
 
     theirs, ours = (Run("capture", "--help", exe=exe) for exe in (clcapture, None))
     expect(theirs.code == ours.code == 0)
-    expect(names(theirs) and names(ours) - names(theirs) == {"--threshold", "--filter", "--firmware"} and not names(theirs) - names(ours),
+    expect(names(theirs) and names(ours) - names(theirs) == {"--threshold", "--filter", "--firmware", "--stream"} and not names(theirs) - names(ours),
            names(theirs) ^ names(ours))
     for args in ([], ["capture"], ["capture", "auto"], ["nonsense"], ["capture", "--nonsense"]):
         theirs, ours = (Run(*args, exe=exe) for exe in (clcapture, None))

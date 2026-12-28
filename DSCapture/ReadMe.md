@@ -31,13 +31,15 @@ For example, 1000 samples before and 9000 from the rising edge of channel 1 on, 
 
 | Option | What it does |
 |---|---|
-| `-t`, `--timeout <ms>` | Gives up if the device doesn't have all samples by then |
+| `-t`, `--timeout <ms>` | Gives up if the device doesn't have all samples by then. With `--stream` that is the whole capture |
 | `-j`, `--json` | Ends with a summary in one line, also after a capture that failed |
+| `--stream` | More samples than fit into the device's memory: see "Long captures" |
 | `--threshold <volts>` | The voltage between low and high, 0 to 5; without it 1 |
 | `--filter` | Ignores pulses of a single sample |
 | `--firmware <folder>` | Where the files for the FPGA are; without it `res` beside the program |
 
 The exit code is 0, or -1 if anything went wrong. Ctrl+C and Ctrl+Break end a capture properly.
+With `--stream` they keep its samples.
 `DSCapture capture --help` says more.
 
 **Close DSView first:** only one program at a time can have the device.
@@ -53,23 +55,60 @@ runs: the device gets 2 seconds to react to the stop. Before 2026-12-28 such a c
 on for ever. That is fixed, but tested only with the fake device. So a script that runs by
 itself should still have a time limit of its own. The device may have to be plugged in again.
 
-**USB 2 is enough, but slower.** The device records into its own memory, so rates and lengths
-are the same on USB 2 and USB 3. Only fetching the samples takes longer: the largest captures
-took 8 s in all, and 3 s on USB 3. A cable without the five contacts at the back of its USB-A
-plug is one for USB 2.
+**USB 2 is enough, but slower.** Without `--stream`, the device records into its own memory, so
+rates and lengths are the same on USB 2 and USB 3. Only fetching the samples takes longer: the
+largest captures took 8 s in all, and 3 s on USB 3. A cable without the five contacts at the
+back of its USB-A plug is one for USB 2.
 
 **To choose between analyzers,** a client can read `Modes` in `list --json`: for so many
 channels, the rates and the number of samples. With fewer channels there can be more samples.
+Those with the `Option` `--stream` need that option.
 
 **If a device doesn't do what it should,** set the environment variable `DSCAPTURE_LOG` to the
 name of a file. The hardware library then writes its log there.
+
+## Long captures
+
+Without `--stream`, the device records into its own memory, and the computer gets the samples
+afterwards. So the memory limits the length: 133 million samples of 16 channels, 266 million of
+8, and so on. At 100 MS/s that is 1.3 s with 16 channels, and at 1 MS/s more than two minutes.
+
+**With `--stream` the samples come while they are taken.** There can be 17 thousand million of
+each channel, for example 28 minutes at 10 MS/s. But the rates are lower, and depend on how
+many channels there are, those of the trigger included. They can be any of the 16, but for 1
+GS/s, which only channels 1 to 8 have:
+
+| Channels, at most | USB 3 | USB 2 | On the disk, at the rate for USB 3 |
+|---|---|---|---|
+| 16 | 125 MS/s | 20 MS/s | 250 MB/s |
+| 12 | 250 MS/s | 25 MS/s | 375 MB/s |
+| 6 | 500 MS/s | 50 MS/s | 375 MB/s |
+| 3 | 1 GS/s | 100 MS/s | 375 MB/s |
+
+- **Ctrl+C ends it and keeps the samples since the trigger,** with those before it. The JSON
+  then has `stopped_early`, and `samples` says how many there are. So a script can ask for far
+  more than it needs. Before the trigger there is nothing to keep, and the capture is
+  cancelled.
+- **If samples are lost, the capture fails, and writes no file,** as nobody could say where
+  they are missing. The device can wait for the computer for about a second at the highest
+  rates, and longer at lower ones. `DSCapture` also runs at a priority a bit above the normal
+  one.
+- **The samples go to a temporary file at once,** in the folder that `TEMP` names. Memory is
+  only a buffer for that, of some 32 MB, and up to 2 GB if the disk is slow. The file is gone
+  when the program ends, however that happens. If there is no room for it, the capture doesn't
+  begin.
+- **No more than a tenth of the device's memory** can come before the trigger: 13 million
+  samples of 16 channels.
+- **Use `.vcd`.** A `.csv` has 33 bytes for each sample of 16 channels, so a minute at 10 MS/s
+  is 20 GB.
 
 ## How it works
 
 - `DSCapture.exe` (C#) has what the user sees. Its sources say which parts come from
   `CLCapture`.
 - `dslcapture.dll` (C, in `native`) takes the captures, with `libsigrok4DSL`. `dslcapture.h`
-  describes it; other programs can use it too.
+  describes it; other programs can use it too. `sample_store.c` holds the samples, and writes
+  those of a stream to the temporary file.
 
 The DLL takes a few more samples than asked for, looks for the trigger in them, near the place
 that the device reports, and cuts out the wanted part.

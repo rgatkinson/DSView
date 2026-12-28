@@ -18,10 +18,10 @@ namespace DSCapture
         public string? Channels { get; set; }
 
         [Value(3, Required = true, HelpText = "Number of samples to capture before the trigger.")]
-        public int PreSamples { get; set; }
+        public long PreSamples { get; set; }
 
         [Value(4, Required = true, HelpText = "Number of samples to capture after the trigger.")]
-        public int PostSamples { get; set; }
+        public long PostSamples { get; set; }
 
         // A string, parsed by Program.cs into a Trigger: the parser would hide Trigger's own error behind "defined with a
         // bad format"
@@ -38,6 +38,9 @@ namespace DSCapture
         public bool Json { get; set; }
 
         // What only this program has
+
+        [Option("stream", Default = false, HelpText = "Send the samples to this computer while they are taken, so that there can be more than fit into the device's memory. The highest frequency is lower, and depends on how many channels there are and on USB 2 or 3. Ctrl+C then ends the capture and keeps what there is.")]
+        public bool Stream { get; set; }
 
         [Option("threshold", HelpText = "The voltage between low and high, 0 to 5. Without it, the device's default of 1 V.")]
         public double? Threshold { get; set; }

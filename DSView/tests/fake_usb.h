@@ -52,6 +52,7 @@ struct fake_usb {
     volatile int early_trigger;      /* it triggers before it has the samples that go before it */
     volatile uint64_t stops_after;   /* it sends no more bytes than this; 0: all */
     volatile int ignores_stop;       /* it doesn't react when a capture is stopped */
+    volatile uint64_t overflows_after; /* a stream loses samples after so many bytes; 0: never */
 
     /* What the program does. */
     volatile int captures_started;
@@ -65,6 +66,7 @@ struct fake_usb {
     volatile uint32_t channels;
     volatile int filter;
     volatile int threshold; /* the value for the converter */
+    volatile int stream;
     volatile int wrong_settings; /* captures with settings that the device cannot carry out */
 };
 

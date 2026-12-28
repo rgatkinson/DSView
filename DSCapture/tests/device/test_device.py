@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-from bench import RATES, TOP_RATE, Bench, Shot, Teensy, Trigger, Wrong, check, edge, expect, read_changes, step_for
+from bench import RATES, STREAM_RATES, TOP_RATE, Bench, Shot, Teensy, Trigger, Wrong, check, edge, expect, read_changes, step_for
 
 ROOT = Path(__file__).resolve().parents[3]
 ALL = list(range(16))
@@ -169,7 +169,8 @@ def patterns_with_one_input_wrong_do_not_trigger():
 
 @test
 def impossible_requests():
-    for shot in (Shot(500, ALL, 0, 132_875_268, edge(0, 1)), Shot(500, ALL, 120_795_675, 10, edge(0, 1)),
+    stream = ["--stream"]
+    for shot in (Shot(250, ALL, 0, 100, edge(0, 1), options=stream), Shot(500, ALL, 0, 132_875_268, edge(0, 1)), Shot(500, ALL, 120_795_675, 10, edge(0, 1)),
                  Shot(1000, [8], 0, 100, edge(0, 1)), Shot(3, ALL, 0, 100, edge(0, 1))):
         result, path = bench.capture(shot, 2000)
         expect(result.code != 0 and not os.path.exists(path), f"not refused: {shot}")
@@ -251,6 +252,52 @@ def stopped_in_a_capture():
             result = bench.finish(process, stop)
             expect(result.code != 0 and time.time() - stop.time < 5, f"it ended with {result.code}, {time.time() - stop.time:.1f} s later")
             works_afterwards()
+
+
+@test
+def stream_at_every_rate():
+    """All rates with 16 inputs, and then the highest with fewer."""
+    for mhz in [m for m in RATES if m <= STREAM_RATES[16]]:
+        bench.capture_count(Shot(mhz, ALL, 500, 50_000 if mhz < 20 else 1_000_000, edge(8, 1), options=["--stream"]))
+    for inputs, mhz in (([0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15], 250), ([1, 4, 8, 10, 13, 15], 500), ([2, 4, 7], 1000)):
+        bench.capture_count(Shot(mhz, inputs, 500, 20_000_000, edge(4 if 4 in inputs else 5, 1), options=["--stream"]))
+
+
+@test
+def stream_longer_than_the_memory():
+    """Three seconds with all inputs counting, half as much again as fits into the device. The counter is slow, or
+    reading the file would take minutes."""
+    figures = bench.capture_count(Shot(125, ALL, 1000, 375_000_000, edge(4, 1), options=["--stream"]), step=2000)
+    return f"{figures['changes']:,} changes"
+
+
+@test
+def stream_with_samples_before_the_trigger():
+    figures = bench.capture_count(Shot(125, ALL, 13_000_000, 5_000_000, edge(15, 1), options=["--stream"]), in_capture=True, step=8000)
+    expect(figures["real_pre"] == 13_000_000, f"only {figures['real_pre']} are real")
+
+
+@test
+def stream_that_is_stopped():
+    """Ctrl+Break keeps the samples since the trigger, and they are right."""
+    shot, step = Shot(100, ALL, 200, 2_000_000_000, edge(4, 1), options=["--stream"]), 2000
+    path = bench.path("vcd")
+    process = bench.start(shot, path, 30000, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+
+    def count_and_stop():
+        time.sleep(0.3)
+        bench.teensy.start(f"gray {step} 3000")
+        time.sleep(1.5)
+        process.send_signal(signal.CTRL_BREAK_EVENT)
+
+    bench.teensy.levels(0)
+    result = bench.finish(process, count_and_stop)
+    bench.teensy.finish()
+    expect(result.code == 0 and result.summary["stopped_early"], result.error() or result.output[-300:])
+    kept = Shot(100, ALL, 200, result.summary["samples"] - 200, shot.trigger, options=shot.options)
+    expect(50_000_000 < kept.count < 250_000_000, f"{kept.count} samples")
+    check(kept, read_changes(path, kept), result.summary["valid_pre_samples"], step, bench.clock_ppm, in_capture=True)
+    os.remove(path)
 
 
 @test

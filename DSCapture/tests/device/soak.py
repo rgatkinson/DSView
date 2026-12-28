@@ -17,7 +17,7 @@ import traceback
 from collections import Counter
 from pathlib import Path
 
-from bench import BIT, RATES, TOP_RATE, Bench, Shot, Teensy, Trigger, Wrong, edge
+from bench import BIT, RATES, STREAM_RATES, TOP_RATE, Bench, Shot, Teensy, Trigger, Wrong, edge
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -42,7 +42,13 @@ def random_shot(r):
         n = r.randrange(1 << 17)
         trigger = Trigger("pattern", first, [(n ^ n >> 1) >> BIT[first + i] & 1 for i in range(length)])
     extension = "csv" if count * how_many < 2_000_000 and r.random() < 0.5 else "vcd"
-    return Shot(mhz, inputs, pre, count - pre, trigger, extension, r.choice([[], [], ["--threshold", "1.65"]]))
+    options = r.choice([[], [], ["--threshold", "1.65"]])
+
+    # Every other one that can stream does
+    used = len(set(inputs) | set(range(trigger.first, trigger.first + len(trigger.levels))))
+    if mhz <= max(rate for most, rate in STREAM_RATES.items() if used <= most) and r.random() < 0.5:
+        options = [*options, "--stream"]
+    return Shot(mhz, inputs, pre, count - pre, trigger, extension, options)
 
 
 def kill_one(bench, r):
@@ -83,6 +89,7 @@ def main():
             seen["without a change"] += not figures["changes"]
             seen["with fewer samples before the trigger than asked for"] += figures["real_pre"] < shot.pre
             seen[f"trigger: {shot.trigger.kind}"] += 1
+            seen["streamed"] += shot.streams
         except Exception as error:
             failed += 1
             in_a_row += 1

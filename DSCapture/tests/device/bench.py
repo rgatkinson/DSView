@@ -24,6 +24,8 @@ SIGNAL_PINS = [19, 18, 14, 15, 40, 41, 17, 16, 22, 23, 20, 21, 38, 39, 26, 27]
 BIT = [SIGNAL_PINS.index(pin) for pin in INPUT_PINS]  # of each input
 RATES = [1, 2, 4, 5, 10, 20, 25, 50, 100, 125, 250, 500, 1000]  # MS/s, all that a U3Pro16 has in this mode
 TOP_RATE = 1000  # with inputs 0 to 7 only
+# How many inputs can stream, those of the trigger included, and how fast on USB 3
+STREAM_RATES = {16: 125, 12: 250, 6: 500, 3: TOP_RATE}
 
 # Two lines that change together arrive up to 2.5 ns before or after their mean: the wires differ,
 # and so do rising and falling. The changes of one line vary by up to 3 ns.
@@ -72,6 +74,10 @@ class Shot:
     @property
     def count(self):
         return self.pre + self.post
+
+    @property
+    def streams(self):
+        return "--stream" in self.options
 
 
 @dataclass
@@ -220,7 +226,7 @@ class Bench:
         expect(result.code == 0, result.error())
 
         s = result.summary
-        expect(s["samples"] == shot.count and s["sample_rate_hz"] == shot.mhz * 1_000_000 and s["trigger_index"] == shot.pre, f"the summary: {s}")
+        expect(s.get("stream", False) == shot.streams and s["samples"] == shot.count and s["sample_rate_hz"] == shot.mhz * 1_000_000 and s["trigger_index"] == shot.pre, f"the summary: {s}")
         expect(s["overrun"] == "none" and not s["trigger_not_found"] and not s["timed_out"], f"the summary: {s}")
         try:
             figures = check(shot, read_changes(path, shot), s["valid_pre_samples"], step, self.clock_ppm, in_capture)

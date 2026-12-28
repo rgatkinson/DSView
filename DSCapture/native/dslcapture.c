@@ -8,9 +8,10 @@
 #include <libsigrok.h>
 #include <log/xlog.h>
 #include "dslcapture.h"
+#include "sample_store.h"
 
 #define MAX_CHANNELS 32
-#define MAX_MODES 8
+#define MAX_MODES 16
 #define MAX_RATES 64
 
 /* Depths are multiples of this. The driver would round others by itself, some of them down. */
@@ -24,6 +25,18 @@
 /* Samples taken on both sides beyond those asked for: for the search, and the sample before an edge. */
 #define MARGIN 64
 
+/* With stream, the driver puts the trigger no further than at this part of the device's memory. */
+#define STREAM_PLACE_PERCENT 10
+/*
+ * At least so many bytes of a stream are asked for from before the trigger, and cut off. Without
+ * them, a U3Pro16 that had waited for its trigger sent wrong samples now and then, in the first
+ * 512 bytes: 2 of 104 times, and with 512 bytes or more before the trigger never in 315 times
+ * (measured 2026-12-28: doc/planning/dslogic-cli.md). A trigger that comes at once does no harm.
+ */
+#define STREAM_LEAD (16 << 10)
+/* The most samples of a stream: the most that DSView asks the driver for. */
+#define STREAM_SAMPLES (16ULL << 30)
+
 /* A device gets its firmware, leaves, and comes back: how long to wait for that. */
 #define FIRMWARE_WAIT_MS 10000
 /* The samples come from the device in pieces. After this long without one, something is wrong. */
@@ -31,7 +44,9 @@
 
 struct mode {
     int id;
-    int channels;
+    int stream;
+    int channels; /* the first so many can be used... */
+    int most;     /* ...but no more than this many of them */
     uint64_t rates[MAX_RATES]; /* from low to high */
     int rate_count;
 };
@@ -45,19 +60,20 @@ static struct {
     /* the device that is open */
     int is_open;
     struct dslc_info info;
-    struct mode modes[MAX_MODES]; /* from many channels to few */
+    struct mode modes[MAX_MODES]; /* from many channels to few, and those that stream last */
     int mode_count;
 
-    /* the samples */
-    uint64_t *samples[MAX_CHANNELS]; /* 64 to a word, bit 0 first */
-    uint64_t depth;                  /* how many the device takes */
-    int64_t first;                   /* where the user's sample 0 is among them; negative with fill */
-    uint64_t count;                  /* how many are the user's */
+    /* the samples, which sample_store.c holds */
+    int places[MAX_CHANNELS]; /* of the channels among those captured, or -1 */
+    uint64_t depth;           /* how many the device takes, or has taken */
+    int64_t first;            /* where the user's sample 0 is among them; negative with fill */
+    uint64_t count;           /* how many are the user's */
 
     /* What the library's threads report. The mutex protects all below. */
     GMutex mutex;
     GCond changed;
     int cancelled;
+    int finishing;
     int receiving; /* packets are for the present capture */
     int has_header;
     int triggered;
@@ -67,9 +83,8 @@ static struct {
     int incomplete;
     int ended;
     int start_failed;
+    enum store_error store_error;
     uint64_t bytes;
-    uint8_t *targets[MAX_CHANNELS]; /* the samples of the channels in use, in the order they come */
-    int target_count;
 } st;
 
 static int fail(const char *format, ...)
@@ -109,28 +124,6 @@ static void on_event(int event)
     g_mutex_unlock(&st.mutex);
 }
 
-/* The samples come as 64 of the first channel in use, 64 of the next, and so on. */
-static void store(const uint8_t *data, uint64_t length)
-{
-    const uint64_t row = 8 * (uint64_t)st.target_count;
-    const uint64_t total = st.depth / 8 * st.target_count;
-
-    if (st.bytes >= total)
-        return;
-    length = MIN(length, total - st.bytes);
-
-    while (length) {
-        const uint64_t in_row = st.bytes % row;
-        const uint64_t in_word = in_row % 8;
-        const uint64_t size = MIN(8 - in_word, length);
-
-        memcpy(st.targets[in_row / 8] + st.bytes / row * 8 + in_word, data, size);
-        data += size;
-        st.bytes += size;
-        length -= size;
-    }
-}
-
 static void on_data(const struct sr_dev_inst *device, const struct sr_datafeed_packet *packet)
 {
     const struct ds_trigger_pos *trigger;
@@ -153,7 +146,8 @@ static void on_data(const struct sr_dev_inst *device, const struct sr_datafeed_p
             break;
         case SR_DF_LOGIC:
             logic = packet->payload;
-            store(logic->data, logic->length);
+            st.store_error = store_add(logic->data, logic->length);
+            st.bytes = store_bytes();
             break;
         case SR_DF_OVERFLOW:
             st.overflow = 1;
@@ -191,7 +185,7 @@ DSLC_API int dslc_start(const char *firmware_folder, const char *log_file)
     ds_set_firmware_resource_dir(firmware_folder);
     ds_set_event_callback(on_event);
     ds_set_datafeed_callback(on_data);
-    st.cancelled = 0;
+    st.cancelled = st.finishing = 0;
     st.started = 1;
 
     if (ds_lib_init() != SR_OK) {
@@ -206,10 +200,9 @@ static void free_samples(void)
 {
     int i;
 
-    for (i = 0; i < MAX_CHANNELS; i++) {
-        g_free(st.samples[i]);
-        st.samples[i] = NULL;
-    }
+    store_close();
+    for (i = 0; i < MAX_CHANNELS; i++)
+        st.places[i] = -1;
     st.count = 0;
 }
 
@@ -239,7 +232,7 @@ static int is_cancelled(void)
     int cancelled;
 
     g_mutex_lock(&st.mutex);
-    cancelled = st.cancelled;
+    cancelled = st.cancelled || st.finishing;
     g_mutex_unlock(&st.mutex);
     return cancelled;
 }
@@ -376,39 +369,55 @@ static int read_rates(struct mode *mode)
     return count ? DSLC_OK : fail("The device does not say which sample rates it has.");
 }
 
-/* What the open device can do. The capture goes to its memory, so its other modes don't count. */
-static int read_abilities(void)
+/* Adds the modes that stream, or those that don't, to the list, sorted by their channels. */
+static int read_modes(int stream)
 {
     struct ds_channel_mode_info all[MAX_RATES];
+    const int first = st.mode_count;
     struct mode *mode;
-    GVariant *data = NULL;
     int i, j, all_count;
 
-    if (set_int16(SR_CONF_OPERATION_MODE, LO_OP_BUFFER) != DSLC_OK)
-        return DSLC_ERROR;
-
-    st.mode_count = 0;
     all_count = MIN(ds_get_actived_device_channel_modes(all, MAX_RATES), MAX_RATES);
     for (i = 0; i < all_count; i++) {
-        if (all[i].is_stream || st.mode_count == MAX_MODES || all[i].channel_count > MAX_CHANNELS)
+        if (!all[i].is_stream == stream || st.mode_count == MAX_MODES || all[i].channel_count > MAX_CHANNELS)
             continue;
 
-        /* sorted by their channels */
-        for (j = st.mode_count; j > 0 && st.modes[j - 1].channels < all[i].channel_count; j--)
+        if (st.mode_count == first && set_int16(SR_CONF_OPERATION_MODE, stream ? LO_OP_STREAM : LO_OP_BUFFER) != DSLC_OK)
+            return DSLC_ERROR;
+
+        for (j = st.mode_count; j > first && st.modes[j - 1].most < all[i].valid_channel_count; j--)
             st.modes[j] = st.modes[j - 1];
         mode = &st.modes[j];
         st.mode_count++;
 
         mode->id = all[i].id;
+        mode->stream = stream;
         mode->channels = all[i].channel_count;
+        mode->most = all[i].valid_channel_count;
         if (set_int16(SR_CONF_CHANNEL_MODE, mode->id) != DSLC_OK || read_rates(mode) != DSLC_OK)
             return DSLC_ERROR;
     }
-    if (!st.mode_count)
+    return DSLC_OK;
+}
+
+/* What the open device can do. */
+static int read_abilities(void)
+{
+    GVariant *data = NULL;
+    int i, memory_count;
+
+    st.mode_count = 0;
+    if (read_modes(0) != DSLC_OK)
+        return DSLC_ERROR;
+    memory_count = st.mode_count;
+    if (!memory_count)
         return fail("This device cannot capture to its own memory.");
+    if (read_modes(1) != DSLC_OK || set_int16(SR_CONF_OPERATION_MODE, LO_OP_BUFFER) != DSLC_OK ||
+        set_int16(SR_CONF_CHANNEL_MODE, st.modes[memory_count - 1].id) != DSLC_OK)
+        return DSLC_ERROR;
 
     /* The depth is given for the channels in use: with one of them, it is all there is. */
-    for (i = 0; i < st.modes[st.mode_count - 1].channels; i++)
+    for (i = 0; i < st.modes[memory_count - 1].channels; i++)
         ds_enable_device_channel_index(i, i == 0);
     if (set_int16(SR_CONF_CHANNEL_MODE, st.modes[0].id) != DSLC_OK)
         return DSLC_ERROR;
@@ -422,7 +431,7 @@ static int read_abilities(void)
     st.info.channels = st.modes[0].channels;
     st.info.max_rate = st.modes[0].rates[st.modes[0].rate_count - 1];
     st.info.top_rate = 0;
-    for (i = 0; i < st.mode_count; i++)
+    for (i = 0; i < memory_count; i++)
         st.info.top_rate = MAX(st.info.top_rate, st.modes[i].rates[st.modes[i].rate_count - 1]);
 
     st.info.has_threshold = 0;
@@ -539,6 +548,18 @@ static void limits_for(int channels, struct dslc_limits *limits)
     limits->max_total = depth / 100 * 99 - 4 * MARGIN;
 }
 
+/* The furthest place of the trigger with stream, in dsl_fpga_arm(). */
+static uint64_t last_stream_place(int channels)
+{
+    return depth_for(channels) * STREAM_PLACE_PERCENT / 100;
+}
+
+static void stream_limits_for(int channels, struct dslc_limits *limits)
+{
+    limits->max_pre = last_stream_place(channels) - 4 * MARGIN;
+    limits->max_total = STREAM_SAMPLES - 2 * last_stream_place(channels);
+}
+
 /* Where the driver puts the trigger, in dsl_fpga_arm(). */
 static uint64_t trigger_place(int percent, uint64_t depth)
 {
@@ -579,12 +600,40 @@ static int plan_depth(uint64_t pre, uint64_t post, uint64_t max_depth, uint64_t 
     return best <= max_depth;
 }
 
-static const struct mode *mode_for(uint32_t channels, uint64_t rate)
+/* The same with stream, where the place is a percentage up to a certain one. Of a long stream even
+ * one percent can be more than is asked for; those samples are then taken for nothing. */
+static int plan_stream(uint64_t pre, uint64_t post, int channels, uint64_t *depth, int *percent)
+{
+    const uint64_t last = last_stream_place(channels);
+    const uint64_t before = MAX(pre + MARGIN, STREAM_LEAD * 8 / channels);
+    const uint64_t after = post + MARGIN;
+    uint64_t best = STREAM_SAMPLES + 1;
+    int p;
+
+    for (p = 0; p <= DS_MAX_TRIG_PERCENT; p++) {
+        uint64_t d = p ? (uint64_t)(before * 100.0 / p) : 0, needed = MAX(d, after), place;
+
+        do {
+            d = (needed / DEPTH_STEP + 1) * DEPTH_STEP;
+            place = MIN(trigger_place(p, d), last / PLACE_STEP * PLACE_STEP);
+            needed = after + place;
+        } while (needed > d);
+        if (place >= before && d < best) {
+            best = d;
+            *percent = p;
+        }
+    }
+    *depth = best;
+    return best <= STREAM_SAMPLES;
+}
+
+static const struct mode *mode_for(uint32_t channels, uint64_t rate, int stream)
 {
     int i, j;
 
     for (i = 0; i < st.mode_count; i++) {
-        if (st.modes[i].channels < MAX_CHANNELS && channels >> st.modes[i].channels)
+        if (st.modes[i].stream != !!stream || (st.modes[i].channels < MAX_CHANNELS && channels >> st.modes[i].channels) ||
+            count_channels(channels) > st.modes[i].most)
             continue;
         for (j = 0; j < st.modes[i].rate_count; j++)
             if (st.modes[i].rates[j] == rate)
@@ -601,9 +650,12 @@ DSLC_API int dslc_get_modes(struct dslc_mode *modes, int max)
     if (!st.is_open)
         return fail("No device is open.");
     for (i = 0; i < st.mode_count && i < max; i++) {
-        limits_for(st.modes[i].channels, &limits);
-        modes[i].channels = st.modes[i].channels;
-        modes[i].reserved = 0;
+        if (st.modes[i].stream)
+            stream_limits_for(st.modes[i].most, &limits);
+        else
+            limits_for(st.modes[i].channels, &limits);
+        modes[i].channels = st.modes[i].most;
+        modes[i].stream = st.modes[i].stream;
         modes[i].min_rate = st.modes[i].rates[0];
         modes[i].max_rate = st.modes[i].rates[st.modes[i].rate_count - 1];
         modes[i].max_pre = limits.max_pre;
@@ -612,7 +664,7 @@ DSLC_API int dslc_get_modes(struct dslc_mode *modes, int max)
     return st.mode_count;
 }
 
-DSLC_API int dslc_get_rates(uint32_t channels, uint64_t *rates, int max)
+DSLC_API int dslc_get_rates(uint32_t channels, int stream, uint64_t *rates, int max)
 {
     uint64_t last = 0, next;
     int i, j, count = 0;
@@ -625,7 +677,7 @@ DSLC_API int dslc_get_rates(uint32_t channels, uint64_t *rates, int max)
             for (j = 0; j < st.modes[i].rate_count; j++) {
                 const uint64_t rate = st.modes[i].rates[j];
 
-                if (rate > last && (!next || rate < next) && mode_for(channels, rate))
+                if (rate > last && (!next || rate < next) && mode_for(channels, rate, stream))
                     next = rate;
             }
         if (!next)
@@ -637,15 +689,18 @@ DSLC_API int dslc_get_rates(uint32_t channels, uint64_t *rates, int max)
     }
 }
 
-DSLC_API int dslc_get_limits(uint32_t channels, uint64_t rate, struct dslc_limits *limits)
+DSLC_API int dslc_get_limits(uint32_t channels, uint64_t rate, int stream, struct dslc_limits *limits)
 {
     if (!st.is_open)
         return fail("No device is open.");
     if (!channels || (st.info.channels < MAX_CHANNELS && channels >> st.info.channels))
         return fail("The device does not have these channels.");
-    if (!mode_for(channels, rate))
+    if (!mode_for(channels, rate, stream))
         return fail("The device does not have this sample rate for these channels.");
-    limits_for(count_channels(channels), limits);
+    if (stream)
+        stream_limits_for(count_channels(channels), limits);
+    else
+        limits_for(count_channels(channels), limits);
     return DSLC_OK;
 }
 
@@ -653,7 +708,7 @@ DSLC_API int dslc_get_limits(uint32_t channels, uint64_t rate, struct dslc_limit
 
 static int level(int channel, uint64_t sample)
 {
-    return st.samples[channel][sample / 64] >> (sample % 64) & 1;
+    return store_level(st.places[channel], sample);
 }
 
 static int matches(const struct dslc_request *request, uint64_t sample)
@@ -692,23 +747,39 @@ static int find_trigger(const struct dslc_request *request, uint64_t *trigger)
     return !request->trigger_edge && matches(request, reported);
 }
 
-static int allocate(uint32_t channels, uint64_t depth)
+static int store_failed(enum store_error error)
 {
-    int i;
+    switch (error) {
+    case STORE_DISK_FAILED:
+        return fail("The temporary file for the samples cannot be written. The disk may be full.");
+    case STORE_DISK_SLOW:
+        return fail("The disk is too slow for this many samples a second.");
+    default:
+        return fail("There is not enough memory for the samples.");
+    }
+}
+
+static int allocate(const struct dslc_request *request, uint32_t channels, uint64_t depth)
+{
+    const int count = count_channels(channels);
+    const uint64_t bytes = depth / 8 * count;
+    enum store_error error;
+    int i, place = 0;
 
     free_samples();
     st.depth = depth;
-    st.target_count = 0;
-    for (i = 0; i < MAX_CHANNELS; i++) {
-        if (!(channels >> i & 1))
-            continue;
-        st.samples[i] = g_try_malloc0(depth / 8);
-        if (!st.samples[i]) {
-            free_samples();
-            return fail("There is not enough memory for the samples.");
-        }
-        st.targets[st.target_count++] = (uint8_t *)st.samples[i];
+    if (request->stream && bytes > store_disk_room())
+        return fail("The disk has no room for this many samples: they take up to %" G_GUINT64_FORMAT " MB in the folder for temporary files.",
+                    bytes / 1000000 + 1);
+
+    error = store_open(count, depth, request->stream, request->memory);
+    if (error) {
+        free_samples();
+        return store_failed(error);
     }
+    for (i = 0; i < MAX_CHANNELS; i++)
+        if (channels >> i & 1)
+            st.places[i] = place++;
     return DSLC_OK;
 }
 
@@ -719,7 +790,8 @@ static int set_up(const struct dslc_request *request, uint32_t channels, const s
     int i;
 
     /* The channel mode comes first: it changes the channels and the rate. */
-    if (set_int16(SR_CONF_OPERATION_MODE, LO_OP_BUFFER) != DSLC_OK || set_int16(SR_CONF_CHANNEL_MODE, mode->id) != DSLC_OK ||
+    if (set_int16(SR_CONF_OPERATION_MODE, mode->stream ? LO_OP_STREAM : LO_OP_BUFFER) != DSLC_OK ||
+        set_int16(SR_CONF_CHANNEL_MODE, mode->id) != DSLC_OK ||
         set_uint64(SR_CONF_SAMPLERATE, request->rate) != DSLC_OK || set_uint64(SR_CONF_LIMIT_SAMPLES, st.depth) != DSLC_OK ||
         set_int16(SR_CONF_FILTER, request->filter ? SR_FILTER_1T : SR_FILTER_NONE) != DSLC_OK)
         return DSLC_ERROR;
@@ -752,32 +824,53 @@ static int set_up(const struct dslc_request *request, uint32_t channels, const s
     return DSLC_OK;
 }
 
-/* Waits for the device to have all samples, and then for them to be here. */
+/* Whether the capture is over, or has to be ended. */
+static int is_over(const struct dslc_request *request)
+{
+    return st.ended || st.cancelled || st.finishing || st.store_error || (request->stream && st.overflow);
+}
+
+/*
+ * Waits for the device to have all samples, and then for them to be here. The header says that it
+ * has them. With stream it comes at the trigger, and the samples come while they are taken.
+ */
 static int wait_for_samples(const struct dslc_request *request, struct dslc_result *result)
 {
     const gint64 end = g_get_monotonic_time() + request->timeout_ms * G_TIME_SPAN_MILLISECOND;
     int stalled = 0;
 
     g_mutex_lock(&st.mutex);
-    while (!st.has_header && !st.ended && !st.cancelled && !result->timed_out) {
+    while (!st.has_header && !is_over(request) && !result->timed_out) {
         if (!request->timeout_ms)
             g_cond_wait(&st.changed, &st.mutex);
-        else if (!g_cond_wait_until(&st.changed, &st.mutex, end) && !st.has_header && !st.ended && !st.cancelled)
+        else if (!g_cond_wait_until(&st.changed, &st.mutex, end) && !st.has_header && !is_over(request))
             result->timed_out = 1;
     }
-    while (!result->timed_out && !st.ended && !st.cancelled && !stalled) {
+    while (!result->timed_out && !is_over(request) && !stalled) {
         const uint64_t before = st.bytes;
+        const gint64 stall = g_get_monotonic_time() + STALL_MS * G_TIME_SPAN_MILLISECOND;
+        const int has_end = request->stream && request->timeout_ms;
 
-        if (!g_cond_wait_until(&st.changed, &st.mutex, g_get_monotonic_time() + STALL_MS * G_TIME_SPAN_MILLISECOND))
-            stalled = !st.ended && st.bytes == before;
+        if (!g_cond_wait_until(&st.changed, &st.mutex, has_end ? MIN(stall, end) : stall))
+            stalled = g_get_monotonic_time() >= stall && !st.ended && st.bytes == before;
+        if (has_end && !st.ended && g_get_monotonic_time() >= end)
+            result->timed_out = 1;
     }
-    result->cancelled = st.cancelled && !st.ended;
+    result->stopped = !st.ended && !st.cancelled && !result->timed_out && !stalled && st.finishing && st.has_header && request->stream;
+    result->cancelled = !st.ended && (st.cancelled || (st.finishing && !result->stopped));
+    result->overflow = st.overflow;
     g_mutex_unlock(&st.mutex);
 
     /* Also for a capture that ended by itself, until its thread has ended; then this does nothing. */
     if (ds_is_collecting())
         ds_stop_collect();
+    store_end();
 
+    /* The device stops sending when it has lost samples, and where they are missing is not known. */
+    if (request->stream && result->overflow)
+        return fail("Samples were lost: the computer did not take them fast enough.");
+    if (st.store_error)
+        return store_failed(st.store_error);
     if (result->cancelled)
         return fail("The capture was cancelled.");
     if (result->timed_out)
@@ -789,10 +882,17 @@ static int wait_for_samples(const struct dslc_request *request, struct dslc_resu
 
 static int check_samples(const struct dslc_request *request, struct dslc_result *result)
 {
-    const uint64_t received = st.bytes / st.target_count * 8;
+    const uint64_t received = st.bytes / (8 * (uint64_t)count_channels(request->channels | request->trigger_mask)) * 64;
     uint64_t trigger = st.trigger;
 
-    result->overflow = st.overflow;
+    if (result->stopped) {
+        if (!st.triggered || trigger >= received) {
+            result->stopped = 0;
+            result->cancelled = 1;
+            return fail("The capture was cancelled.");
+        }
+        st.depth = received;
+    }
     if (st.start_failed)
         return fail("The device could not start the capture. Unplug it and plug it in again.");
     if (st.header_error)
@@ -808,12 +908,16 @@ static int check_samples(const struct dslc_request *request, struct dslc_result 
 
     result->trigger = trigger;
     result->trigger_not_found = !find_trigger(request, &trigger);
-    if (trigger + request->post > st.depth)
+    if (!result->stopped && trigger + request->post > st.depth)
         return fail("The device put the trigger too late: %" G_GUINT64_FORMAT " samples came after it.", st.depth - trigger);
 
     st.first = (int64_t)trigger - (int64_t)request->pre;
     result->valid_pre = MIN(trigger, request->pre);
-    st.count = request->pre + request->post;
+    st.count = request->pre + MIN(request->post, st.depth - trigger);
+    result->count = st.count;
+    store_get_use(&result->on_disk, &result->in_memory);
+    if (!request->stream)
+        result->in_memory = 0;
     return DSLC_OK;
 }
 
@@ -823,29 +927,33 @@ DSLC_API int dslc_capture(const struct dslc_request *request, struct dslc_result
     const struct mode *mode;
     struct dslc_limits limits;
     uint64_t depth;
-    int ret, percent = 0;
+    int ret, planned, percent = 0;
 
     memset(result, 0, sizeof(*result));
     result->threshold = -1;
     free_samples();
 
-    if (dslc_get_limits(channels, request->rate, &limits) != DSLC_OK)
+    if (dslc_get_limits(channels, request->rate, request->stream, &limits) != DSLC_OK)
         return DSLC_ERROR;
     if (!request->channels || !request->trigger_mask || (request->trigger_edge && count_channels(request->trigger_mask) != 1))
         return fail("The capture has no channels, or its trigger is wrong.");
     if (request->threshold > 5)
         return fail("The threshold has to be from 0 to 5 V.");
     if (!request->post || request->pre > limits.max_pre || request->post > limits.max_total ||
-        request->pre + request->post > limits.max_total ||
-        !plan_depth(request->pre, request->post, depth_for(count_channels(channels)), &depth, &percent))
+        request->pre + request->post > limits.max_total)
+        return fail("The device cannot take this many samples.");
+    planned = request->stream ? plan_stream(request->pre, request->post, count_channels(channels), &depth, &percent) :
+                                plan_depth(request->pre, request->post, depth_for(count_channels(channels)), &depth, &percent);
+    if (!planned)
         return fail("The device cannot take this many samples.");
 
-    mode = mode_for(channels, request->rate);
-    if (allocate(channels, depth) != DSLC_OK)
+    mode = mode_for(channels, request->rate, request->stream);
+    if (allocate(request, channels, depth) != DSLC_OK)
         return DSLC_ERROR;
 
     g_mutex_lock(&st.mutex);
     st.has_header = st.triggered = st.header_error = st.overflow = st.incomplete = st.ended = st.start_failed = 0;
+    st.store_error = STORE_OK;
     st.trigger = st.bytes = 0;
     st.receiving = 1;
     g_mutex_unlock(&st.mutex);
@@ -875,16 +983,26 @@ DSLC_API void dslc_cancel(void)
     g_mutex_unlock(&st.mutex);
 }
 
+DSLC_API void dslc_finish(void)
+{
+    g_mutex_lock(&st.mutex);
+    st.finishing = 1;
+    g_cond_broadcast(&st.changed);
+    g_mutex_unlock(&st.mutex);
+}
+
 DSLC_API int dslc_read_samples(int channel, uint64_t first, int count, uint8_t *levels)
 {
     int64_t from;
-    int i;
+    int fill;
 
-    if (channel < 0 || channel >= MAX_CHANNELS || !st.samples[channel] || count < 0 || first > st.count || (uint64_t)count > st.count - first)
+    if (channel < 0 || channel >= MAX_CHANNELS || !st.count || st.places[channel] < 0 || count < 0 || first > st.count || (uint64_t)count > st.count - first)
         return fail("There are no such samples.");
 
     from = st.first + (int64_t)first;
-    for (i = 0; i < count; i++)
-        levels[i] = from + i < 0 ? 0 : (uint8_t)level(channel, from + i);
+    fill = from < 0 ? (int)MIN(-from, count) : 0;
+    memset(levels, 0, fill);
+    if (count > fill && !store_read(st.places[channel], from + fill, count - fill, levels + fill))
+        return fail("The temporary file with the samples cannot be read.");
     return DSLC_OK;
 }

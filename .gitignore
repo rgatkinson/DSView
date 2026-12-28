@@ -69,3 +69,7 @@ install_manifest.txt
 /vcpkg_installed/
 # This machine's settings (QtDir)
 /DSView.local.props
+
+# What Python keeps beside its sources
+__pycache__/
+*.py[co]

@@ -41,12 +41,12 @@ serial number of the Teensy, so that no other is used:
     python DSCapture\tests\device\test_device.py --teensy 1234567
     python DSCapture\tests\device\soak.py --teensy 1234567 -n 1000
 
-- **`test_device.py`** takes about a minute and a half: the wires, all rates, the full depth,
-  the limits, triggers on each input, the threshold, the filter, timeouts, and captures that
-  are stopped. If something is wrong with the wires, `wiring` says where. With names of tests,
-  only those run.
-- **`soak.py`** takes captures with random settings, about 50 in a minute. Another number for
-  `--seed` gives others.
+- **`test_device.py`** takes about two minutes: the wires, all rates, the full depth,
+  `--stream`, the limits, triggers on each input, the threshold, the filter, timeouts, and
+  captures that are stopped. If something is wrong with the wires, `wiring` says where. With
+  names of tests, only those run.
+- **`soak.py`** takes captures with random settings, some of them with `--stream`, about 50 in
+  a minute. They need USB 3. Another number for `--seed` gives others.
 
 Both keep the files of captures that were wrong, and say where.
 

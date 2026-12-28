@@ -101,6 +101,7 @@ namespace DSCapture
                 int count = Fetch(first);
 
                 // First where anything changes, a channel at a time, which is quick; few samples have a change
+                bool any = first == 0;
                 Array.Clear(changes);
 
                 for (int c = 0; c < channels.Length; c++)
@@ -108,12 +109,21 @@ namespace DSCapture
                     byte[] of = levels[c];
                     byte before = last[c];
 
+                    // Most channels rest for most of a long capture
+                    if (of.AsSpan(0, count).IndexOfAnyExcept(before) < 0)
+                        continue;
+
+                    any = true;
+
                     for (int s = 0; s < count; s++)
                     {
                         changes[s] |= (byte)(of[s] ^ before);
                         before = of[s];
                     }
                 }
+
+                if (!any)
+                    continue;
 
                 for (int s = 0; s < count; s++)
                 {

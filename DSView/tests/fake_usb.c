@@ -358,8 +358,10 @@ static void take_settings(const struct libusb_device *dev, const unsigned char *
         if (channels >> i & 1)
             places[place_count++] = i;
 
-    if (!place_count || !fake_usb.depth || fake_usb.depth * place_count > profile->dev_caps.hw_depth || place >= fake_usb.depth ||
-        !(setting.mode & (1 << TRIG_EN_BIT)) || (setting.mode & (1 << STREAM_MODE_BIT | 1 << RLE_MODE_BIT))) {
+    /* A stream need not fit into the memory, but only a tenth of that can come before the trigger. */
+    fake_usb.stream = setting.mode >> STREAM_MODE_BIT & 1;
+    if (!place_count || !fake_usb.depth || place >= fake_usb.depth || !(setting.mode & (1 << TRIG_EN_BIT)) || (setting.mode & (1 << RLE_MODE_BIT)) ||
+        (uint64_t)(fake_usb.stream ? 10 * (uint64_t)place : fake_usb.depth) * place_count > profile->dev_caps.hw_depth) {
         fake_usb.wrong_settings++;
         return;
     }
@@ -389,7 +391,8 @@ static void fill_with_signals(struct libusb_transfer *transfer)
         /* The driver asks for whole blocks, and takes no notice of what is beyond the depth. */
         if (at >= fake_usb.depth / 64 * place_count)
             word = 0;
-        else if (fake_usb.waves[channel].period / 2 > time_of(64) && level(channel, first) == level(channel, first + 63))
+        else if ((!fake_usb.waves[channel].period || fake_usb.waves[channel].period / 2 > time_of(64)) &&
+                 level(channel, first) == level(channel, first + 63))
             word = level(channel, first) ? ~0ULL : 0;
         else
             for (bit = 0; bit < 64; bit++)
@@ -465,6 +468,8 @@ static void read_answer(const struct libusb_device *dev, unsigned char *data, ui
 
     case DSL_CTL_HW_STATUS:
         data[0] = (unsigned char)(bmGPIF_DONE | bmFPGA_INIT_B | bmSYS_CLR | (dev->configured ? bmFPGA_DONE : 0));
+        if (fake_usb.overflows_after && bytes_sent >= fake_usb.overflows_after)
+            data[0] |= bmSYS_OVERFLOW;
         break;
 
     case DSL_CTL_I2C_STATUS:
@@ -660,7 +665,7 @@ static int finish(int at, enum libusb_transfer_status *status, int *length)
         } else {
             if ((now_ms() - last_ms) * fake_usb.bytes_per_ms < transfer->length)
                 return 0;
-            if (fake_usb.stops_after && bytes_sent >= fake_usb.stops_after)
+            if ((fake_usb.stops_after && bytes_sent >= fake_usb.stops_after) || (fake_usb.overflows_after && bytes_sent >= fake_usb.overflows_after))
                 return 0;
             if (fake_usb.play_signals)
                 fill_with_signals(transfer);

@@ -47,9 +47,11 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="dslcapture.c" />
+    <ClCompile Include="sample_store.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="dslcapture.h" />
+    <ClInclude Include="sample_store.h" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\common\common.vcxproj">

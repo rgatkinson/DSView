@@ -3,10 +3,10 @@
 
 **Status, 2026-12-28:** steps 1, 2 and 4 are done: `DSCapture` is built, and tested with a fake
 device, and clients can use either program. Step 3, with a real U3Pro16, is under way: captures
-are right on USB 2 and USB 3, and on all 16 inputs. One fault was found and fixed: with a bad
-USB cable, a capture did not stop at its timeout. The fix has still to be tried with such a
-cable. "Measured with the device" has the results, and what is left. `DSCapture/ReadMe.md` says
-how to use it.
+are right on USB 2 and USB 3, on all 16 inputs, and also with `--stream`. One fault was found
+and fixed: with a bad USB cable, a capture did not stop at its timeout. The fix has still to be
+tried with such a cable. "Measured with the device" has the results, and what is left.
+`DSCapture/ReadMe.md` says how to use it.
 
 ## The goal
 
@@ -97,6 +97,7 @@ and the progress lines name both: `Channels: 1 (input 0), 2 (input 1)`.
 
 | Option | What it does |
 |---|---|
+| `--stream` | The samples come while they are taken: see "Streaming" |
 | `--threshold 1.6` | The input threshold in volts. Without it, 1.0, the driver's default |
 | `--filter` | Ignores pulses of one sample |
 | `--firmware <folder>` | Where the FPGA files are. Without it, `res` beside the program |
@@ -117,7 +118,8 @@ The keys that `CLCapture` always writes are all there, with `"protocol": "dslogi
 
 `system_clock_hz`, `sample_period_256`, `temperature_c`, `armed_us`, `tail_unknown`, `crc32`
 and `crc_matches` are left out. `la_clk_monitor.py` already copes with that. New is
-`threshold_v`. `port` is the address of the device that was opened, also after `auto`.
+`threshold_v`, and with `--stream` also `stream` and `stopped_early`. `port` is the address of
+the device that was opened, also after `auto`.
 
 ### How a client chooses
 
@@ -141,7 +143,7 @@ kind.
 | Key | Meaning; without it |
 |---|---|
 | `Trigger` | The only trigger type that the mode takes, `Blast`; without it, `Edge`, `Fast` and `Complex` |
-| `Option` | An option that the capture needs, `--history`; without it, none |
+| `Option` | An option that the capture needs, `--history`; without it, none. The DSLogic has it as well, with `--stream` |
 | `MinPreSamples`, `MinPostSamples` | Without them, 0 and 1 |
 | `MaxPostMicros`, `PostMargin` | The samples after the trigger and `PostMargin` more must come within this time; without them, there is no such limit |
 
@@ -253,10 +255,10 @@ of the table is part of step 3.
    - `la_harness.py capture` and `la_clk_monitor.py` take `--program`, for example with the path
      of `DSCapture.exe`. For a DSLogic they never use the Pico's own protocol, as they do after
      a capture that timed out. They were run with the fake device.
-5. **Later, if wanted:**
+5. **Streaming.** DONE (2026-12-28): see "Streaming".
+6. **Later, if wanted:**
    - `.dsl` files, to open a capture in DSView and decode it there.
    - `.lac` files, for the other repository's viewer. Until then, `.lac` is refused.
-   - Stream mode: longer than the memory, at lower rates, and on USB 2 down to 100 kS/s.
    - Run-length encoding: longer captures of quiet signals.
    - Linux, with the CMake build.
 
@@ -404,9 +406,8 @@ longer, and take more time on both.
 - **`--timeout` needs no more time on USB 2:** it doesn't count the fetching. A script's own
   time limit has to allow for it.
 
-**Stream mode is where USB 2 limits.** `DSView` has it, and `DSCapture` doesn't. It sends the
-samples while it takes them, so the link has to keep up. These are the driver's limits, not
-measured:
+**Stream mode is where USB 2 limits.** The device then sends the samples while it takes them,
+so the link has to keep up. These are the driver's limits, not measured:
 
 | Channels | USB 3 | USB 2 |
 |---|---|---|
@@ -415,7 +416,50 @@ measured:
 | 6 | 500 MS/s | 50 MS/s |
 | 3 | 1 GS/s | 100 MS/s |
 
+### Streaming
+
+`--stream`, added on 2026-12-28. `DSCapture/ReadMe.md` says what it does. The driver could do
+it already, and was not changed.
+
+**Decided:**
+
+- **Ctrl+C keeps the samples,** and the capture has worked. Without `--stream` it cancels, as
+  before.
+- **Lost samples are an error,** and there is no file. The program runs at the priority "above
+  normal" while it streams, to make that less likely.
+- **Each block of 16 MB goes to the disk as soon as it is full,** so memory is only the buffer
+  of that: as much as is needed, but no more than 2 GB or a quarter of what is free. The file
+  is written without Windows' cache, which would take the memory instead.
+
+**How it differs from a capture to the memory:**
+
+- The device reports the trigger first, and the samples follow. The timeout counts until the
+  end.
+- The driver puts the trigger at a whole percent of the samples, but no further than at a tenth
+  of the memory. Of a long capture even 1% is more than is asked for. So the device often sends
+  samples from before the trigger that nobody wants, and they are cut off.
+- The library's channel modes for streams count how many channels are on, and not which.
+- **The trigger must not be close to the first sample that is asked for.** If the device had
+  waited for its trigger, and it was in the first samples, some of the first 512 bytes were
+  wrong now and then: blocks of 64 samples of a channel that were not from that moment. That
+  was so in 2 of 104 streams. So `DSCapture` always asks for 16 KB from before the trigger, and
+  cuts them off. With 512 bytes or more, 315 of 315 were right. A trigger that comes at once
+  has fewer, but does no harm: 326 of 326 were right. Captures to the memory never had this.
+
+**Measured with the U3Pro16 on USB 3,** on the computer that this was written on:
+
+| Test | Result |
+|---|---|
+| The highest rate with 16, 12, 6 and 3 channels, for 2 s, and 16 for 10 s | No samples lost. The buffer never had more than 32 MB |
+| The Teensy's counter on all inputs: 3 s at 125 MS/s with 16, and shorter ones at each other rate | Every sample right |
+| Ctrl+Break in a capture | It ended within 0.1 s, and what was kept was right |
+| The program frozen for 0.3, 0.6 and 0.9 s in a stream of 250 MB/s | Every sample right: the device keeps them in its own memory meanwhile |
+| Frozen for 1.3 s and more | "Samples were lost", and no file. The next capture works |
+| 600 captures with random settings, 259 of them with `--stream` | 600 right. Before the samples from before the trigger were asked for, 2 of 300 were wrong |
+
 ### Still to measure
+
+- Streaming on USB 2.
 
 - **The long USB 3 cable again,** to see that the fix above works. Put off on 2026-12-28. It is
   the cable with which the timeout did not end the capture. With it, repeat the captures of 20
