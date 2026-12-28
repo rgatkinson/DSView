@@ -7,9 +7,9 @@ repository, so a client can use either and change little more than the program's
 device's address. (The original project's `CLCapture` has less: no `--json`, for one.)
 
 **Tested with a real U3Pro16** on 2026-12-27 and 28, on USB 2 and USB 3, at up to 1 GS/s and
-the full depth, on all 16 inputs, and otherwise with a fake device. [The
-plan](../doc/planning/dslogic-cli.md) has the results, what is still to measure, and why things
-are as they are.
+the full depth, on all 16 inputs, and otherwise with a fake device. `--stream` was tested on
+USB 3 only. [The plan](../doc/planning/dslogic-cli.md) has the results, what is still to
+measure, and why things are as they are.
 
 ## Use
 
@@ -76,7 +76,7 @@ afterwards. So the memory limits the length: 133 million samples of 16 channels,
 **With `--stream` the samples come while they are taken.** There can be 17 thousand million of
 each channel, for example 28 minutes at 10 MS/s. But the rates are lower, and depend on how
 many channels there are, those of the trigger included. They can be any of the 16, but for 1
-GS/s, which only channels 1 to 8 have:
+GS/s, which only channels 1 to 8 have. The rates for USB 2 are the driver's, and not tried yet:
 
 | Channels, at most | USB 3 | USB 2 | On the disk, at the rate for USB 3 |
 |---|---|---|---|
@@ -123,7 +123,7 @@ Build `DSCapture`, `dslcapture-tests` and `dslcapture-fake`, then:
     bin\x64\Release\dslcapture-tests\dslcapture-tests.exe
     python DSCapture\tests\test_cli.py
 
-The first tests the DLL, the second the program, both in some seconds. For both,
+The first tests the DLL, the second the program, each in less than half a minute. For both,
 `DSView/tests/fake_usb.c` takes the place of the USB library. It reads the settings that the
 driver sends, samples signals accordingly, and looks for the trigger. So they test everything
 but the device itself. For that there are [tests with a real one](tests/device/ReadMe.md).

@@ -11,22 +11,31 @@ that gives it known signals, and check each sample. Run them after a change in t
 It runs `tools/teensy_signal` of the `logicanalyzer` repository. That file says how to build it
 and load it. **Loading it erases the program that is on the Teensy.**
 
-## The wires
+## Wiring diagram: all 16 inputs
 
 Unplug both from USB first. The sides are those of the Teensy seen from above, with its USB
-connector at the top.
+connector at the top. On the right side the pins are in the order of the inputs, from the top
+down.
 
-| DSLogic | Teensy pin | | DSLogic | Teensy pin |
-|---|---|---|---|---|
-| GND | GND between 13 and 41, right | | | |
-| input 0 | 23, right | | input 8 | 15, right |
-| input 1 | 22, right | | input 9 | 14, right |
-| input 2 | 21, right | | input 10 | 41, right |
-| input 3 | 20, right | | input 11 | 40, right |
-| input 4 | 19, right | | input 12 | 39, right |
-| input 5 | 18, right | | input 13 | 38, right |
-| input 6 | 17, right | | input 14 | 26, left |
-| input 7 | 16, right | | input 15 | 27, left |
+| DSLogic input | Channel in `DSCapture` | Teensy 4.1 pin | Side |
+|---|---|---|---|
+| GND | | GND, between pins 13 and 41 | right |
+| 0 | 1 | 23 | right |
+| 1 | 2 | 22 | right |
+| 2 | 3 | 21 | right |
+| 3 | 4 | 20 | right |
+| 4 | 5 | 19 | right |
+| 5 | 6 | 18 | right |
+| 6 | 7 | 17 | right |
+| 7 | 8 | 16 | right |
+| 8 | 9 | 15 | right |
+| 9 | 10 | 14 | right |
+| 10 | 11 | 41 | right |
+| 11 | 12 | 40 | right |
+| 12 | 13 | 39 | right |
+| 13 | 14 | 38 | right |
+| 14 | 15 | 26 | left |
+| 15 | 16 | 27 | left |
 
 Nothing goes on Vin, 3.3V and 13 (the LED) of the Teensy, or on CK, TI and TO of the DSLogic.
 
@@ -46,7 +55,10 @@ serial number of the Teensy, so that no other is used:
   captures that are stopped. If something is wrong with the wires, `wiring` says where. With
   names of tests, only those run.
 - **`soak.py`** takes captures with random settings, some of them with `--stream`, about 50 in
-  a minute. They need USB 3. Another number for `--seed` gives others.
+  a minute. Another number for `--seed` gives others.
+
+**`--stream` needs USB 3 here:** `soak.py` and the tests `stream_...` ask for rates that USB 2
+doesn't have. All other tests can be run on USB 2 too, by their names.
 
 Both keep the files of captures that were wrong, and say where.
 
