@@ -82,7 +82,7 @@ Build `DSCapture`, `dslcapture-tests` and `dslcapture-fake`, then:
 The first tests the DLL, the second the program, both in some seconds. For both,
 `DSView/tests/fake_usb.c` takes the place of the USB library. It reads the settings that the
 driver sends, samples signals accordingly, and looks for the trigger. So they test everything
-but the device itself.
+but the device itself. For that there are [tests with a real one](tests/device/ReadMe.md).
 
 `test_cli.py` also compares the program with `CLCapture`, if a clone of `logicanalyzer` with a
 Release build is beside this one: help texts, and messages for wrong arguments. `CLCapture`

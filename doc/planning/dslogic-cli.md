@@ -357,6 +357,29 @@ Plugged in again, the device worked at once: 12 of 12 captures were right each t
 The transfers failed at once here, so this does not show that the fix above works. Not tried:
 pulling the cable while the samples are fetched, which takes only a second or two.
 
+### Every sample, and a thousand captures
+
+On 2026-12-28, on USB 3, with all 16 inputs connected. The Teensy ran a Gray counter, which
+changes one line at a time. So for each capture it was known what every sample had to be.
+[The scripts](../../DSCapture/tests/device/ReadMe.md) are kept, and can be run again.
+
+| Test | Result |
+|---|---|
+| The full depth with all inputs counting: 16 at 500 MS/s, 8 at 1 GS/s | No sample lost, repeated or exchanged, over more than a million changes each |
+| All 13 rates from 1 MS/s to 1 GS/s | The rate and the trigger are right at each |
+| 120,795,674 samples before the trigger, the most there can be | All real, and right |
+| Captures of 1 and 2 samples, of some inputs only, and with a trigger on an input that is not captured | Right |
+| Requests beyond the limits | Refused, with the limits in the message |
+| One edge, up and down, on each input: at 1 GS/s on inputs 0-7, at 500 MS/s on the others | 32 of 32 at the trigger, and no other change |
+| The threshold, with 3.3 V on all inputs | High up to a setting of 3.1 V, low from 3.4 V |
+| `--filter`, at 20 MS/s | No pulse of one sample is left. Those of 2 and 5 samples stay |
+| 1000 captures with random rates, inputs, lengths and triggers | 1000 right, with 5.3 million changes. 30 more were killed, and each time the next one worked |
+
+- **In 272 of the 1000, nothing changed,** as they were short. They show that the trigger and
+  the count are right, and little about the samples.
+- **The start takes 0.2 s, but up to 0.8 s was seen** while the computer was busy. A script
+  that makes a short signal has to wait for "Starting capture...", and a moment more.
+
 ### Still to measure
 
 - **The long USB 3 cable again,** to see that the fix above works. Put off on 2026-12-28. It is
