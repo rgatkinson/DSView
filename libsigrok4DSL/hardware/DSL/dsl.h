@@ -48,6 +48,8 @@
 #define DSL_NO_USB_FD       (-2)
 /* How long receive_data() then waits for an event of libusb, in ms. */
 #define DSL_USB_EVENT_WAIT  20
+/* How long the device may take to complete its transfers after a stop, in ms. */
+#define DSL_STOP_WAIT       2000
 /* How long a bit in the hardware status may take, in ms. Working devices need far less. */
 #define DSL_HW_STATUS_TIMEOUT 1000
 
@@ -1243,6 +1245,7 @@ struct DSL_context {
     gboolean mstatus_valid;
     struct sr_status mstatus;
     gboolean abort;
+    gint64 abort_time; /* When that was set, or the transfers were last cancelled. */
     gboolean overflow;
     int bw_limit;
     int empty_poll_count;
@@ -1453,6 +1456,7 @@ SR_PRIV int dsl_add_sources(struct sr_dev_inst *sdi, struct libusb_context *usb_
 SR_PRIV int dsl_start_transfers(const struct sr_dev_inst *sdi);
 SR_PRIV void dsl_acquisition_started(struct DSL_context *devc);
 SR_PRIV void dsl_cancel_transfers(struct DSL_context *devc, struct libusb_context *usb_ctx);
+SR_PRIV void dsl_cancel_late_transfers(struct DSL_context *devc, struct libusb_context *usb_ctx);
 SR_PRIV int dsl_header_size(const struct DSL_context *devc);
 
 SR_PRIV int dsl_destroy_device(struct sr_dev_inst *sdi);

@@ -433,9 +433,9 @@ static int write_command(const struct ctl_header *to, const uint8_t *data)
 
     case DSL_CTL_I2C_REG:
         if ((to->offset & 0xff) == CTR0_ADDR) {
-            if (data[0] & bmFORCE_RDY)
+            if ((data[0] & bmFORCE_RDY) && !fake_usb.ignores_stop)
                 aborted = 1;
-            if (data[0] & bmFORCE_STOP)
+            if ((data[0] & bmFORCE_STOP) && !fake_usb.ignores_stop)
                 forced_stop = 1;
         }
         if ((to->offset & 0xff) == VTH_ADDR)

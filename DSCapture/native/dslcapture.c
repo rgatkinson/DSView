@@ -17,8 +17,9 @@
 #define DEPTH_STEP (SAMPLES_ALIGN + 1)
 /* The driver sets the trigger's place in steps of this, and not below the first step. */
 #define PLACE_STEP 64
-/* How far from the place that the device reports the trigger is looked for, in samples. How far
- * away it can be has not been measured yet: doc/planning/dslogic-cli.md. */
+/* How far from the place that the device reports the trigger is looked for, in samples. A U3Pro16
+ * reported the exact place each time (measured 2026-12-27: doc/planning/dslogic-cli.md). Other
+ * models have not been measured. */
 #define SEARCH_RANGE 32
 /* Samples taken on both sides beyond those asked for: for the search, and the sample before an edge. */
 #define MARGIN 64

@@ -510,6 +510,66 @@ START_TEST(stalled)
 }
 END_TEST
 
+/* A device that doesn't react to the stop either, so that its transfers have to be cancelled. */
+static void stop_a_deaf_device(struct dslc_request *request, struct dslc_result *result, const char *error)
+{
+    struct dslc_request next = edge_request(100 * MHZ, 1, 0, 100, 0, 1);
+
+    fake_usb.ignores_stop = 1;
+    ck_assert_int_eq(dslc_capture(request, result), DSLC_ERROR);
+    ck_assert_msg(strstr(dslc_error(), error), "%s", dslc_error());
+    ck_assert_int_eq(fake_usb.transfers, 0);
+
+    /* When it reacts again, it can be used at once. A cancel holds until the library starts again. */
+    fake_usb.ignores_stop = 0;
+    fake_usb.stops_after = 0;
+    if (result->cancelled) {
+        dslc_stop();
+        ck_assert_int_eq(dslc_start(FIRMWARE_FOLDER, NULL), DSLC_OK);
+        ck_assert_msg(dslc_open("auto") == DSLC_OK, "%s", dslc_error());
+    }
+    set_signal(0, 200 * NS, 0, 0);
+    capture(&next, result);
+    check_clock(0, 100, 0, 20, 1);
+    dslc_stop();
+    ck_assert_int_eq(fake_usb.open_handles, 0);
+    ck_assert_int_eq(fake_usb.closed_in_transfer, 0);
+}
+
+START_TEST(timeout_of_a_deaf_device)
+{
+    struct dslc_request request = edge_request(100 * MHZ, 1, 0, 100, 0, 1);
+    struct dslc_result result;
+
+    start_and_open(FAKE_U3PRO16, 1);
+    request.timeout_ms = 300;
+    stop_a_deaf_device(&request, &result, "timed out (300 ms)");
+}
+END_TEST
+
+START_TEST(cancel_with_a_deaf_device)
+{
+    struct dslc_request request = edge_request(100 * MHZ, 1, 0, 100, 0, 1);
+    struct dslc_result result;
+
+    start_and_open(FAKE_U3PRO16, 1);
+    CloseHandle(CreateThread(NULL, 0, cancel_later, NULL, 0, NULL));
+    stop_a_deaf_device(&request, &result, "cancelled");
+}
+END_TEST
+
+START_TEST(stalled_and_deaf)
+{
+    struct dslc_request request = edge_request(100 * MHZ, 0xffff, 0, 10000000, 0, 1);
+    struct dslc_result result;
+
+    start_and_open(FAKE_U3PRO16, 1);
+    set_signal(0, 200 * NS, 0, 0);
+    fake_usb.stops_after = 4000000;
+    stop_a_deaf_device(&request, &result, "stopped sending");
+}
+END_TEST
+
 START_TEST(device_refuses_to_start)
 {
     struct dslc_request request = edge_request(100 * MHZ, 1, 0, 100, 0, 1);
@@ -637,6 +697,7 @@ static const struct {
     TEST(every_sample_is_right), TEST(top_rate), TEST(every_rate), TEST(other_models), TEST(patterns),
     TEST(finds_the_real_trigger), TEST(fills_what_was_before_the_start), TEST(trigger_on_another_channel),
     TEST(threshold_and_filter), TEST(timeout), TEST(cancel), TEST(unplugged), TEST(stalled), TEST(device_refuses_to_start),
+    TEST(timeout_of_a_deaf_device), TEST(cancel_with_a_deaf_device), TEST(stalled_and_deaf),
     TEST(refuses_wrong_requests), TEST(largest_captures), TEST(starts_again),
     TEST(many_captures_1), TEST(many_captures_2), TEST(many_captures_3),
     TEST(many_captures_4), TEST(many_captures_5), TEST(many_captures_6),

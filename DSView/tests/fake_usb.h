@@ -51,6 +51,7 @@ struct fake_usb {
     volatile int trigger_error;      /* it reports the trigger this many samples too late */
     volatile int early_trigger;      /* it triggers before it has the samples that go before it */
     volatile uint64_t stops_after;   /* it sends no more bytes than this; 0: all */
+    volatile int ignores_stop;       /* it doesn't react when a capture is stopped */
 
     /* What the program does. */
     volatile int captures_started;

@@ -6,9 +6,10 @@ exit codes of `CLCapture`, the command line of the Pico-based analyzer in the `l
 repository, so a client can use either and change little more than the program's name and the
 device's address. (The original project's `CLCapture` has less: no `--json`, for one.)
 
-**It has not met a real device yet.** Everything here was tested with a fake one. [The
-plan](../doc/planning/dslogic-cli.md) lists what to measure, and says why things are as they
-are.
+**Tested with a real U3Pro16** on 2026-12-27 and 28, on USB 2 and USB 3, at up to 1 GS/s and
+the full depth, on all 16 inputs, and otherwise with a fake device. [The
+plan](../doc/planning/dslogic-cli.md) has the results, what is still to measure, and why things
+are as they are.
 
 ## Use
 
@@ -40,6 +41,17 @@ The exit code is 0, or -1 if anything went wrong. Ctrl+C and Ctrl+Break end a ca
 `DSCapture capture --help` says more.
 
 **Close DSView first:** only one program at a time can have the device.
+
+**Samples before the trigger can be missing.** The device doesn't wait for them: it triggers on
+the first edge or pattern, also one that comes at once. The missing ones are 0 in the output,
+and the step from them to the first real sample can look like an edge. `valid_pre_samples` in
+the JSON is the number of real ones, those right before the trigger. So a client should ignore
+all samples before index `trigger_index - valid_pre_samples`.
+
+**A capture can outlast its timeout** by some seconds if the USB connection fails while it
+runs: the device gets 2 seconds to react to the stop. Before 2026-12-28 such a capture could go
+on for ever. That is fixed, but tested only with the fake device. So a script that runs by
+itself should still have a time limit of its own. The device may have to be plugged in again.
 
 **To choose between analyzers,** a client can read `Modes` in `list --json`: for so many
 channels, the rates and the number of samples. With fewer channels there can be more samples.

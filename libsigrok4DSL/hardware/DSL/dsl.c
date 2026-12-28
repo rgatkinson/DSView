@@ -2055,6 +2055,7 @@ SR_PRIV int dsl_dev_acquisition_stop(const struct sr_dev_inst *sdi, void *cb_dat
     usb = sdi->conn;
 
     if (!devc->abort) {
+        devc->abort_time = g_get_monotonic_time();
         devc->abort = TRUE;
         dsl_wr_reg(sdi, CTR0_ADDR, bmFORCE_RDY);
         sr_info("Send command:\"bmFORCE_RDY\"");
@@ -2678,16 +2679,10 @@ SR_PRIV void dsl_acquisition_started(struct DSL_context *devc)
         finish_acquisition(devc);
 }
 
-/**
- * Give up a capture that could not be started. The transfers that are under way would take the
- * header and the first data of the next one, so they have to be back before this returns.
- */
-SR_PRIV void dsl_cancel_transfers(struct DSL_context *devc, struct libusb_context *usb_ctx)
+/* They come back as cancelled, on the thread that handles the events next. */
+static void cancel_all(struct DSL_context *devc, struct libusb_context *usb_ctx)
 {
     unsigned int i;
-    struct timeval tv;
-
-    devc->abort = TRUE;
 
     /* While this is locked, no other thread gets one of them back, and frees it. */
     libusb_lock_events(usb_ctx);
@@ -2696,6 +2691,34 @@ SR_PRIV void dsl_cancel_transfers(struct DSL_context *devc, struct libusb_contex
             libusb_cancel_transfer(devc->transfers[i]);
     }
     libusb_unlock_events(usb_ctx);
+}
+
+/**
+ * After a stop, the device completes the transfers that are under way, and the capture ends with
+ * the last of them. They have no time limit. So if the device doesn't react, as after a fault of
+ * the USB connection, they have to be cancelled, or the capture would never end.
+ */
+SR_PRIV void dsl_cancel_late_transfers(struct DSL_context *devc, struct libusb_context *usb_ctx)
+{
+    if (!devc->abort || devc->status == DSL_FINISH ||
+        g_get_monotonic_time() - devc->abort_time < DSL_STOP_WAIT * G_TIME_SPAN_MILLISECOND)
+        return;
+
+    sr_err("%s: the device does not react to the stop.", __func__);
+    cancel_all(devc, usb_ctx);
+    devc->abort_time = g_get_monotonic_time();
+}
+
+/**
+ * Give up a capture that could not be started. The transfers that are under way would take the
+ * header and the first data of the next one, so they have to be back before this returns.
+ */
+SR_PRIV void dsl_cancel_transfers(struct DSL_context *devc, struct libusb_context *usb_ctx)
+{
+    struct timeval tv;
+
+    devc->abort = TRUE;
+    cancel_all(devc, usb_ctx);
 
     while (g_atomic_int_get(&devc->submitted_transfers) > 1) {
         tv.tv_sec = 0;

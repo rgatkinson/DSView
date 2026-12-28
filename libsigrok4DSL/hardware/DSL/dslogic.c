@@ -1354,6 +1354,7 @@ static int receive_data(int fd, int revents, const struct sr_dev_inst *sdi)
     if (fd == DSL_NO_USB_FD)
         tv.tv_usec = DSL_USB_EVENT_WAIT * 1000;
     libusb_handle_events_timeout_completed(drvc->sr_ctx->libusb_ctx, &tv, &completed);
+    dsl_cancel_late_transfers(devc, drvc->sr_ctx->libusb_ctx);
 
     if (devc->trf_completed)
         devc->empty_poll_count = 0;
