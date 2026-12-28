@@ -347,13 +347,22 @@ three hang. On the real device, captures and stops work as before. It was not ye
 with a link that fails, so it is likely, but not certain, that this was all that went wrong
 that morning.
 
+### Unplugging the device during a capture
+
+On 2026-12-28, on USB 3, the cable was pulled twice: while `DSCapture` waited for a trigger,
+and while it recorded. Both times it ended within 0.1 s, with "The device did not report its
+trigger. The connection to it may be lost." and an exit code for a failure, and left no file.
+Plugged in again, the device worked at once: 12 of 12 captures were right each time.
+
+The transfers failed at once here, so this does not show that the fix above works. Not tried:
+pulling the cable while the samples are fetched, which takes only a second or two.
+
 ### Still to measure
 
 - **The long USB 3 cable again,** to see that the fix above works. Put off on 2026-12-28. It is
   the cable with which the timeout did not end the capture. With it, repeat the captures of 20
   million samples with `--timeout 5000`. Each has to end by itself. See also whether the device
   works at once afterwards, or has to be plugged in again.
-- Unplugging the device during a capture.
 - Whether a pattern that is already there triggers the Pico at once too.
 - Both devices on one signal, the last of the tests above.
 
